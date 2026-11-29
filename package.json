@@ -1,7 +1,7 @@
 {
   "name": "@yuanmou/pptx-kit",
-  "version": "0.6.5",
-  "latestHighlights": "精简冗余文档与交付模板噪声、--ref-dir 智能跳过冗余质检拼图，并同步双平台市场提审包",
+  "version": "0.6.6",
+  "latestHighlights": "Selection Engine 2.0 双层视觉去重与画册放行、选版看板左侧原稿/原文对照、Phase 2 ImportedSlide 原生多行演讲者备注、unchanged_slot_leak 与 narrow_shape_orphan_wrap 门禁及缺图先问图源闭环",
   "description": "All-in-One AI PPT Generator & Image/Screenshot/PDF to Editable PPTX Skill — 一句话从零策划整套商业PPT / 1.6W+免登录版式库选版 / 图片截图PDF转可编辑PPT / 既有PPTX无损改版",
   "keywords": [
     "ppt-generator",

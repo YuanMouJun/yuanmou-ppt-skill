@@ -654,7 +654,8 @@ function buildSlideSceneModel(slideXml, slideNo, slideW, slideH, zipMap) {
     } else if (it.prst === "trapezoid") {
       inscribedW = it.width * (it.noWrap ? 0.9 : 0.68);
     } else if (it.prst === "ellipse") {
-      inscribedW = it.noWrap ? it.width * 0.92 : it.width * 0.78 - it.insets.l - it.insets.r;
+      // ECMA-376 inscribed text rect of an ellipse is cos(45°) = 0.7071 of outer width/height
+      inscribedW = it.noWrap ? it.width * 0.90 : it.width * 0.707 - it.insets.l - it.insets.r;
     } else if (it.prst === "roundRect" && it.adjVal > 0) {
       const cornerR = (Math.min(50000, it.adjVal) / 100000) * Math.min(it.width, it.height);
       const roundInset = cornerR * 0.29289;
@@ -668,7 +669,7 @@ function buildSlideSceneModel(slideXml, slideNo, slideW, slideH, zipMap) {
         : it.prst === "triangle"
           ? it.height * 0.62
           : it.prst === "ellipse"
-            ? Math.max(12, it.height * 0.78 - it.insets.t - it.insets.b)
+            ? Math.max(12, it.height * 0.707 - it.insets.t - it.insets.b)
             : Math.max(12, it.height - it.insets.t - it.insets.b);
 
     return {
@@ -979,20 +980,50 @@ function runGates2And4GeometryAndText(
         }
       }
 
-      // Vertical text overflow & single-character widow/orphan wrap check (uses unified scene `it.paraMetrics`)
+      // Vertical text overflow & single-character widow/orphan wrap check (uses unified scene `it.inscribed` & `it.paraMetrics`)
       if (checkTextOverflow && it.plainText && !it.noWrap && it.width >= 40 && it.height >= 24) {
-        const innerW = Math.max(16, it.width - it.insets.l - it.insets.r);
-        const innerH = Math.max(12, it.height - it.insets.t - it.insets.b);
+        const isNarrowGeom = Boolean(it.inscribed?.isNarrowGeom);
+        const innerW = Math.max(16, it.inscribed ? it.inscribed.effW : it.width - it.insets.l - it.insets.r);
+        const innerH = Math.max(12, it.inscribed ? it.inscribed.effH : it.height - it.insets.t - it.insets.b);
+        const wrapW = isNarrowGeom ? innerW : innerW * 1.06;
         let estH = 0;
         let widowFlagged = false;
+        let narrowOrphanFlagged = false;
         for (const pm of it.paraMetrics) {
           const fontPx = pm.maxPt / 0.75;
           const charCount = Math.max(1, [...pm.cleanText].length);
-          const lines = Math.min(charCount, Math.max(1, Math.ceil(pm.lineW / (innerW * 1.06))));
+          const lines = Math.min(charCount, Math.max(1, Math.ceil(pm.lineW / wrapW)));
           estH += lines * fontPx * pm.p.lineMult;
-          if (!widowFlagged && !masterMode && lines >= 2 && pm.cleanText.length >= 4 && innerW >= fontPx * 3.5) {
+          const cleanNoSpace = pm.cleanText.replace(/\s+/g, "");
+          const cjkCount = (cleanNoSpace.match(/[\u4e00-\u9fff]/g) || []).length;
+          if (!masterMode && lines >= 2 && cleanNoSpace.length >= 3) {
             const remainderPx = pm.lineW - (lines - 1) * innerW;
-            if (remainderPx > 0 && remainderPx <= fontPx * 1.55) {
+            if (
+              !narrowOrphanFlagged &&
+              isNarrowGeom &&
+              cjkCount >= 3 &&
+              cleanNoSpace.length <= 10 &&
+              remainderPx > 0 &&
+              remainderPx <= fontPx * 1.38 &&
+              /[\u4e00-\u9fff]/.test(cleanNoSpace.slice(-1))
+            ) {
+              narrowOrphanFlagged = true;
+              widowFlagged = true;
+              issues.push({
+                gate: "text_overflow",
+                severity: "fail",
+                code: "narrow_shape_orphan_wrap",
+                slide: slideNo,
+                element: it.name,
+                message: `Slide ${slideNo} "${it.name}" (${it.prst}) breaks short CJK phrase "${pm.cleanText}" into a 1-char orphan wrap inside inscribed width (${Math.round(innerW)}px) — shorten to 2–3 chars, lower fontSize, or widen shape`,
+              });
+            } else if (
+              !widowFlagged &&
+              pm.cleanText.length >= 4 &&
+              innerW >= fontPx * 2.5 &&
+              remainderPx > 0 &&
+              remainderPx <= fontPx * 1.55
+            ) {
               const tail = pm.cleanText.slice(-2);
               if (/[\u4e00-\u9fff]/.test(tail)) {
                 widowFlagged = true;

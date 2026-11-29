@@ -1,6 +1,6 @@
 ---
 name: yuanmou-ppt
-version: 0.6.5
+version: 0.6.6
 description: 一句话从零策划生成整套商业 PPT / 图片转可编辑 PPT / 截图转 PPT / PDF 转可编辑 PPT / 既有 .pptx 母本无损改版全能技能（All-in-One AI PPT Generator & Image/Screenshot/PDF to Editable PPTX Skill，基于零依赖原生 OOXML 引擎 @yuanmou/pptx-kit）。支持一句话主题咨询级大纲与文案策划、1.6W+ 免登录商业版式库同构选版、两阶段硬解耦 1:1 复刻与矢量 PDF 直出母版、内嵌 .xlsx 可双击改数真图表及 6 大门禁组全链路自动代码校验与多页左右对照验收。
 ---
 
@@ -19,22 +19,22 @@ description: 一句话从零策划生成整套商业 PPT / 图片转可编辑 PP
 | **既有 `.pptx` 母本原位改版（或局部保留原页 + 其余页重排）** | 全套原位改版走 **通道 A**（`inspectTemplateDeck → prepareStarterDeck → 原位换字换图`）；**局部保留原页（如保留原封面/封底，重排中间页）必须用 `assembleDeck()` 无损拼装原稿页与 Phase 1 母版页**，严禁新建空白稿凭记忆重画原页 |
 | **复用整套成熟模板**（如“找一套成熟发布会/BP 模板直接套用”） | 先跑 **`search-decks`** 按文件名毫秒直查整套目录 → **`deck-outline`** 看单套页序并按需拉图确认；若库内确无匹配整套模板，**先如实告知并征询是否改用单页混搭或停止**，严禁盲扫全库单页或偷换品类硬塞 |
 | **已指定参考图 / 截图 / PDF 1:1 复刻**（或仅调色/局部修形） | 跳过选版海选，严格走 **通道 B · 两阶段硬解耦流水线（Phase 1 纯骨架母版 + 左右对照验收 → Phase 2 原位填槽）** |
-| **一句话主题 / 纯文稿生成整套 `.pptx`**（若同时要 `.md` 则先落盘 `.md`） | 走 **第 2 节（咨询策划 + Selection Engine 2.0 选版 → `deck_blueprint.json`）→ 通道 B**：**默认先出选版看板让用户确认**再重绘；仅当用户明确要求「别让我选，直接帮我定版直出」时才跑 `--auto-pick` 静默直出；纯离线无本地库时按 `references/offline-layout-patterns.md` 高定语法卡直进通道 B |
+| **一句话主题 / 纯文稿生成整套 `.pptx`**（若同时要 `.md` 则先落盘 `.md`） | **必先走第 2 节（咨询策划 + Selection Engine 2.0 选版 → 缺图询问图源 → 通道 B）**：**默认先出选版看板让用户确认**再重绘；仅当用户明确要求「别让我选，直接帮我定版直出」时才跑 `--auto-pick`；**严禁跳过选版库擅自读取 `references/offline-layout-patterns.md` 手绘**（仅无网 / `batch-search` 报错 / 用户明说不用模板时才允许降级） |
 
 ## 1. 核心铁律（不翻源码、不绕路）
 
-1. **纯原生 OOXML（禁止简化或贴图）**：所有 `.pptx` 构建、改版、表图与终检调用 `<SKILL_DIR>/scripts/kit.mjs`；严禁 `python-pptx`，严禁简化省略结构，严禁用整页贴图冒充表格/流程图/可编辑重绘。图表必须内嵌 `.xlsx` 可双击改数。
-2. **小节点单框合一 vs 大装饰外框内独立定位**：按钮、标签、流程图节点或单段卡片必须在同一 `<p:sp>` 上直设 `fill / line / text / textStyle`（富文本 `runs` 支持 `{ text, bold, fontSize, color }` 平层写法），严禁在单个小卡片上另盖透明文本框；**但对于跨区域的 `fill: "none"` 大尺寸装饰外框或多分区复合底板，内部不同方位的元素（如左上角标、居中超大标题、右下注解）应按真实坐标独立放置**，严禁强塞进同一文本框靠空行硬顶导致上半截空洞。表格文字直写单元格；列表用 `makeBulletList()`，禁手敲 `"• "`；**严禁用 `☀ / ▶ / 《` 等 Emoji/标点冒充图标，严禁用 `[ 姓名 ] | [ 手机 ]` 冒充表单 UI**；禁 4+ 连续空格定位；窄标签留足 5% 余量（菱形安全区仅 `0.50×宽 × 0.50×高`）。
+1. **纯原生 OOXML（禁止简化、贴图或外挂拆包）**：所有 `.pptx` 构建、改版、表图、演讲者备注（`Presentation` 与 `assembleDeck` 的 `ImportedSlide` 均原生支持 `slide.notes.text` / `slide.setNotes()`）与终检一律调用 `<SKILL_DIR>/scripts/kit.mjs`；严禁 `python-pptx` 或手写 Python 拆 ZIP 改 XML 注入备注，严禁简化省略结构，严禁用整页贴图冒充表格/流程图/可编辑重绘。图表必须内嵌 `.xlsx` 可双击改数。
+2. **小节点单框合一 vs 大装饰外框内独立定位**：按钮、标签、流程图节点或单段卡片必须在同一 `<p:sp>` 上直设 `fill / line / text / textStyle`（富文本 `runs` 支持 `{ text, bold, fontSize, color }` 平层写法），严禁在单个小卡片上另盖透明文本框；**图文卡绘制顺序须为「底卡 → 图片 → 前景文字」或严格分区，避免 `z_order_text_occluded`**；**大尺寸 `fill: "none"` 装饰外框或多分区复合底板内部不同方位元素按真实坐标独立放置**，严禁空行硬顶。表格文字直写单元格；列表用 `makeBulletList(items, style)`（**直接返回段落数组 `[...]`，不是 `{ paragraphs }` 对象**），禁手敲 `"• "`；**严禁用 `☀ / ▶ / 《` 等 Emoji/标点冒充图标，严禁用 `[ 姓名 ] | [ 手机 ]` 冒充表单 UI**；禁 4+ 连续空格定位；窄图形（菱形 `0.50×`、圆形 `0.707×`）内短中文控制在每行 2–3 字防 `narrow_shape_orphan_wrap` 断词拦截。
 3. **只读保护、重做隔离与历史版本自动回溯**：要求原稿不动时严禁改写原件（可用 `verify --readonly-source` 锁哈希）；**用户要求从头重做或换风格时，严禁跨旧工作目录偷拿废弃配图**。构建脚本与候选包（`./work/candidate.pptx`、`./work/masters.pptx`）一律留在 `work/` 或 `scratch/`，不污染用户项目目录；唯一一次终检与落盘交给 `deck_cli.mjs verify --final ./output/final.pptx --pdf ./output/compare.pdf`——**多轮精修重新交付时，`verify` 会自动把上一版已交付 `.pptx` 与对比 `.pdf` 归档至 `<输出目录>/history/`（版本号递进，绝不静默覆盖）**，确保用户随时可回溯。
 4. **强制视觉自检 + 无依赖离线降级（代码全绿 ≠ 视觉达标）**：所有 `.pptx` 必跑 `deck_cli.mjs verify`。本机具备 **LibreOffice (`soffice`) + Poppler (`pdftoppm` 或 `pypdfium2`)** 时强制真机渲染并审图返工；**若缺渲染依赖，严禁上网下载安装包/字体或自绘近似假图冒充真机渲染**——`verify` 自动完成 **6 大门禁组 · 全链路自动代码校验**并原子落盘 `--final`（返回 `verificationMode: "code-gates-only"`, `visualVerified: false`），桌面端提示用户安装复验，受限沙箱则在交付说明首行如实标注未做真机渲染。
 
 ## 2. 从零策划与 Selection Engine 2.0 双向选版（按需详查 `references/selection-rules.md`）
 
-**严禁不读内容乱搜、严禁手搓裸 SQL 绕过同构打分**；纯离线且无本地索引库时，直接按 `references/offline-layout-patterns.md` 高定语法卡进通道 B：
+**严禁不读内容乱搜、严禁手搓裸 SQL 绕过同构打分、严禁未跑 `batch-search` 就擅自切离线手绘**（仅无网 / `batch-search` 报错 / 用户明确不用模板时才允许读取 `references/offline-layout-patterns.md`）：
 
 1. **内容轻体检与策略定调（不追原稿字数，先定文案策略与原型）**：无现成文稿时按 MECE / 结论前置策划逐页大纲与去 AI 腔文案（严禁编造战绩）。整套先锁定 `deliveryMode`（演讲/阅读）、**解耦 `coverTone` 与 `bodyTone`**（封面可暗黑、正文默认浅底）及 `copyPolicy`（`distill` 版式优先随版精炼 vs `preserve` 执行手册/消融表硬信息保真，超载主动建议拆页）；逐页标注标准 `archetype`（16 大跨行结构原型，见 `references/selection-rules.md`）、`capacityTier`（`headline/compact/rich/tabular`）与非社媒场景 `crossDomain: true`（跨行借用 `universal` 万能骨架并隔离 `scene_specific` 截图墙）。
 2. **双档选版与 `deck_blueprint.json` 衔接（`<0.3s` 内存快照 + 相邻防撞版 + L1/L2/L3 母版脱壳）**：
-   - **交互选版看板（默认标准路线）**：`<=10` 页一步直出 ~15KB 极速轻量看板（同级硬链接 `*_assets/`，发微信给外人加 `--portable`）；`>12` 页长全案建议先挑 3 页定调再批配剩余页；**仅给大纲、不确定有几张图时省略 `targetImages` 放飞选版**（看板自带 `图 N` 标注由用户自选），未获确认前不提前重绘；
+   - **交互选版看板（默认标准路线，必带左侧原稿/原文对照）**：`<=10` 页一步直出 ~15KB 极速轻量看板（同级硬链接 `*_assets/`，发微信给外人加 `--portable`）；`>12` 页长全案建议先挑 3 页定调再批配剩余页；**每页必须同步传入左侧对照源——原始资料为 PPT/PDF 必传 `sourceImagePath`（原页渲染图），原始资料为非 PPT 文档（Word/纪要/长文）或一句话策划大纲必传 `sourceMarkdown`（或 `sourceMarkdownFile`）贴出该页对应文本**（若 JSON 返回 `missingSourcePages` 须补齐重出）；**仅给大纲、不确定有几张图时省略 `targetImages` 放飞选版**（看板自带 `图 N` 标注由用户自选），未获确认前不提前重绘；做画册/品牌视觉/作品集 PPT 时传 `allowSceneSpecific: true`（或 `topic: "视觉画册"`）放行高定画册页；
    - **静默直出（`--auto-pick`，仅显式指定时启用）**：仅当用户明确说「别让我选，直接帮我定版直出」时，后台毫秒选定全套 Top-1 高审美骨架并产出 `deck_blueprint.json`，AI 静默核图后直进通道 B。选版返回 `fallbackRecommended: true` 时改用 `references/offline-layout-patterns.md` 原生绘制。
 
 ```bash
@@ -48,7 +48,7 @@ node <SKILL_DIR>/scripts/provider_cli.mjs batch-search --plan ./pages.json --out
 # 静默直出档（仅用户明确要求跳过选版时使用）：<0.3s 全套自动选版 + 防撞版 + 输出 deck_blueprint.json
 node <SKILL_DIR>/scripts/provider_cli.mjs batch-search --plan ./pages.json --auto-pick --blueprint ./work/deck_blueprint.json
 
-# 单页精准检索（支持 --archetype / --capacity / --copy-policy / --tone / --cross-domain）
+# 单页精准检索（支持 --archetype / --capacity / --copy-policy / --tone / --cross-domain / --allow-scene-specific / --source-image / --source-md-file）
 node <SKILL_DIR>/scripts/provider_cli.mjs search-slides --archetype message_house --capacity compact --cross-domain --limit 4
 ```
 
@@ -64,13 +64,14 @@ node <SKILL_DIR>/scripts/provider_cli.mjs search-slides --archetype message_hous
 
 1. **Phase 1 · 纯版式复刻与母版验收（0 业务内容介入）**
    - **矢量/混合 PDF 一键直出骨架（优先调用 `pdf-to-master`）**：当参考源为 `.pdf` 时，优先跑 **`deck_cli.mjs pdf-to-master --pdf ./template.pdf --pages "1-8,13" --out ./work/phase1`**——若为矢量/混合 PDF，引擎自动直读 PyMuPDF 对象树（含真实 Z 序、小容器单框融合、非矩形贝塞尔裁切 `clips` 与所有图片 `bbox`）直接编译出 `masters.pptx`、`pdf_master_spec.json` 与 `master_refs/`；**若探测为纯光栅位图 PDF（返回 `mode: "fallback_to_bitmap"`），不生成假空壳，仅导出 `master_refs/` 直接退回位图复刻路线**（先跑 `inspect-ref` 采色与实测倾角，再逐页精绘纯骨架母版）。**旋转正负号铁律：`rotation > 0` 为顺时针右倾（`\`），`rotation < 0` 为逆时针左倾（`/`）；旋转框内子组件一律用 `placeInRotatedFrame(parentBox, localChild)` 精算坐标**。
-   - **语义层命名契约（`slot:*` vs `decor:*`）**：每个可替换图文槽位必须命名 `slot:*`（如 `slot:hero_img`、`slot:title`；缺真实配图时用 `makeNeutralPlaceholderPng()` 保留显眼中性占位 `<p:pic>`，严禁改画色块或文字卡）；背景暗纹水印、划掉线、光环等装饰层命名 `decor:*`（与 `finalizer.mjs` 统一场景模型对齐，禁止靠猜名字豁免）。页脚/顶栏必须在前景图片**之后**绘制，防 Z-order 遮挡；非零原点 SVG 矢量直接传 `svgPath` + `viewBox: [minX, minY, w, h]`。
+   - **语义层命名契约（`slot:*` vs `decor:*`，Phase 1 严禁偷跑业务文案）**：每个可替换图文槽位必须命名 `slot:*`（如 `slot:hero_img`、`slot:title`；确实固定不变的结构短标可用 `slot:fixed_*`）；**Phase 1 文本框必须填纯中性占位词（如 `右卡标题占位`），严禁把真实业务结论或数字提前硬写进母版**（否则 Phase 2 漏替换会触发 `unchanged_slot_leak` 或导致前后数字矛盾）；缺真实配图时用 `makeNeutralPlaceholderPng()` 保留显眼中性占位 `<p:pic>`，严禁改画色块或文字卡。背景暗纹水印、划掉线、光环等装饰层命名 `decor:*`。页脚/顶栏必须在前景图片**之后**绘制；非零原点 SVG 矢量直接传 `svgPath` + `viewBox: [minX, minY, w, h]`。
+   - **缺图先问图源（选版确认后 → Phase 1 前必做）**：确认版式后先盘点每页「图槽数与比例 vs 现有素材」；**一旦缺图（或用户只给了暗黑模式网页截屏却配浅色高端母版），必须先停下来询问用户图片从哪里获取**——给出明确选项：① 用户提供本地实拍/素材路径 ② AI 生成示意氛围图（须明示不冒充真实门店/数据） ③ 用户指定网站/图库（禁止盲目 `urllib/curl` 裸爬 Unsplash/Pexels 撞 403） ④ 换少图/无图版式或留显眼占位槽。**即便原图源失败（如网图 403），跨图源降级（如改用 AI 生图）同样必须先征得用户同意，严禁擅自偷换！** 浅底高端母版严禁裸贴带大片纯黑空带或底行文字腰斩的暗黑截屏，须先提议浅色重截或精准裁边加轻量设备/窗口外框。
    - **母版硬关卡（`verify-master`）**：运行 `deck_cli.mjs verify-master --pptx ./work/masters.pptx --ref-dir ./work/master_refs --out ./work/qa_master`，硬校验 ① 每页具备 `slot:*` 槽位（`slotContractPassed`）、② 摄影区与矢量 PDF 图片槽数未缺失（`photoSlotAuditPassed`）、③ 倾斜角偏差 `<5°`（`angleAuditPassed`），默认仅输出高清**左右二联对比图（`compare_batch_*.jpg` + `master_compare.pdf`）**并签发含 `masterSha256` 的 **`master_verified.json`**；逐批审阅 `compare_batch_*.jpg`，未 1:1 咬合前严禁进入 Phase 2（仅单页精调复杂曲线时才按需加 `--xray`）！
 
 2. **Phase 2 · 严格基于锁死母版的原位内容填充**
-   - 用 **`assembleDeck()`** 从已验收的 `./work/masters.pptx`（以及需保留原页的源 `.pptx`）无损克隆拼装出全套页序，仅通过 **`slide.getSlot("slot:...")` → `.text.set()` / `.replace({ path, fit: "cover" })` / `slide.recolor(colorMap)`** 原位填字、换图、换色。
-   - **选版即默认「随槽配文」与「缺图留显眼占位」**：只要用户已选定参考模板或版式，**默认版式优先，按母版槽位设计容量双向适配文案**——原文超载时**主动精简提炼**，原文过短导致大文本框空洞时**在不编造真实数据/战绩的前提下克制扩写补齐结构要点**，使字数、行数与留白节奏贴合母版原貌（严禁为迁就原文长短而砍掉照片槽改文字框、拉变形或擅改列数与倾角）；**缺图或图片数少于模板图槽时，已有真图优先填入主视觉槽，其余空槽老老实实保留 `makeNeutralPlaceholderPng()` 显眼占位 `<p:pic>`（套好原版圆角/旋转/蒙版，方便用户在 WPS / PowerPoint 右键「更改图片」一键替换）**。
-   - 终检时传 **`--master ./work/masters.pptx --master-map ...`**，引擎**默认强制校验** `master_verified.json` 的 `passed: true` 与 `masterSha256` 一致性（缺失或过期立即拦截），并通过 `auditMasterSlotIntegrity` 锁死图片槽数、命名槽位几何比例与旋转角度。
+   - 用 **`assembleDeck()`** 从已验收的 `./work/masters.pptx`（以及需保留原页的源 `.pptx`）无损克隆拼装出全套页序，仅通过 **`slide.getSlot("slot:...")` → `.text.set()` / `.replace({ path, fit: "cover" })` / `slide.recolor(colorMap)` / `slide.setNotes("...")`** 原位填字、换图、换色与写入多行演讲者备注。
+   - **选版即默认「随槽配文」与「按用户确认的图源填图/留显眼占位」**：只要用户已选定参考模板或版式，**默认版式优先，按母版槽位设计容量双向适配文案**——原文超载时**主动精简提炼**，原文过短导致大文本框空洞时**在不编造真实数据/战绩的前提下克制扩写补齐结构要点**，使字数、行数与留白节奏贴合母版原貌（严禁为迁就原文长短而砍掉照片槽改文字框、拉变形或擅改列数与倾角）；**若用户选择暂不补图，已有真图优先填入主视觉槽，其余空槽老老实实保留 `makeNeutralPlaceholderPng()` 显眼占位 `<p:pic>`（套好原版圆角/旋转/蒙版，方便用户在 WPS / PowerPoint 右键「更改图片」一键替换）**。
+   - 终检时传 **`--master ./work/masters.pptx --master-map ...`**，引擎**默认强制校验** `master_verified.json` 的 `passed: true` 与 `masterSha256` 一致性（缺失或过期立即拦截），并通过 `auditMasterSlotIntegrity` 锁死图片槽数、命名槽位几何比例、旋转角度与 **`unchanged_slot_leak`（未替换长文本槽）**。
    - **无参考图纯从零生成**（如纯离线按 `references/offline-layout-patterns.md` 绘制）或特殊授权改版（仅调色/横竖重排）仍须按模块化单页推进并严格遵守 4 类页型与 Z-order 铁律。
 
 ## 4. 文案保真与去 AI 腔铁律（Anti-Slop）
@@ -100,7 +101,7 @@ node <SKILL_DIR>/scripts/deck_cli.mjs verify --pptx ./work/candidate.pptx --fina
   --out ./work/qa --ref-dir ./refs --pdf ./output/qa_compare.pdf --anti-slop fail
 ```
 
-1. **分批高清精审与角度复核（严禁拿全页像素分当合格借口）**：当 `visualVerified: true` 时，**严禁只看邮票总览图，也严禁同一轮并发 `read_file` 塞入超过 2 张 `compare_batch_*.jpg`（每轮最多精审 8 页）**。结合 `diff.angleMismatches` 与 `compare_batch_*.jpg` 逐页核对：① 旋转倾斜角方向与度数是否 1:1 吻合、子组件无漂移 ② 页脚/顶栏/文字无被前景图或手机壳压死 ③ 背景水印大字、照片槽位、实心印章与空心圆环是否完整保留（严禁砍图改框或固定装饰 PNG 划花人脸） ④ 无镜像反字 AI 坏图、无高频重复贴图与单字孤行；失真项集中修改后重新跑 `verify`（上一版会自动备份到 `history/`）。
+1. **分批高清精审与结构化挑刺（严禁拿代码全绿当视觉合格借口）**：当 `visualVerified: true` 时，**严禁只看邮票总览图，也严禁同一轮并发 `read_file` 塞入超过 2 张 `compare_batch_*.jpg`（每轮最多精审 8 页）**。结合 `diff.angleMismatches`、`warnings`（含 `widow_orphan_line`）与渲染图逐页核对：① 旋转倾斜角方向与度数 1:1 吻合、子组件无漂移 ② 页脚/顶栏/文字无被前景图或手机壳压死 ③ **页内数字前后一致（杜绝主标题写“4 样”、副标题漏改写“5 样”等穿帮）** ④ **无圆形/短标签断词孤字与正文孤字成行** ⑤ **截屏无大块纯黑死区、无底行文字腰斩、无未经确认的 AI 失真配图**；失真项集中修改后重跑 `verify`（旧版自动归档至 `history/`）。
 2. **离线降级如实声明**：若返回 `verificationMode: "code-gates-only"`（`visualVerified: false`），直接交付已过 6 大门禁组全链路静态校验的 `.pptx`，桌面端附 `installHint` 建议安装复验，受限沙箱在交付说明首行如实标注未执行真机渲染，并核对 `warnings` 不谎称 12pt 全部合规。
 
 ## 6. `@yuanmou/pptx-kit` 零翻源码 API 速查（坐标 `px` 1280×720 · `fontSize` 数值默认 `pt`）
@@ -139,11 +140,12 @@ const phoneBox = { left: 112, top: 214, width: 332, height: 516, rotation: 12 };
 s.images.add({ name: "slot:phone_img", path: "./p1.jpg", geometry: "roundRect", borderRadius: 34, ...phoneBox, fit: "cover", line: { fill: "#FFFFFF", width: 10 } });
 s.shapes.add({ name: "手机听筒", geometry: "roundRect", borderRadius: 8, ...placeInRotatedFrame(phoneBox, { left: 110, top: 14, width: 112, height: 14 }), fill: "#FFFFFF", line: { fill: "none" } });
 
-// Phase 2：原稿 P01/P20 无损留原 XML + 中间页克隆已验收 masters.pptx -> 仅原位换字/换图/换色
+// Phase 2：原稿 P01/P20 无损留原 XML + 中间页克隆已验收 masters.pptx -> 仅原位换字/换图/换色/写演讲者备注
 const deck2 = await assembleDeck({ base: "./orig.pptx", sources: { orig: "./orig.pptx", masters: "./work/masters.pptx" }, slides: [{ from: "orig", slide: 1 }, { from: "masters", slide: 1 }, { from: "orig", slide: 20 }] });
 const s2 = deck2.slides.getItem(1);
 s2.recolor({ "#E63946": "#0F3A7D" });
 s2.getSlot("slot:phone_img").replace({ path: "./new_photo.jpg", fit: "cover" });
+s2.setNotes("【开场话术】\n1. 先讲核心结论，再展开数据支撑。"); // 或 s2.notes.text = "..."（自动按 \n 拆段写入 OOXML notesSlides）
 
 // 4) 原生连接线 / 表格 / 内嵌 .xlsx 真图表
 s.shapes.add({ name: "路径虚线", geometry: "connector", kind: "straight", startPoint: { x: 260, y: 300 }, endPoint: { x: 640, y: 300 }, line: { color: "#E85D04", width: 2, style: "dashed" }, tail: { type: "triangle", width: "med", length: "med" } });

@@ -587,6 +587,7 @@ export async function loadPagesSnapshot(dbPath) {
     "restore_note",
     "diagram_family",
     "diagram_labels",
+    "preview_sha256",
     "feishu_file_token",
     "search_text",
     // ortho_v3 5 columns (loaded seamlessly when present!)
@@ -631,6 +632,14 @@ export async function loadPagesSnapshot(dbPath) {
       : r.file_name
         ? String(r.file_name)
         : `${topic}|${layout}|${diagFam}`;
+    const previewSha = String(r.preview_sha256 || "").trim().toLowerCase();
+    const compactLayout = rawLayout.replace(/\s+/g, "");
+    const compactVis = rawVis.replace(/\s+/g, "").slice(0, 24);
+    const visualDedupKey = previewSha
+      ? `sha:${previewSha}`
+      : compactLayout.length >= 16 || compactLayout.length + compactVis.length >= 20
+        ? `fp:${compactLayout}|${compactVis}|${r.image_slots ?? ""}|${r.text_slots ?? ""}`
+        : "";
 
     entries[i] = {
       r,
@@ -654,6 +663,7 @@ export async function loadPagesSnapshot(dbPath) {
       nonBody,
       searchBlob,
       deckKey,
+      visualDedupKey,
       layoutSig: `${layout || "generic"}|${ortho.archetype}`,
     };
   }
@@ -694,7 +704,7 @@ function scoreSnapshotEntry(e, opts) {
   }
 
   // Cross-domain transferability isolation (protects universal 4A skeletons even from marketing decks!)
-  if (opts.crossDomain || opts.allowSceneSpecific === false) {
+  if ((opts.crossDomain && opts.allowSceneSpecific !== true) || opts.allowSceneSpecific === false) {
     if (ortho.transferability === "universal") {
       coreScore += 16;
       reasons.push("跨行万能骨架");
@@ -703,13 +713,15 @@ function scoreSnapshotEntry(e, opts) {
     } else if (ortho.transferability === "scene_specific") {
       coreScore -= 36;
     }
-  } else if (!opts.wantsSocialOrEvidence) {
-    // Mild default damping so platform-locked note-screenshot walls don't drown out clean structures
+  } else if (!opts.wantsSocialOrEvidence && !opts.wantsLookbook) {
+    // Stronger default damping so platform-locked screenshot walls & VI/lookbook sheets don't drown out clean business skeletons
     if (ortho.transferability === "scene_specific") {
-      coreScore -= 12;
+      coreScore -= 22;
     } else if (ortho.transferability === "universal") {
       coreScore += 5;
     }
+  } else if (opts.wantsLookbook && ortho.transferability === "scene_specific") {
+    reasons.push("画册/视觉专属");
   }
 
   // Tone alignment (replaces legacy hardcoded white_background +1.5 bias!)
@@ -1048,6 +1060,7 @@ async function queryPagesSchema(dbPath, filter = {}, providerId = "feishu") {
     layout,
     logic,
     exclude,
+    excludeVisualKeys,
     hasTable,
     hasChart,
     keywords,
@@ -1061,6 +1074,15 @@ async function queryPagesSchema(dbPath, filter = {}, providerId = "feishu") {
   const excludeSet = parseExcludeIds(exclude);
   if (!disableDefaultBlacklist || blacklistPath) {
     for (const id of loadBlacklistIds(blacklistPath)) excludeSet.add(id);
+  }
+  const excludeVisualKeySet = new Set();
+  if (excludeVisualKeys instanceof Set || Array.isArray(excludeVisualKeys)) {
+    for (const k of excludeVisualKeys) {
+      const s = String(k || "").trim();
+      if (s) excludeVisualKeySet.add(s);
+    }
+  } else if (typeof excludeVisualKeys === "string" && excludeVisualKeys.trim()) {
+    excludeVisualKeySet.add(excludeVisualKeys.trim());
   }
 
   const pageTypeTerms = splitTerms(pageType === "any" ? "" : pageType);
@@ -1088,10 +1110,16 @@ async function queryPagesSchema(dbPath, filter = {}, providerId = "feishu") {
         ? "light"
         : "any";
 
+  const wantsLookbook =
+    allowSceneSpecific === true ||
+    [...normPurposeTerms, ...topicTerms, ...kwTokens].some((t) =>
+      /画册|视觉画册|品牌手册|品牌视觉|视觉大片|作品集|摄影|lookbook|brandbook|画报/i.test(t)
+    );
+
   const wantsSocialOrEvidence =
     normArchetype === "evidence_showcase" ||
-    normPurposeTerms.some((t) => t.includes("案例") || t.includes("作品") || t.includes("内容示例")) ||
-    [...topicTerms, ...kwTokens].some((t) => /小红书|笔记|达人|kol|抖音|微博|截图|实证|案例/i.test(t));
+    normPurposeTerms.some((t) => t.includes("作品") || t.includes("内容示例")) ||
+    [...topicTerms, ...kwTokens].some((t) => /小红书|笔记|达人|kol|抖音|微博|截图|实证|作品墙/i.test(t));
 
   const avoidLayoutSigs = new Set(
     Array.isArray(avoidLayouts) ? avoidLayouts : avoidLayouts ? [String(avoidLayouts)] : []
@@ -1107,6 +1135,7 @@ async function queryPagesSchema(dbPath, filter = {}, providerId = "feishu") {
     tone: resolvedTone,
     crossDomain: Boolean(crossDomain),
     allowSceneSpecific,
+    wantsLookbook,
     wantsSocialOrEvidence,
     purposeTerms: normPurposeTerms,
     layoutTerms,
@@ -1151,6 +1180,7 @@ async function queryPagesSchema(dbPath, filter = {}, providerId = "feishu") {
     const e = snapshot.entries[i];
     const cid = e.cid;
     if (!cid || excludeSet.has(cid) || seenCid.has(cid)) continue;
+    if (!contentPageId && e.visualDedupKey && excludeVisualKeySet.has(e.visualDedupKey)) continue;
 
     if (contentPageId && cid !== String(contentPageId)) continue;
 
@@ -1190,18 +1220,21 @@ async function queryPagesSchema(dbPath, filter = {}, providerId = "feishu") {
   });
 
   // Diversity & anti-repetition pass:
-  // 1) Cap same-deck repeats (`maxPerDeck`)
-  // 2) Cap identical (layout, archetype) visual signatures (`maxPerLayoutSig`, default 2) to prevent clone walls
+  // 1) Hard visual deduplication (`preview_sha256` or visual layout fingerprint) so identical clones NEVER occupy two slots
+  // 2) Cap same-deck repeats (`maxPerDeck`)
+  // 3) Cap identical (layout, archetype) visual signatures (`maxPerLayoutSig`, default 2) to prevent clone walls
   const safeLimit = Math.max(1, Math.min(100, Number(limit) || 12));
   const capPerDeck = maxPerDeck > 0 ? maxPerDeck : 999999;
   const capPerSig = maxPerLayoutSig > 0 ? maxPerLayoutSig : 999999;
   const deckCounts = new Map();
   const sigCounts = new Map();
+  const seenVisualKeys = new Set(excludeVisualKeySet);
   const picked = [];
   const deferred = [];
 
   for (const entry of scored) {
     const { e } = entry;
+    if (e.visualDedupKey && seenVisualKeys.has(e.visualDedupKey)) continue;
     const dUsed = deckCounts.get(e.deckKey) || 0;
     if (e.deckKey !== "||" && dUsed >= capPerDeck) continue;
     const sUsed = sigCounts.get(e.layoutSig) || 0;
@@ -1209,18 +1242,21 @@ async function queryPagesSchema(dbPath, filter = {}, providerId = "feishu") {
       deferred.push(entry);
       continue;
     }
+    if (e.visualDedupKey) seenVisualKeys.add(e.visualDedupKey);
     deckCounts.set(e.deckKey, dUsed + 1);
     sigCounts.set(e.layoutSig, sUsed + 1);
     picked.push(entry);
     if (picked.length >= safeLimit) break;
   }
 
-  // Graceful backfill if diversity cap left fewer than requested
+  // Graceful backfill if diversity cap left fewer than requested (still strictly enforces visual dedup!)
   if (picked.length < safeLimit && deferred.length > 0) {
     for (const entry of deferred) {
       const { e } = entry;
+      if (e.visualDedupKey && seenVisualKeys.has(e.visualDedupKey)) continue;
       const dUsed = deckCounts.get(e.deckKey) || 0;
       if (e.deckKey !== "||" && dUsed >= capPerDeck) continue;
+      if (e.visualDedupKey) seenVisualKeys.add(e.visualDedupKey);
       deckCounts.set(e.deckKey, dUsed + 1);
       picked.push(entry);
       if (picked.length >= safeLimit) break;
@@ -1244,6 +1280,7 @@ async function queryPagesSchema(dbPath, filter = {}, providerId = "feishu") {
       sku: r.content_page_id,
       deckTitle: r.business_topic || r.layout || r.content_page_id,
       deckKey: e.deckKey,
+      visualDedupKey: e.visualDedupKey || undefined,
       slideNo: r.physical_page || 1,
       purpose: r.business_purpose || r.page_type || "general",
       pageType: r.page_type || undefined,

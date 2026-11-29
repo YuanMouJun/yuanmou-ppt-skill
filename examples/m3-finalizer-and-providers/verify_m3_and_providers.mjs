@@ -1450,6 +1450,7 @@ async function testTwoStageArchitectureV040() {
 
     const s3 = assembled.slides.getItem(2);
     s3.getSlot("slot:title").text.set("第二页复用同款母版");
+    s3.getSlot("slot:body").text.set("第二页复用同款母版的正式说明文案。");
     s3.getSlot("slot:hero_img").replace({ path: imgC, fit: "cover" });
 
     const phase2Path = path.join(tmpDir, "phase2_filled.pptx");
@@ -2144,11 +2145,15 @@ async function testRedBlueHardeningV060() {
       mDeck.slides.add({ background: "#FFFFFF" }).shapes.add({ name: "slot:t1", left: 80, top: 80, width: 600, height: 60, text: "默认签收校验母版", textStyle: { fontSize: 24, color: "#111827" } });
       const rMaster = path.join(rDir, "masters.pptx");
       await mDeck.save(rMaster);
+      const cDeck = Presentation.create({ title: "Receipt Candidate" });
+      cDeck.slides.add({ background: "#FFFFFF" }).shapes.add({ name: "slot:t1", left: 80, top: 80, width: 600, height: 60, text: "正式填槽后的页面主标题", textStyle: { fontSize: 24, color: "#111827" } });
+      const rCand = path.join(rDir, "candidate.pptx");
+      await cDeck.save(rCand);
 
       // Without receipt AND without `--require-master-receipt` -> MUST FAIL by default!
       const defFail = spawnSync(
         process.execPath,
-        [deckCliPath, "verify", "--pptx", rMaster, "--master", rMaster, "--out", path.join(rDir, "qa_fail")],
+        [deckCliPath, "verify", "--pptx", rCand, "--master", rMaster, "--out", path.join(rDir, "qa_fail")],
         { encoding: "utf8" }
       );
       assert.notEqual(defFail.status, 0, "verify --master must reject missing master_verified.json BY DEFAULT");
@@ -2157,7 +2162,7 @@ async function testRedBlueHardeningV060() {
       // With explicit `--allow-unverified-master` -> MUST SUCCEED and record `bypassed_explicitly`!
       const allowOk = spawnSync(
         process.execPath,
-        [deckCliPath, "verify", "--pptx", rMaster, "--master", rMaster, "--allow-unverified-master", "--out", path.join(rDir, "qa_allow")],
+        [deckCliPath, "verify", "--pptx", rCand, "--master", rMaster, "--allow-unverified-master", "--out", path.join(rDir, "qa_allow")],
         { encoding: "utf8" }
       );
       assert.equal(allowOk.status, 0, `verify --master --allow-unverified-master should succeed: ${allowOk.stderr}`);
@@ -2378,6 +2383,388 @@ async function testTrialIndexLazyRefreshAnd404Recovery() {
   }
 }
 
+// ============================================================================
+// 9. Test Dual-Layer Visual Dedup (`preview_sha256` & Trial Fingerprint),
+//    Lookbook vs Commercial Isolation, and Left-Hand Board Source Panes
+// ============================================================================
+async function testVisualDedupLookbookAndBoardSources() {
+  console.log("[9/9] Testing visual dedup, lookbook isolation & selection-board source panes...");
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "yuanmou-v066-test-"));
+  const cliPath = path.join(REPO_ROOT, "skills/yuanmou-ppt/scripts/provider_cli.mjs");
+  try {
+    // 9.1 DB WITH `preview_sha256` column (master/lite schema)
+    const dbShaPath = path.join(tmpDir, "with-sha.db");
+    const db1 = new DatabaseSync(dbShaPath);
+    db1.exec(`
+      CREATE TABLE pages (
+        content_page_id TEXT PRIMARY KEY,
+        full_sha256 TEXT,
+        physical_page INTEGER,
+        file_name TEXT,
+        page_type TEXT,
+        business_purpose TEXT,
+        business_topic TEXT,
+        layout TEXT,
+        raw_layout TEXT,
+        raw_visual TEXT,
+        diagram_family TEXT,
+        image_slots INTEGER,
+        text_slots INTEGER,
+        result_slots INTEGER,
+        white_background INTEGER,
+        archetype TEXT,
+        transferability TEXT,
+        capacity_tier TEXT,
+        aesthetic_tier INTEGER,
+        tone_chrome TEXT,
+        preview_file TEXT,
+        preview_sha256 TEXT
+      );
+    `);
+    const ins1 = db1.prepare(`
+      INSERT INTO pages VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+    // Two identical clones across two renamed decks (same preview_sha256!)
+    ins1.run("CP_clone_a", "deck_a", 1, "项目A方案.pdf", "正文页", "案例展示", "品牌推广", "三列对比", "极简浅冷灰纯色背景左置横标右置三竖卡", "极简浅底", "comparison", 0, 4, 0, 1, "comparison_table", "universal", "compact", 5, "light:frameless", "CP_clone_a.png", "sha_identical_001");
+    ins1.run("CP_clone_b", "deck_b", 1, "项目B改名方案.pdf", "正文页", "案例展示", "品牌推广", "三列对比", "极简浅冷灰纯色背景左置横标右置三竖卡", "极简浅底", "comparison", 0, 4, 0, 1, "comparison_table", "universal", "compact", 5, "light:frameless", "CP_clone_b.png", "sha_identical_001");
+    // Real clean business comparison table (universal, 4-star)
+    ins1.run("CP_real_biz", "deck_c", 2, "战略对比分析.pptx", "正文页", "案例展示", "商业竞争分析", "左右对比表", "清晰双栏文字对比表含四个结构维度与顶部结论条", "清爽白底商务", "comparison", 0, 6, 0, 1, "comparison_table", "universal", "tabular", 4, "light:frameless", "CP_real_biz.png", "sha_real_biz_002");
+    // High-end silk scarf lookbook (4-star, scene_specific, editorial_freeform)
+    ins1.run("CP_lookbook", "deck_d", 5, "茶饮品牌升级画册.pdf", "正文页", "作品展示", "视觉画册", "对开画册", "暖驼底中央置对开花册左页丝巾微距右页纹样插画", "杂志质感高定", null, 2, 2, 0, 1, "editorial_freeform", "scene_specific", "compact", 4, "light:frameless", "CP_lookbook.png", "sha_lookbook_003");
+    // Mediocre 3-star editorial slide (universal)
+    ins1.run("CP_avg_edit", "deck_e", 3, "常规汇报模板.pptx", "正文页", "方法论", "视觉画册", "左右分栏", "普通左右文字配图排版常规办公模板风格", "普通办公风", null, 1, 4, 0, 1, "editorial_freeform", "universal", "compact", 3, "light:frameless", "CP_avg_edit.png", "sha_avg_edit_004");
+    db1.close();
+
+    clearSlideIndexCache();
+    // Test A: preview_sha256 deduplicates CP_clone_a / CP_clone_b
+    const resDedup = await querySlideIndexDb(dbShaPath, { archetype: "comparison_table", limit: 5 }, "local");
+    const cloneHits = resDedup.filter((x) => x.contentPageId === "CP_clone_a" || x.contentPageId === "CP_clone_b");
+    assert.equal(cloneHits.length, 1, "Expected identical preview_sha256 clones to be deduplicated to 1 slot");
+    assert.ok(cloneHits[0].visualDedupKey === "sha:sha_identical_001");
+
+    // Test B: excludeVisualKeys blocks the sibling clone on the next page!
+    const resNextPage = await querySlideIndexDb(
+      dbShaPath,
+      { archetype: "comparison_table", excludeVisualKeys: [cloneHits[0].visualDedupKey], limit: 5 },
+      "local"
+    );
+    assert.equal(
+      resNextPage.some((x) => x.contentPageId === "CP_clone_a" || x.contentPageId === "CP_clone_b"),
+      false,
+      "Expected excludeVisualKeys to suppress sibling visual clone across pages"
+    );
+
+    // Test C: Generic commercial case search suppresses scene_specific lookbook; lookbook query promotes it!
+    const resBizCase = await querySlideIndexDb(dbShaPath, { purpose: "案例展示", archetype: "comparison_table", limit: 5 }, "local");
+    const idxBiz = resBizCase.findIndex((x) => x.contentPageId === "CP_real_biz");
+    const idxLookBiz = resBizCase.findIndex((x) => x.contentPageId === "CP_lookbook");
+    assert.ok(idxBiz >= 0 && (idxLookBiz === -1 || idxBiz < idxLookBiz), "Business case search must rank universal business slide ahead of scene_specific lookbook");
+
+    const resLookbook = await querySlideIndexDb(
+      dbShaPath,
+      { archetype: "editorial_freeform", topic: "视觉画册", allowSceneSpecific: true, crossDomain: true, limit: 5 },
+      "local"
+    );
+    assert.equal(resLookbook[0].contentPageId, "CP_lookbook", "Explicit lookbook query with allowSceneSpecific must promote 4-star high-end lookbook to #1");
+    assert.ok(resLookbook[0].matchReasons?.includes("画册/视觉专属"));
+
+    // 9.2 DB WITHOUT `preview_sha256` column (simulating R2 public trial DB!)
+    const dbNoShaPath = path.join(tmpDir, "trial-no-sha.db");
+    const db2 = new DatabaseSync(dbNoShaPath);
+    db2.exec(`
+      CREATE TABLE pages (
+        content_page_id TEXT PRIMARY KEY,
+        file_name TEXT,
+        page_type TEXT,
+        business_purpose TEXT,
+        business_topic TEXT,
+        layout TEXT,
+        raw_layout TEXT,
+        raw_visual TEXT,
+        diagram_family TEXT,
+        image_slots INTEGER,
+        text_slots INTEGER,
+        result_slots INTEGER,
+        white_background INTEGER,
+        archetype TEXT,
+        transferability TEXT,
+        capacity_tier TEXT,
+        aesthetic_tier INTEGER,
+        tone_chrome TEXT,
+        preview_file TEXT
+      );
+    `);
+    const ins2 = db2.prepare(`INSERT INTO pages VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+    ins2.run("CP_t1", "方案一.pdf", "正文页", "案例展示", "品牌", "三列对比", "极简浅冷灰纯色背景左置大悦城横标右侧并列三张竖卡", "极简浅灰底", "comparison", 3, 4, 0, 1, "comparison_table", "universal", "compact", 5, "light:frameless", "CP_t1.png");
+    ins2.run("CP_t2", "方案二.pdf", "正文页", "案例展示", "品牌", "三列对比", "极简浅冷灰纯色背景左置大悦城横标右侧并列三张竖卡", "极简浅灰底", "comparison", 3, 4, 0, 1, "comparison_table", "universal", "compact", 5, "light:frameless", "CP_t2.png");
+    ins2.run("CP_t3", "方案三.pptx", "正文页", "方法论", "咨询", "四列矩阵", "顶部蓝色标题栏中部四列等宽业务能力卡片与底部总结", "清爽商务白底", "matrix", 0, 6, 0, 1, "matrix_grid", "universal", "compact", 4, "light:frameless", "CP_t3.png");
+    db2.close();
+
+    clearSlideIndexCache();
+    const resNoSha = await querySlideIndexDb(dbNoShaPath, { archetype: "comparison_table", limit: 5 }, "local");
+    const trialCloneHits = resNoSha.filter((x) => x.contentPageId === "CP_t1" || x.contentPageId === "CP_t2");
+    assert.equal(trialCloneHits.length, 1, "Expected fallback visual fingerprint to deduplicate clones when preview_sha256 column is absent");
+    assert.ok(trialCloneHits[0].visualDedupKey?.startsWith("fp:"));
+
+    // 9.3 CLI end-to-end test: batch-search left source panes (image, inline md, md file, missing warning) + single search --source-md-file
+    const localLibDir = path.join(tmpDir, "local_lib");
+    const previewsDir = path.join(localLibDir, "previews");
+    await fs.mkdir(previewsDir, { recursive: true });
+    await fs.copyFile(dbShaPath, path.join(localLibDir, "ppt-index.db"));
+    const dummyPng = encodeRgbaPng(16, 9, Buffer.alloc(16 * 9 * 4, 200));
+    const srcImgPath = path.join(tmpDir, "src_slide_1.png");
+    await fs.writeFile(srcImgPath, dummyPng);
+    for (const id of ["CP_clone_a", "CP_clone_b", "CP_real_biz", "CP_lookbook", "CP_avg_edit"]) {
+      await fs.writeFile(path.join(previewsDir, `${id}.png`), dummyPng);
+    }
+    const srcMdFilePath = path.join(tmpDir, "p2_doc.md");
+    await fs.writeFile(srcMdFilePath, "原始资料段落：2026 Q3 营收增长 38%，核销率达 72%。", "utf8");
+
+    const planPath = path.join(tmpDir, "plan.json");
+    await fs.writeFile(
+      planPath,
+      JSON.stringify({
+        deck: { title: "测试看板源对照" },
+        pages: [
+          {
+            pageId: "p1",
+            pageBadge: "P1",
+            pageTitle: "原稿图改版页",
+            archetype: "comparison_table",
+            sourceImagePath: "./src_slide_1.png",
+          },
+          {
+            pageId: "p2",
+            pageBadge: "P2",
+            pageTitle: "Word原文对照页",
+            archetype: "comparison_table",
+            copyPolicy: "preserve",
+            sourceMarkdownFile: "./p2_doc.md",
+          },
+          {
+            pageId: "p3",
+            pageBadge: "P3",
+            pageTitle: "一句话策划文案页",
+            archetype: "editorial_freeform",
+            topic: "视觉画册",
+            allowSceneSpecific: true,
+            sourceMarkdown: "核心论点：东方丝巾高定视觉升级\n- 材质微距细节\n- 礼盒纹样延展",
+          },
+          {
+            pageId: "p4",
+            pageBadge: "P4",
+            pageTitle: "缺源告警测试页",
+            brief: "仅有简短摘要",
+            archetype: "comparison_table",
+          },
+        ],
+      }),
+      "utf8"
+    );
+
+    const boardHtmlPath = path.join(tmpDir, "board.html");
+    const env = { ...process.env, YUANMOU_LOCAL_DIR: localLibDir, YUANMOU_OFFLINE: "1" };
+    const batchRes = spawnSync(
+      process.execPath,
+      [cliPath, "batch-search", "--provider", "local", "--plan", planPath, "--out", boardHtmlPath, "--limit", "3"],
+      { encoding: "utf8", env }
+    );
+    assert.equal(batchRes.status, 0, `batch-search failed: ${batchRes.stderr}`);
+    const batchJson = JSON.parse(batchRes.stdout);
+    assert.deepEqual(batchJson.missingSourcePages, ["P4"], "Expected missingSourcePages to flag only P4");
+    assert.ok(Array.isArray(batchJson.warnings) && batchJson.warnings.length === 1, "Expected structured warning for missing source");
+
+    // Cross-page visual dedup check: P1 picks one clone, P2 must NOT get the sibling clone!
+    const p1Ids = batchJson.sections[0].candidates.map((c) => c.contentPageId);
+    const p2Ids = batchJson.sections[1].candidates.map((c) => c.contentPageId);
+    assert.equal(p1Ids.filter((id) => id.startsWith("CP_clone_")).length, 1);
+    assert.equal(p2Ids.filter((id) => id.startsWith("CP_clone_")).length, 0, "Expected batch-search cross-page visual dedup to block sibling clone on P2");
+
+    const boardHtml = await fs.readFile(boardHtmlPath, "utf8");
+    assert.ok(boardHtml.includes("原稿页面参考（点击放大）"), "Expected P1 slide image source header");
+    assert.ok(boardHtml.includes("原始资料文本（逐字对照）"), "Expected P2 verbatim doc source header");
+    assert.ok(boardHtml.includes("原始资料段落：2026 Q3 营收增长 38%"), "Expected P2 markdown file content");
+    assert.ok(boardHtml.includes("本页策划文案（拟上屏要点）"), "Expected P3 planned copy source header");
+    assert.ok(boardHtml.includes("东方丝巾高定视觉升级"), "Expected P3 inline markdown content");
+    assert.ok(boardHtml.includes("原稿/原文未传入（仅摘要）"), "Expected P4 missing-source fallback notice");
+
+    // Single search-slides --source-md-file test
+    const singleBoardPath = path.join(tmpDir, "single_board.html");
+    const singleRes = spawnSync(
+      process.execPath,
+      [
+        cliPath,
+        "search-slides",
+        "--provider",
+        "local",
+        "--archetype",
+        "comparison_table",
+        "--copy-policy",
+        "preserve",
+        "--source-md-file",
+        srcMdFilePath,
+        "--out",
+        singleBoardPath,
+        "--limit",
+        "3",
+      ],
+      { encoding: "utf8", env }
+    );
+    assert.equal(singleRes.status, 0, `search-slides failed: ${singleRes.stderr}`);
+    const singleJson = JSON.parse(singleRes.stdout);
+    assert.equal(singleJson.missingSourcePages, undefined, "Expected no missingSourcePages when --source-md-file is passed");
+    const singleHtml = await fs.readFile(singleBoardPath, "utf8");
+    assert.ok(singleHtml.includes("原始资料文本（逐字对照）") && singleHtml.includes("2026 Q3 营收增长 38%"));
+
+    console.log("  [PASS] Dual-layer visual dedup, cross-page clone block, lookbook isolation & left-hand board source panes verified!");
+  } finally {
+    clearSlideIndexCache();
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+}
+
+async function testImportedNotesUnchangedSlotAndNarrowOrphan() {
+  console.log("\n=== [10/10] Testing ImportedSlide.notes, unchanged_slot_leak & narrow_shape_orphan_wrap ===");
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "ym_v066_gates_"));
+  try {
+    // 1) Build a Phase-1 master with a long placeholder slot, a short badge slot ("01"), a fixed slot, and an ellipse
+    const masterDeck = Presentation.create({ title: "Phase-1 Master" });
+    const ms = masterDeck.slides.add({ background: "#F8FAFC" });
+    ms.shapes.add({
+      name: "slot:badge",
+      geometry: "roundRect",
+      borderRadius: 6,
+      position: { left: 60, top: 40, width: 48, height: 32 },
+      fill: "#1E293B",
+      line: { fill: "none" },
+      text: "01",
+      textStyle: { fontSize: 14, bold: true, color: "#FFFFFF", alignment: "center", verticalAlignment: "middle" },
+    });
+    ms.shapes.add({
+      name: "slot:fixed_brand",
+      geometry: "textbox",
+      position: { left: 120, top: 40, width: 320, height: 32 },
+      text: "渊眸策略官方演示框架体系",
+      textStyle: { fontSize: 13, color: "#64748B" },
+    });
+    ms.shapes.add({
+      name: "slot:right_head",
+      geometry: "roundRect",
+      borderRadius: 8,
+      position: { left: 60, top: 100, width: 520, height: 48 },
+      fill: "#0F3A7D",
+      line: { fill: "none" },
+      text: "右卡抬头占位：核心增长路径总结",
+      textStyle: { fontSize: 18, bold: true, color: "#FFFFFF", alignment: "center", verticalAlignment: "middle" },
+    });
+    ms.shapes.add({
+      name: "slot:circle_node",
+      geometry: "ellipse",
+      position: { left: 120, top: 220, width: 112, height: 112 },
+      fill: "#8C6D46",
+      line: { fill: "none" },
+      text: "占位",
+      textStyle: { fontSize: 14, bold: true, color: "#FFFFFF", alignment: "center", verticalAlignment: "middle" },
+    });
+    const masterPath = path.join(tmpDir, "masters.pptx");
+    await masterDeck.save(masterPath);
+
+    // 2) Assemble Phase-2 deck: leave `slot:right_head` untouched (must trigger unchanged_slot_leak!),
+    //    put "门牌地址" in tight ellipse (must trigger narrow_shape_orphan_wrap!), and write multi-line notes!
+    const badPhase2 = await assembleDeck({
+      base: masterPath,
+      sources: { m: masterPath },
+      slides: [{ from: "m", slide: 1 }],
+    });
+    const sBad = badPhase2.slides.getItem(0);
+    sBad.getSlot("slot:circle_node").text.set("门牌地址");
+    sBad.setNotes("【第一行开场】\n第二行补充细节\n\n第三行收尾");
+    const badPath = path.join(tmpDir, "phase2_bad.pptx");
+    await badPhase2.save(badPath);
+
+    // Verify speaker notes round-trip & OOXML multi-paragraph structure
+    const badZip = readZipBuffer(await fs.readFile(badPath));
+    const notesXml = badZip.get("ppt/notesSlides/notesSlide1.xml")?.toString("utf8") || "";
+    assert.ok(notesXml.includes("【第一行开场】") && notesXml.includes("第二行补充细节"), "Expected notesSlide1.xml written by ImportedSlide.setNotes");
+    assert.ok((notesXml.match(/<a:p>/g) || []).length >= 4, "Expected multi-line notes split into distinct <a:p> paragraphs");
+    const ctXml = badZip.get("[Content_Types].xml")?.toString("utf8") || "";
+    assert.ok(ctXml.includes('PartName="/ppt/notesSlides/notesSlide1.xml"'), "Expected notesSlide1.xml override in [Content_Types].xml");
+    const reloaded = await Presentation.load(badPath);
+    assert.equal(reloaded.slides.getItem(0).notes.text, "【第一行开场】\n第二行补充细节\n\n第三行收尾");
+
+    // Verify unchanged_slot_leak catches `slot:right_head` while exempting `slot:badge` ("01") and `slot:fixed_brand`!
+    const badMasterAudit = await auditMasterSlotIntegrity({
+      masterPptxPath: masterPath,
+      finalPptxPath: badPath,
+      slideMap: [{ slide: 1, masterSlide: 1 }],
+    });
+    assert.equal(badMasterAudit.passed, false, "Expected auditMasterSlotIntegrity to fail on unchanged long slot");
+    const leakSlots = badMasterAudit.issues.filter((i) => i.code === "unchanged_slot_leak").map((i) => i.slot);
+    assert.deepEqual(leakSlots, ["slot:right_head"], "Expected ONLY slot:right_head flagged (badge & slot:fixed_* exempted)");
+
+    // Verify narrow_shape_orphan_wrap catches "门牌地址" inside 104px ellipse (inscribed ~58px)!
+    let orphanErr = null;
+    try {
+      await finalizeDeck({
+        candidatePptxPath: badPath,
+        outputPath: path.join(tmpDir, "out_bad.pptx"),
+        renderSlides: false,
+      });
+    } catch (e) {
+      orphanErr = e;
+    }
+    assert.ok(orphanErr && orphanErr.validationReport, "Expected finalizeDeck to block narrow_shape_orphan_wrap");
+    assert.ok(
+      orphanErr.validationReport.issues.some((i) => i.code === "narrow_shape_orphan_wrap" && i.element === "slot:circle_node"),
+      "Expected narrow_shape_orphan_wrap on slot:circle_node"
+    );
+
+    // 3) Fix both issues & clear notes -> must pass cleanly and remove notesSlide1.xml cleanly!
+    const goodPhase2 = await assembleDeck({
+      base: masterPath,
+      sources: { m: masterPath },
+      slides: [{ from: "m", slide: 1 }],
+    });
+    const sGood = goodPhase2.slides.getItem(0);
+    sGood.getSlot("slot:right_head").text.set("四步闭环让本地用户一搜即见");
+    sGood.getSlot("slot:circle_node").text.set("门牌号");
+    sGood.notes.text = "保留演讲备注行一\n保留演讲备注行二";
+    const goodPath = path.join(tmpDir, "phase2_good.pptx");
+    await goodPhase2.save(goodPath);
+
+    const goodMasterAudit = await auditMasterSlotIntegrity({
+      masterPptxPath: masterPath,
+      finalPptxPath: goodPath,
+      slideMap: [{ slide: 1, masterSlide: 1 }],
+    });
+    assert.equal(goodMasterAudit.passed, true, `Expected good masterAudit to pass, got: ${JSON.stringify(goodMasterAudit.issues)}`);
+
+    const goodFin = await finalizeDeck({
+      candidatePptxPath: goodPath,
+      outputPath: path.join(tmpDir, "out_good.pptx"),
+      renderSlides: false,
+    });
+    assert.equal(goodFin.passed, true, "Expected fixed ellipse (3-char CJK) to pass finalizeDeck");
+
+    // Verify clearing notes removes the part and Content_Types override
+    const clearedDeck = await Presentation.load(goodPath);
+    clearedDeck.slides.getItem(0).notes.text = "";
+    const clearedPath = path.join(tmpDir, "phase2_cleared.pptx");
+    await clearedDeck.save(clearedPath);
+    const clearedZip = readZipBuffer(await fs.readFile(clearedPath));
+    assert.equal(clearedZip.has("ppt/notesSlides/notesSlide1.xml"), false, "Expected cleared notesSlide1.xml removed");
+    assert.equal(
+      (clearedZip.get("[Content_Types].xml")?.toString("utf8") || "").includes("notesSlide1.xml"),
+      false,
+      "Expected cleared notesSlide1.xml override removed from [Content_Types].xml"
+    );
+
+    console.log("  [PASS] ImportedSlide.notes multi-paragraph round-trip, unchanged_slot_leak (zero false positives) & narrow_shape_orphan_wrap verified!");
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+}
+
 async function main() {
   await testPluggableProviders();
   await testM3Finalizer();
@@ -2387,7 +2774,9 @@ async function main() {
   await testTwoStageArchitectureV040();
   await testRedBlueHardeningV060();
   await testTrialIndexLazyRefreshAnd404Recovery();
-  console.log("\nALL PROVIDER SPI + M3 FINALIZER + SKILL UPDATER + V0.1.6 + SELECTION ENGINE 2.0 + V0.4.0/V0.5.0/V0.6.0/V0.6.3 ARCHITECTURE TESTS PASSED!");
+  await testVisualDedupLookbookAndBoardSources();
+  await testImportedNotesUnchangedSlotAndNarrowOrphan();
+  console.log("\nALL 10 PROVIDER SPI + M3 FINALIZER + SKILL UPDATER + SELECTION ENGINE 2.0 + V0.4.0–V0.6.6 ARCHITECTURE TESTS PASSED!");
 }
 
 main().catch((err) => {

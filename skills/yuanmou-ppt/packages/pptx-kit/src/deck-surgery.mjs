@@ -10,6 +10,7 @@ import { TableElement } from "./tables.mjs";
 import { ChartElement } from "./charts.mjs";
 import { normalizeParagraphs } from "./richtext.mjs";
 import { composeIntoSlide } from "./compose.mjs";
+import { buildNotesSlideXml } from "./package-builder.mjs";
 import {
   buildZipBuffer,
   escapeXmlAttr,
@@ -505,9 +506,40 @@ export class ImportedSlide {
     this._rels = parseRelsMap(deck._readText(this.relsPath));
     this._elements = [];
     this._injectedElements = [];
+    this._notesText = this._readNotesFromPackage();
+    this._notesDirty = false;
+
+    const slideRef = this;
+    this.notes = {
+      get text() {
+        return slideRef._notesText;
+      },
+      set text(val) {
+        slideRef._notesText = val === undefined || val === null ? "" : String(val);
+        slideRef._notesDirty = true;
+      },
+    };
 
     this._parseElements();
     this._setupHybridAuthoringApis();
+  }
+
+  _readNotesFromPackage() {
+    const notesRel = this._rels.find((r) => String(r.type || "").endsWith("/notesSlide"));
+    if (!notesRel || !notesRel.target) return "";
+    const notesPartPath = resolvePosixPart(this.partPath, notesRel.target);
+    const notesXml = this.presentation._readText(notesPartPath);
+    if (!notesXml) return "";
+    const spBlocks = findTopLevelTagBlocks(notesXml, ["p:sp"]);
+    const bodySp =
+      spBlocks.find((b) => /<p:ph\b[^>]*\btype="body"/.test(b.xml)) ||
+      spBlocks.find((b) => !/<p:ph\b[^>]*\btype="(?:sldImg|sldNum|hdr|ftr|dt)"/.test(b.xml) && /<a:t>/.test(b.xml));
+    return bodySp ? extractPlainTextFromXml(bodySp.xml) : "";
+  }
+
+  setNotes(text) {
+    this.notes.text = text;
+    return this;
   }
 
   _setupHybridAuthoringApis() {
@@ -845,6 +877,49 @@ export class ImportedSlide {
       }
     }
 
+    // Flush speaker notes (`ppt/notesSlides/notesSlideN.xml`) if modified on this ImportedSlide
+    if (this._notesDirty) {
+      const existingNotesRel = this._rels.find((r) => String(r.type || "").endsWith("/notesSlide"));
+      const notesPartPath =
+        existingNotesRel && existingNotesRel.target
+          ? resolvePosixPart(this.partPath, existingNotesRel.target)
+          : `ppt/notesSlides/notesSlide${this.slideNumber}.xml`;
+      const notesBaseName = path.posix.basename(notesPartPath);
+      const notesRelsPath = path.posix.join(
+        path.posix.dirname(notesPartPath),
+        "_rels",
+        `${notesBaseName}.rels`
+      );
+      const slideBaseName = path.posix.basename(this.partPath);
+
+      if (String(this._notesText || "").trim()) {
+        this.presentation._writeText(notesPartPath, buildNotesSlideXml(this._notesText));
+        this.presentation._writeText(
+          notesRelsPath,
+          serializeRelsMap([
+            { id: "rId1", type: `${NS_R}/slide`, target: `../slides/${slideBaseName}` },
+          ])
+        );
+        if (!existingNotesRel) {
+          this._rels.push({
+            id: this._nextRelId(),
+            type: `${NS_R}/notesSlide`,
+            target: `../notesSlides/${notesBaseName}`,
+          });
+        }
+        this.presentation._ensureContentTypeOverride(
+          `/${notesPartPath}`,
+          "application/vnd.openxmlformats-officedocument.presentationml.notesSlide+xml"
+        );
+      } else {
+        this._rels = this._rels.filter((r) => !String(r.type || "").endsWith("/notesSlide"));
+        this.presentation._files.delete(notesPartPath);
+        this.presentation._files.delete(notesRelsPath);
+        this.presentation._removeContentTypeOverride(`/${notesPartPath}`);
+      }
+      this._notesDirty = false;
+    }
+
     // Prune orphaned image/chart relationships whose rId was deleted or replaced in `finalSlideXml`
     const prunedRels = this._rels.filter((r) => {
       const t = String(r.type || "");
@@ -956,6 +1031,15 @@ export class ImportedPresentation {
         `<Override PartName="${escapeXmlAttr(partNameWithLeadingSlash)}" ContentType="${escapeXmlAttr(mime)}"/></Types>`
       );
       this._writeText("[Content_Types].xml", ct);
+    }
+  }
+
+  _removeContentTypeOverride(partNameWithLeadingSlash) {
+    let ct = this._readText("[Content_Types].xml");
+    const escaped = partNameWithLeadingSlash.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const nextCt = ct.replace(new RegExp(`<Override\\b[^>]*\\bPartName="${escaped}"[^>]*\\/>`, "g"), "");
+    if (nextCt !== ct) {
+      this._writeText("[Content_Types].xml", nextCt);
     }
   }
 
@@ -2133,6 +2217,37 @@ export async function auditMasterSlotIntegrity({
               areaRatio: Number(areaRatio.toFixed(2)),
               centerDriftPx: Math.round(centerDrift),
               message: `Slide ${slide} text slot "${mEl.name}" drifted from master #${masterSlide} geometry (area ratio ${areaRatio.toFixed(2)}, center drift ${Math.round(centerDrift)}px)`,
+            });
+          }
+        }
+      }
+
+      // Guard against Phase-2 forgetting to replace a Phase-1 text slot (`unchanged_slot_leak`).
+      // Excludes short structural labels ("01", "VS", "Q1", "STEP 1") and explicit `slot:fixed_*` slots to avoid false positives.
+      if (
+        isNamedSlot &&
+        fMatch &&
+        mEl.kind !== "image" &&
+        !mEl.hasImageFill &&
+        !/^slot[:_-]fixed(?:[:_-]|$)/i.test(mEl.name || "")
+      ) {
+        const mText = extractPlainTextFromXml(mEl._rawXml || "").replace(/\s+/g, " ").trim();
+        const fText = extractPlainTextFromXml(fMatch._rawXml || "").replace(/\s+/g, " ").trim();
+        if (mText && fText && mText === fText) {
+          const compact = mText.replace(/\s+/g, "");
+          const cjkCount = (compact.match(/[\u4e00-\u9fff]/g) || []).length;
+          const looksPlaceholder =
+            isPlaceholderText(mText) ||
+            /(?:占位|待填|示例文案|主标题|副标题|核心结论一句话|正文内容|Lorem|TBD|XXX)/i.test(mText);
+          if (looksPlaceholder || cjkCount >= 6 || compact.length >= 14) {
+            issues.push({
+              severity: "fail",
+              code: "unchanged_slot_leak",
+              slide,
+              masterSlide,
+              slot: mEl.name,
+              text: mText.slice(0, 48),
+              message: `Slide ${slide} text slot "${mEl.name}" is still identical to Phase-1 master #${masterSlide} ("${mText.slice(0, 36)}") — replace it in Phase 2 or rename to slot:fixed_* if intentionally constant`,
             });
           }
         }

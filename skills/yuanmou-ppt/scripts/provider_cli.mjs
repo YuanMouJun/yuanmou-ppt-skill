@@ -217,11 +217,21 @@ async function buildMultiPageSelectionBoardHtml(sections, outHtmlPath, options =
       ? `<div class="fallback-banner">提示：当前库内高结构匹配偏少，如候选不理想可直接按离线高定语法卡 <code>${escapeHtml(sec.offlinePatternHint || "references/offline-layout-patterns.md")}</code> 原生绘制。</div>`
       : "";
 
-    // Optional left-hand source preview (image or verbatim Markdown)
+    // Left-hand source preview (original slide image OR verbatim source document / planned copy)
     let sourceColHtml = "";
-    const hasSrcImg = sec.sourceImagePath && existsSync(sec.sourceImagePath);
+    let missingSourceNoticeHtml = "";
+    const hasSrcImg = Boolean(sec.sourceImagePath && existsSync(sec.sourceImagePath));
     const hasSrcMd = Boolean(sec.sourceMarkdown && String(sec.sourceMarkdown).trim());
     if (hasSrcImg || hasSrcMd) {
+      const srcHeadLabel =
+        sec.sourceLabel ||
+        (hasSrcImg && hasSrcMd
+          ? "原稿页面与原文对照"
+          : hasSrcImg
+            ? "原稿页面参考（点击放大）"
+            : sec.copyPolicy === "preserve"
+              ? "原始资料文本（逐字对照）"
+              : "本页策划文案（拟上屏要点）");
       let inner = "";
       if (hasSrcImg) {
         const sUrl = portable
@@ -232,7 +242,11 @@ async function buildMultiPageSelectionBoardHtml(sections, outHtmlPath, options =
       if (hasSrcMd) {
         inner += `<pre class="src-md">${escapeHtml(sec.sourceMarkdown)}</pre>`;
       }
-      sourceColHtml = `<aside class="src-pane"><div class="src-head">原稿内容（原文保真）</div>${inner}</aside>`;
+      sourceColHtml = `<aside class="src-pane"><div class="src-head">${escapeHtml(srcHeadLabel)}</div>${inner}</aside>`;
+    } else if (brief) {
+      missingSourceNoticeHtml = `<div class="src-missing-bar"><strong>原稿/原文未传入（仅摘要）</strong>：${escapeHtml(brief)}</div>`;
+    } else {
+      missingSourceNoticeHtml = `<div class="src-missing-bar"><strong>提示：本页未附原稿图（sourceImagePath）或原文/策划文案（sourceMarkdown）</strong>，建议对照本页大纲选版。</div>`;
     }
 
     const cards = [];
@@ -299,6 +313,7 @@ async function buildMultiPageSelectionBoardHtml(sections, outHtmlPath, options =
           <span class="sec-status" id="st-${escapeHtml(pageId)}">未选（单选）</span>
         </div>
         ${fallbackBanner}
+        ${missingSourceNoticeHtml}
         ${bodyLayout}
       </section>`);
   }
@@ -328,14 +343,15 @@ async function buildMultiPageSelectionBoardHtml(sections, outHtmlPath, options =
     .sec-status { font-size: 12.5px; padding: 5px 12px; border-radius: 999px; background: #1E293B; color: #94A3B8; border: 1px solid #334155; font-weight: 600; }
     .sec-status.picked { background: #0C4A6E; color: #7DD3FC; border-color: #38BDF8; }
     .fallback-banner { background: #2E1F0F; border: 1px solid #B45309; color: #FDE68A; border-radius: 8px; padding: 8px 12px; font-size: 12.5px; margin-bottom: 14px; }
-    .split-body { display: grid; grid-template-columns: 280px 1fr; gap: 18px; align-items: start; }
+    .src-missing-bar { background: #1E1B2E; border: 1px dashed #6366F1; color: #C7D2FE; border-radius: 8px; padding: 8px 12px; font-size: 12.5px; margin-bottom: 14px; line-height: 1.5; }
+    .split-body { display: grid; grid-template-columns: 260px 1fr; gap: 16px; align-items: start; }
     @media (max-width: 960px) { .split-body { grid-template-columns: 1fr; } }
     .src-pane { background: #0D1627; border: 1px solid #24324A; border-radius: 10px; padding: 12px; }
     .src-head { font-size: 12px; font-weight: 700; color: #7DD3FC; margin-bottom: 8px; }
     .src-img { width: 100%; border-radius: 6px; overflow: hidden; cursor: zoom-in; margin-bottom: 8px; background: #080E1A; }
     .src-img img { width: 100%; display: block; object-fit: contain; }
     .src-md { margin: 0; white-space: pre-wrap; word-break: break-word; font-family: inherit; font-size: 12px; color: #CBD5E1; max-height: 360px; overflow-y: auto; line-height: 1.5; }
-    .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 16px; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(270px, 1fr)); gap: 14px; }
     .card { background: #18253C; border: 2px solid #2A3A55; border-radius: 10px; overflow: hidden; display: flex; flex-direction: column; transition: border-color .15s, background .15s; }
     .card.selected { border-color: #38BDF8; background: #162E52; }
     .thumb { width: 100%; aspect-ratio: 16/9; background: #080E1A; display: flex; align-items: center; justify-content: center; cursor: zoom-in; border-bottom: 1px solid #24324A; }
@@ -508,7 +524,19 @@ async function buildMultiPageSelectionBoardHtml(sections, outHtmlPath, options =
 
 async function buildSelectionBoardHtml(candidates, outHtmlPath, slideLabel = "当前待排页", options = {}) {
   return buildMultiPageSelectionBoardHtml(
-    [{ pageId: "p1", pageBadge: "P1", pageTitle: slideLabel, brief: "", candidates }],
+    [
+      {
+        pageId: "p1",
+        pageBadge: "P1",
+        pageTitle: slideLabel,
+        brief: options.brief || "",
+        copyPolicy: options.copyPolicy || "distill",
+        sourceImagePath: options.sourceImagePath,
+        sourceMarkdown: options.sourceMarkdown,
+        sourceLabel: options.sourceLabel,
+        candidates,
+      },
+    ],
     outHtmlPath,
     options
   );
@@ -627,6 +655,7 @@ async function main() {
       "copy-policy": { type: "string" },
       tone: { type: "string" },
       "cross-domain": { type: "boolean" },
+      "allow-scene-specific": { type: "boolean" },
       "exclude-keywords": { type: "string" },
       blacklist: { type: "string" },
       "target-images": { type: "string" },
@@ -651,6 +680,11 @@ async function main() {
       "contact-sheet": { type: "string" },
       "chrome-policy": { type: "string" },
       "slide-label": { type: "string" },
+      brief: { type: "string" },
+      "source-image": { type: "string" },
+      "source-md": { type: "string" },
+      "source-md-file": { type: "string" },
+      "source-label": { type: "string" },
       plan: { type: "string" },
       picks: { type: "string" },
       deck: { type: "string" },
@@ -717,6 +751,7 @@ async function main() {
       copyPolicy: values["copy-policy"] || "distill",
       tone: values.tone,
       crossDomain: Boolean(values["cross-domain"]),
+      allowSceneSpecific: values["allow-scene-specific"] ? true : undefined,
       excludeKeywords: values["exclude-keywords"],
       blacklistPath: values.blacklist,
       targetImages: values["target-images"] !== undefined ? Number(values["target-images"]) : undefined,
@@ -743,12 +778,34 @@ async function main() {
     if (values["fetch-previews"] || values.out || values["contact-sheet"]) {
       await fetchPreviewsForItems(provider, items);
     }
+    let sourceImagePath = values["source-image"] ? path.resolve(values["source-image"]) : undefined;
+    let sourceMarkdown = values["source-md"] || undefined;
+    if (!sourceMarkdown && values["source-md-file"]) {
+      const mdPath = path.resolve(values["source-md-file"]);
+      if (existsSync(mdPath)) {
+        sourceMarkdown = await fs.readFile(mdPath, "utf8");
+      }
+    }
+    const hasBoardSource =
+      Boolean(sourceImagePath && existsSync(sourceImagePath)) ||
+      Boolean(sourceMarkdown && String(sourceMarkdown).trim());
     let boardPath = null;
+    const warnings = [];
     if (values.out) {
       boardPath = await buildSelectionBoardHtml(items, values.out, values["slide-label"] || "当前待排页", {
         portable: Boolean(values.portable),
         chromePolicy: values["chrome-policy"] || "keep_all",
+        copyPolicy: values["copy-policy"] || "distill",
+        brief: values.brief || "",
+        sourceImagePath,
+        sourceMarkdown,
+        sourceLabel: values["source-label"],
       });
+      if (!hasBoardSource) {
+        warnings.push(
+          "选版看板未附原稿图（--source-image）或原文/策划文案（--source-md / --source-md-file）：原始资料为 PPT/PDF 请传原页渲染图，非 PPT/纯文本资料请贴出对应文本对照。"
+        );
+      }
     }
     const sheet = await maybeBuildContactSheet(
       [{ pageId: "p1", pageBadge: "P1", pageTitle: values["slide-label"] || "当前待排页", candidates: items }],
@@ -761,6 +818,8 @@ async function main() {
           searchMs,
           count: items.length,
           selectionBoardHtml: boardPath,
+          missingSourcePages: values.out && !hasBoardSource ? ["P1"] : undefined,
+          warnings: warnings.length > 0 ? warnings : undefined,
           contactSheet: sheet.path,
           contactSheetSkipped: sheet.skipped || undefined,
           items,
@@ -779,16 +838,27 @@ async function main() {
         "batch-search requires --plan <pages.json> [--fetch-previews] [--out <selection_board.html>] [--auto-pick] [--blueprint <deck_blueprint.json>]"
       );
     }
-    const raw = JSON.parse(await fs.readFile(path.resolve(values.plan), "utf8"));
+    const planAbsPath = path.resolve(values.plan);
+    const planDir = path.dirname(planAbsPath);
+    const raw = JSON.parse(await fs.readFile(planAbsPath, "utf8"));
     const deckMeta = Array.isArray(raw) ? {} : (raw.deck || raw.meta || {});
     const pageSpecs = Array.isArray(raw) ? raw : (raw.pages || raw.sections || []);
     const autoPick = Boolean(values["auto-pick"]);
     const defaultLimit = values.limit ? Number(values.limit) : autoPick ? 1 : 3;
     const chromePolicy = values["chrome-policy"] || deckMeta.chromePolicy || (pageSpecs.length <= 1 ? "keep_all" : "auto");
     const globalExclude = new Set();
+    const globalExcludeVisualKeys = new Set();
+    const missingSourcePages = [];
     const sections = [];
     const previewQueue = [];
     let prevTopLayoutSig = null;
+
+    const resolvePlanAssetPath = (p) => {
+      if (!p) return undefined;
+      if (path.isAbsolute(p)) return p;
+      const relToPlan = path.resolve(planDir, p);
+      return existsSync(relToPlan) ? relToPlan : path.resolve(p);
+    };
 
     const t0 = performance.now();
     for (let i = 0; i < pageSpecs.length; i++) {
@@ -798,6 +868,7 @@ async function main() {
         ...(Array.isArray(specFilter.exclude) ? specFilter.exclude : specFilter.exclude ? [specFilter.exclude] : []),
         ...(spec.uniqueAcrossPages !== false ? [...globalExclude] : []),
       ];
+      const mergedExcludeVisualKeys = spec.uniqueAcrossPages !== false ? [...globalExcludeVisualKeys] : [];
       const isCover = specFilter.pageType && String(specFilter.pageType).includes("封面");
       const pageTone =
         specFilter.tone ||
@@ -822,7 +893,7 @@ async function main() {
         copyPolicy: pageCopyPolicy,
         tone: pageTone,
         crossDomain: pageCrossDomain,
-        allowSceneSpecific: specFilter.allowSceneSpecific ?? deckMeta.allowSceneSpecific,
+        allowSceneSpecific: specFilter.allowSceneSpecific ?? deckMeta.allowSceneSpecific ?? (values["allow-scene-specific"] ? true : undefined),
         excludeKeywords: specFilter.excludeKeywords ?? deckMeta.excludeKeywords ?? values["exclude-keywords"],
         blacklistPath: values.blacklist || deckMeta.blacklistPath,
         avoidLayouts: prevTopLayoutSig ? [prevTopLayoutSig] : undefined,
@@ -837,6 +908,7 @@ async function main() {
         layout: specFilter.layout,
         logic: specFilter.logic,
         exclude: mergedExclude,
+        excludeVisualKeys: mergedExcludeVisualKeys,
         keywords: specFilter.keywords,
         minImages: specFilter.minImages,
         maxImages: specFilter.maxImages,
@@ -850,19 +922,36 @@ async function main() {
 
       for (const it of items) {
         if (it.contentPageId) globalExclude.add(it.contentPageId);
+        if (it.visualDedupKey) globalExcludeVisualKeys.add(it.visualDedupKey);
         previewQueue.push(it);
       }
+
+      const resolvedSrcImg = resolvePlanAssetPath(spec.sourceImagePath);
+      let resolvedSrcMd = spec.sourceMarkdown;
+      if ((!resolvedSrcMd || !String(resolvedSrcMd).trim()) && spec.sourceMarkdownFile) {
+        const mdFilePath = resolvePlanAssetPath(spec.sourceMarkdownFile);
+        if (mdFilePath && existsSync(mdFilePath)) {
+          resolvedSrcMd = await fs.readFile(mdFilePath, "utf8");
+        }
+      }
+      const pageBadge = spec.pageBadge || `P${i + 1}`;
+      const hasSrc =
+        Boolean(resolvedSrcImg && existsSync(resolvedSrcImg)) ||
+        Boolean(resolvedSrcMd && String(resolvedSrcMd).trim());
+      if (!hasSrc) missingSourcePages.push(pageBadge);
+
       sections.push({
         pageId: spec.pageId || `p${i + 1}`,
-        pageBadge: spec.pageBadge || `P${i + 1}`,
+        pageBadge,
         pageTitle: spec.pageTitle || `第 ${i + 1} 页`,
         brief: spec.brief || "",
         archetype: specFilter.archetype || spec.archetype,
         capacityTier: specFilter.capacityTier || spec.capacityTier,
         copyPolicy: pageCopyPolicy,
         tone: pageTone,
-        sourceImagePath: spec.sourceImagePath,
-        sourceMarkdown: spec.sourceMarkdown,
+        sourceImagePath: resolvedSrcImg,
+        sourceMarkdown: resolvedSrcMd,
+        sourceLabel: spec.sourceLabel,
         fallbackRecommended: Boolean(items.length === 0 || items[0]?.fallbackRecommended),
         offlinePatternHint:
           items[0]?.offlinePatternHint ||
@@ -877,11 +966,17 @@ async function main() {
       await fetchPreviewsForItems(provider, previewQueue, { concurrency: 4, paceMs: 120 });
     }
     let boardPath = null;
+    const warnings = [];
     if (values.out) {
       boardPath = await buildMultiPageSelectionBoardHtml(sections, values.out, {
         portable: Boolean(values.portable),
         chromePolicy,
       });
+      if (missingSourcePages.length > 0) {
+        warnings.push(
+          `以下页面未提供原稿图（sourceImagePath）或原文/策划文案（sourceMarkdown / sourceMarkdownFile）：${missingSourcePages.join("、")}。原始资料为 PPT/PDF 请传原页渲染图，非 PPT/纯文本资料请贴出对应文本对照。`
+        );
+      }
     }
     const sheet = await maybeBuildContactSheet(sections, values["contact-sheet"]);
 
@@ -904,6 +999,8 @@ async function main() {
           pages: sections.length,
           totalCandidates: previewQueue.length,
           selectionBoardHtml: boardPath,
+          missingSourcePages: values.out && missingSourcePages.length > 0 ? missingSourcePages : undefined,
+          warnings: warnings.length > 0 ? warnings : undefined,
           deckBlueprintJson: blueprintPath,
           contactSheet: sheet.path,
           contactSheetSkipped: sheet.skipped || undefined,

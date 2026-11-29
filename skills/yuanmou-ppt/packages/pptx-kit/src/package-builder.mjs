@@ -33,6 +33,32 @@ function toHex6(colorInput, fallback) {
   return spec && spec.kind === "srgb" ? spec.val : fallback;
 }
 
+/**
+ * Builds an OOXML `ppt/notesSlides/notesSlideN.xml` part from plain text,
+ * preserving multi-line breaks as distinct `<a:p>` paragraphs.
+ */
+export function buildNotesSlideXml(notesText) {
+  const lines = String(notesText ?? "").replace(/\r\n?/g, "\n").split("\n");
+  const paragraphsXml = lines
+    .map((line) =>
+      line.length > 0
+        ? `<a:p><a:r><a:rPr lang="zh-CN" dirty="0"/><a:t>${escapeXmlText(line)}</a:t></a:r></a:p>`
+        : `<a:p><a:endParaRPr lang="zh-CN" dirty="0"/></a:p>`
+    )
+    .join("");
+  return (
+    XML_HEADER +
+    `<p:notes xmlns:a="${NS_A}" xmlns:r="${NS_R}" xmlns:p="${NS_P}">` +
+    `<p:cSld><p:spTree>` +
+    `<p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr>` +
+    `<p:grpSpPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/><a:chOff x="0" y="0"/><a:chExt cx="0" cy="0"/></a:xfrm></p:grpSpPr>` +
+    `<p:sp><p:nvSpPr><p:cNvPr id="2" name="Notes Placeholder"/><p:cNvSpPr><a:spLocks noGrp="1"/></p:cNvSpPr><p:nvPr><p:ph type="body" idx="1"/></p:nvPr></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/>${paragraphsXml}</p:txBody></p:sp>` +
+    `</p:spTree></p:cSld>` +
+    `<p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr>` +
+    `</p:notes>`
+  );
+}
+
 function buildThemeXml(themePalette = {}, defaultFont = "Microsoft YaHei") {
   const p = {
     dk1: toHex6(themePalette.dk1, DEFAULT_THEME_PALETTE.dk1),
@@ -248,16 +274,7 @@ export function buildPptxBuffer(presentation) {
       });
       notesOverrides.push(`/ppt/notesSlides/notesSlide${slideNum}.xml`);
 
-      const notesXml =
-        XML_HEADER +
-        `<p:notes xmlns:a="${NS_A}" xmlns:r="${NS_R}" xmlns:p="${NS_P}">` +
-        `<p:cSld><p:spTree>` +
-        `<p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr>` +
-        `<p:grpSpPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/><a:chOff x="0" y="0"/><a:chExt cx="0" cy="0"/></a:xfrm></p:grpSpPr>` +
-        `<p:sp><p:nvSpPr><p:cNvPr id="2" name="Notes Placeholder"/><p:cNvSpPr><a:spLocks noGrp="1"/></p:cNvSpPr><p:nvPr><p:ph type="body" idx="1"/></p:nvPr></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:rPr lang="zh-CN" dirty="0"/><a:t>${escapeXmlText(slide.notes.text)}</a:t></a:r></a:p></p:txBody></p:sp>` +
-        `</p:spTree></p:cSld>` +
-        `<p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr>` +
-        `</p:notes>`;
+      const notesXml = buildNotesSlideXml(slide.notes.text);
 
       entries.push({ name: `ppt/notesSlides/notesSlide${slideNum}.xml`, data: notesXml });
       entries.push({

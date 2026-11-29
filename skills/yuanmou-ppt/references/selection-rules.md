@@ -14,11 +14,14 @@
 2. **文案策略（`copyPolicy`）× 承载深度（`capacityTier`）** —— **不要死数原稿字数！**
    - `copyPolicy: "distill"`（**默认常态**：提案、品牌、发布会、BP、述职）：**版式优先 → 文案随所选版式精炼重写**。优先选 `compact` / `headline` 高审美版式，绝不被啰嗦草稿拖进丑文字墙。
    - `copyPolicy: "preserve"`（**保真少删**：活动执行手册、游戏规则+台词+道具、标书参数、科研消融表、旧 PPT 原文焕新）：**硬信息优先 → 选 `rich` / `tabular`**（引擎自动重罚 `headline` 空壳海报）。若单页含 `>=2` 套独立硬结构，主动建议**拆成两页**（如玩法流程页 + 道具分工表），不硬塞。
-3. **跨行业借骨架（`crossDomain`）**
+3. **跨行业借骨架（`crossDomain`）与画册类放行（`allowSceneSpecific`）**
    - 科研汇报、学术答辩、硬件发布会、职场述职、B2B 售前、政务/高校、线下活动执行等**非社媒种草场景**，设置 `crossDomain: true`：
-   - 引擎会优先拉取全库 `transferability = universal`（纯结构无平台截图的 4A 顶级骨架，即便出自营销通案也能无损复用），并自动隔离 `scene_specific`（手机框/社媒笔记截图墙/达人报价墙），**切忌一刀切用行业词屏蔽整个类别**。
-4. **双档选版工作流（默认先出选版看板确认）**
+   - 引擎会优先拉取全库 `transferability = universal`（纯结构无平台截图的 4A 顶级骨架，即便出自营销通案也能无损复用），并自动隔离 `scene_specific`（手机框/社媒笔记截图墙/达人报价墙/纯 VI 画册），**切忌一刀切用行业词屏蔽整个类别**。
+   - **画册/品牌视觉/作品集 PPT 专项放行**：当用户明确要做画册、品牌视觉手册或摄影作品集时，传 `allowSceneSpecific: true`（或 `topic: "视觉画册"`），引擎会精准放行高定画册 `scene_specific` 页面而不受商业隔离扣分。
+   - **单页内与跨页视觉双去重**：引擎默认按 `preview_sha256`（缺列库自动降级为视觉布局指纹）执行单页内与 `batch-search` 跨页去重，杜绝同一版式换壳克隆页占据多个候选位。
+4. **双档选版工作流（默认先出选版看板确认，必带左侧对照源）**
    - **交互选版看板（默认标准路线）**：`<=10` 页一步出 `<20KB` 极速轻量看板（同级硬链接 `*_assets/`，发微信给外人时加 `--portable`）；`>12` 页长全案建议先挑 **3 页定调**（封面 + 1 页核心正文 + 1 页核心图示）再批配剩余页；看板每张卡片自带 `图 N · 文 M` 标注，用户未确认前不提前重绘。
+   - **左侧原稿/原文对照铁律**：出交互看板时，**每页必须传入左侧对照源**——原始资料是 `.pptx` / `.pdf` 时必传 `sourceImagePath`（原页渲染图，支持点击放大）；原始资料是非 PPT 文档（Word/Markdown/纪要）或一句话从零策划大纲时，必传 `sourceMarkdown`（或 `sourceMarkdownFile` 指向对应 `.md/.txt` 片段）把该页对应文本完整贴出（单页 `search-slides --out` 同样支持 `--source-image` / `--source-md` / `--source-md-file`）。若 JSON 返回 `missingSourcePages` 非空，须补全后再交用户选版。
    - **静默直出（`--auto-pick`，仅显式指定时启用）**：仅当用户明确要求「不用给我选版，你直接帮我定版直出」时，后台 `<0.3s` 自动全套选版 + 防撞版 + 输出 `deck_blueprint.json` 直进通道 B。
 
 ---
@@ -52,9 +55,9 @@
 
 - **`business_purpose` 合法标准值**（多词逗号拼接，严禁自造词）：`执行策略`、`方法论`、`洞察分析`、`案例展示`、`结案复盘`、`作品展示`、`资源介绍`、`公司介绍`、`结构图示`、`内容示例`。
 - **`diagram_family` 合法标准值**（现已改为软加分，不会硬归零）：`flow`、`hierarchy`、`timeline`、`relationship`、`cycle`、`branch`、`radial`、`funnel`、`nested`、`venn`、`matrix`、`comparison`。
-- **槽位计数口径**：
-  - `targetImages`：仅计**内容区可替换有效图片/完整界面截图**（纯装饰、底图、Logo、二维码、小图标不计；单张主页/笔记/后台截图内部九宫格仍算 `1` 张）。**仅给大纲且不确定有几张图时，直接省略 `targetImages` 放飞选版**（用户看看板上的 `图 N` 自主决定，选定多图版式时缺图槽老实留显眼占位图 `<p:pic>`）；仅当明确不要图/纯结构页才传 `0`，明确固定只用 `N` 张图才传 `N`。
-  - `targetTextSlots`：核心可替换信息卡片/要点模块数（极简 `1~3`，常规 `4~6`，高密 `7+`）。
+- **槽位计数口径与项数同构**：
+  - `targetImages`：仅计**内容区可替换有效图片/完整界面截图**（纯装饰、底图、Logo、二维码、小图标不计；单张主页/笔记/后台截图内部九宫格仍算 `1` 张）。**仅给大纲且不确定有几张图时，直接省略 `targetImages` 放飞选版**（用户看看板上的 `图 N` 自主决定；**选版确认后若所选版式图槽多于现有素材，必须先列出缺图清单询问用户图源，严禁擅自乱爬或偷换 AI 氛围图**）；仅当明确不要图/纯结构页才传 `0`，明确固定只用 `N` 张图才传 `N`。
+  - `targetTextSlots` 与 **N 项并列同构**：核心可替换信息卡片/要点模块数（极简 `1~3`，常规 `4~6`，高密 `7+`）。**并列 N 项核心要点应优先匹配 N 栏 / N 卡片版式**（如 4 类内容选 4 栏或 2×2 网格，严禁拿 3 列版式强行把第 1、2 项硬塞进同一列）。
   - `targetResults`：仅计**真实项目实绩/结案战果指标槽**；行业趋势、预算目标或 Demo 示意数字填 `0`。
 
 ---
@@ -75,16 +78,19 @@
     {
       "pageId": "p1", "pageBadge": "P1", "pageTitle": "核心战略屋（Message House）",
       "archetype": "message_house", "capacityTier": "compact", "crossDomain": true,
-      "targetImages": 0, "targetTextSlots": 4, "targetResults": 0
+      "targetImages": 0, "targetTextSlots": 4, "targetResults": 0,
+      "sourceMarkdown": "主旨：2026 以三大技术底座支撑增长\n- 支柱1：自研多模态推理引擎降本 42%\n- 支柱2：端云协同低时延部署\n- 支柱3：行业安全合规体系认证"
     },
     {
       "pageId": "p2", "pageBadge": "P2", "pageTitle": "执行时刻表与人员分工",
       "archetype": "event_rundown", "capacityTier": "tabular", "copyPolicy": "preserve",
-      "crossDomain": true, "hasTable": true, "targetImages": 0, "targetResults": 0
+      "crossDomain": true, "hasTable": true, "targetImages": 0, "targetResults": 0,
+      "sourceMarkdownFile": "./work/page_sources/p2_rundown.md"
     },
     {
-      "pageId": "p3", "pageBadge": "P3", "pageTitle": "核心硬件突破巨幕页",
-      "archetype": "hero_statement", "capacityTier": "headline", "tone": "dark", "crossDomain": true
+      "pageId": "p3", "pageBadge": "P3", "pageTitle": "既有原稿第 3 页改版（PPT/PDF 必传原图）",
+      "archetype": "hero_statement", "capacityTier": "headline", "tone": "dark", "crossDomain": true,
+      "sourceImagePath": "./work/source_slides/slide_03.png"
     }
   ]
 }
