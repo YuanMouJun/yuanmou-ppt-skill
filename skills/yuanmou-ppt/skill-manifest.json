@@ -1,10 +1,10 @@
 {
   "name": "yuanmou-ppt",
-  "version": "0.6.4",
-  "highlights": "默认先出选版看板由用户确认（仅显式指定跳过选版时走 --auto-pick），大纲不确定图数时放飞选版；升级 makeNeutralPlaceholderPng 为虚线内框+居中图标显眼占位图（大背景自动角标不撞标题、异形蒙版免虚线毛刺），缺图槽老实保留占位 <p:pic> 方便右键换图",
+  "version": "0.6.5",
+  "highlights": "精简冗余文档与交付模板噪声、--ref-dir 智能跳过冗余质检拼图，并同步双平台市场提审包",
   "fileCount": 34,
   "files": {
-    "SKILL.md": "8992607bded4176c7ba29808db0154536e97b03b6dcdba2afb741f0514c477cc",
+    "SKILL.md": "bddd5328a79fac3780490e4cceacb593660e53455a7d5d7ca8f2d35ef8e7a0f8",
     "agents/openai.yaml": "72200aa3b33c93da60523ac298c4f2745589bd0871a14affbb581ec92277f934",
     "packages/pptx-kit/index.mjs": "e66f8a4542b57e7315c100726d00987678282e14633000cfda9ec46c828e2a33",
     "packages/pptx-kit/src/brush-mask.mjs": "1321ab9a30fe30cf6516c74657b339a775e3922524c813ed7104c251f09ed897",
@@ -30,7 +30,7 @@
     "packages/pptx-kit/src/tables.mjs": "29a7f16c3324d296fcce0572f14b2db610c87fdb39dc0315201ece3efa0428d6",
     "packages/pptx-kit/src/tokens.mjs": "a87559c8f9d1117676573407f5a310a06b5ff543aa01b397dc09ea99a1c50073",
     "packages/pptx-kit/src/units.mjs": "7aba5619a8858e27c7cbdbd89468d42a8590663adfa50b85668563986f8bafa9",
-    "packages/pptx-kit/src/updater.mjs": "2b0b838a81baf9580a45a0e11dff2fe03604ab091611f67341ce94ab1a5cd6e9",
+    "packages/pptx-kit/src/updater.mjs": "58504df73d1e654668cb4c7603a9433b4a8e9ebdb2fea0804576e21114c9b38b",
     "packages/pptx-kit/src/xml.mjs": "a9d0b5c5159ef3ffa4a5e281f412767fb7ab9c4a0ec2776126b17eb6f626a350",
     "references/offline-layout-patterns.md": "c2266d6812db4824b5d985789813c473f76af32bba778e06b1e77114150962ed",
     "references/selection-rules.md": "5db18cca7c5e8916fb37ce16298911a6c48073bda0ad93884aeaf3117ed7b346",
