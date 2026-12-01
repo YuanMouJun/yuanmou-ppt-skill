@@ -157,8 +157,11 @@ async function verifyWorkBuddyMarketplaceZip(zipPath, expectedVersion) {
     throw new Error("WorkBuddy ZIP kit-updater.mjs must not contain external HTTP(S) update URLs");
   }
   const wbLocalProv = entries.get("yuanmou-ppt/scripts/kit-provider-local-provider.mjs")?.toString("utf8") || "";
-  if (!wbLocalProv.includes('DEFAULT_PUBLIC_TRIAL_BASE_URL = ""')) {
-    throw new Error("WorkBuddy ZIP kit-provider-local-provider.mjs must default to pure offline mode");
+  if (!wbLocalProv.includes('DEFAULT_PUBLIC_TRIAL_BASE_URL = "https://ppt-trial.resourcehub.dpdns.org"')) {
+    throw new Error("WorkBuddy ZIP kit-provider-local-provider.mjs must enable the read-only free public trial library");
+  }
+  if (/飞书云盘\s*VIP/i.test(wbLocalProv)) {
+    throw new Error("WorkBuddy ZIP kit-provider-local-provider.mjs must not contain external VIP promotional copy");
   }
 
   return {

@@ -1,10 +1,11 @@
 #!/usr/bin/env node
 // Copyright (c) 2026 渊眸策略 (Yuanmou Strategy). Licensed under the Apache License, Version 2.0 (SPDX-License-Identifier: Apache-2.0).
-// Builds a 100% compliant, pure-offline-engine `dist/yuanmou-ppt-workbuddy-marketplace.zip`
+// Builds a 100% compliant `dist/yuanmou-ppt-workbuddy-marketplace.zip`
 // tailored for Tencent WorkBuddy Open Platform (`open.workbuddy.cn`) public Skill Marketplace review:
 // - Strictly conforms to WorkBuddy YAML frontmatter (`display_name`, `display_name_en`, `description_zh`, `description_en`, `version`, `author`, `examples_zh`, `examples_en`)
 // - Strictly conforms to WorkBuddy folder layout (`SKILL.md`, `scripts/`, `references/` only)
-// - Disables third-party cloud preview library & external promotional copy (pure original OOXML engine + user-provided files / optional `YUANMOU_LOCAL_DIR`)
+// - Enables read-only zero-login free public 4-5★ layout preview library (`https://ppt-trial.resourcehub.dpdns.org`) with transparent disclosure & graceful offline fallback
+// - Strips self-updater external URLs (`kit-updater.mjs` offline stub) and external VIP promotional copy
 
 import fs from "node:fs/promises";
 import os from "node:os";
@@ -19,24 +20,26 @@ const WORKBUDDY_SKILL_MD = `---
 name: yuanmou-ppt
 display_name: 渊眸商业PPT
 display_name_en: Yuanmou Business PPT
-description: 告别熬夜排版！一句话生成可编辑商业PPT，支持截图与PDF两阶段1:1矢量复刻、既有PPTX无损改版与内嵌.xlsx电子表格真图表（零依赖原生OOXML引擎，6大门禁组全链路自动质检）
-description_zh: 告别熬夜排版！一句话生成可编辑商业PPT，支持咨询级逐页大纲策划、参考截图或PDF两阶段硬解耦1:1矢量复刻（矢量PDF直出纯骨架母版、半透明遮罩/菱形斜切/水墨笔刷蒙版）、既有.pptx母本无损改版，以及双击可改数的内嵌.xlsx电子表格真图表与原生表格；纯本地零第三方依赖运行，内置6大门禁组全链路自动检查，缺渲染依赖时自动走静态门禁离线降级。
-description_en: Say goodbye to late-night formatting! Generate editable business PPTX decks from a single sentence, two-stage 1:1 vector redraw from screenshots or PDFs, lossless .pptx template editing, and .xlsx-backed editable charts with 6 full-pipeline static gate groups.
+description: 告别熬夜排版！一句话生成可编辑商业PPT，内置1.5万+免登录免费4-5星商业版式参考库（支持可视化选版与断网离线降级）、截图/PDF两阶段1:1矢量复刻、既有PPTX无损改版与内嵌.xlsx真图表
+description_zh: 告别熬夜排版！一句话生成可编辑商业PPT，内置15,000+页免登录免费4-5星商业版式预览参考库（只读下载公开版式索引与缩略图、零上传用户文件，断网或受限沙箱自动降级纯离线高定语法卡）；支持咨询级大纲策划与可视化选版看板、截图或PDF两阶段硬解耦1:1矢量复刻、既有.pptx母本无损改版、演讲者备注原生写入，以及双击可改数的内嵌.xlsx电子表格真图表与6大门禁组全链路自动质检。
+description_en: Say goodbye to late-night formatting! Generate editable business PPTX decks from a single sentence with a built-in zero-login free 15,000+ 4-5 star commercial layout reference library (read-only public thumbnails, zero user data upload, automatic offline fallback), two-stage 1:1 vector redraw from screenshots or PDFs, lossless .pptx template editing, and .xlsx-backed editable charts with 6 full-pipeline static gate groups.
 version: 0.1.2
 author: "渊眸策略"
 examples_zh:
-  - "帮我根据这份产品方案文稿，策划并生成一套 6 页可编辑商业汇报 PPT，包含原生柱状图与对比表格"
+  - "帮我根据这份产品方案文稿，先从免费商业版式库选版，再策划并生成一套 6 页可编辑商业汇报 PPT，包含原生柱状图与对比表格"
   - "把我上传的这张参考排版截图 1:1 复刻成 PPTX 原生可编辑形状，并替换成我的季度复盘数据"
   - "保留这份公司既有 .pptx 模板的母版样式与图片蒙版，把第 2 页和第 5 页原位更新成最新业务内容"
 examples_en:
-  - "Create a 6-slide editable business presentation (.pptx) from this brief with native .xlsx-backed bar charts and tables"
+  - "Select layouts from the free commercial layout library and create a 6-slide editable business presentation (.pptx) from this brief with native .xlsx-backed bar charts and tables"
   - "Redraw this reference slide screenshot into native editable PPTX shapes and replace the copy with my quarterly metrics"
   - "Update slides 2 and 5 of this existing .pptx template in place while preserving master styles and image masks"
 ---
 
 # 渊眸可编辑 PPT 生成与复刻引擎（\`@yuanmou/pptx-kit\`）
 
-> 下文 \`<SKILL_DIR>\` 指本 \`SKILL.md\` 所在目录。一律通过 \`<SKILL_DIR>/scripts/{deck_cli,provider_cli,kit}.mjs\` 调用，**严禁修改技能目录本体脚本**。本技能为纯本地离线原生 OOXML 引擎，不上传用户文件；基础运行仅需 **Node.js \`>=22.5\`**，真机视觉渲染可选 **LibreOffice (\`soffice\`) + Poppler (\`pdftoppm\` 或 \`pypdfium2\`)**。
+> 下文 \`<SKILL_DIR>\` 指本 \`SKILL.md\` 所在目录。一律通过 \`<SKILL_DIR>/scripts/{deck_cli,provider_cli,kit}.mjs\` 调用，**严禁修改技能目录本体脚本**。
+>
+> **联网与数据安全边界声明**：本技能所有 PPT 构建、改版与质检均在本地零依赖原生 OOXML 引擎完成，**严禁且不会上传任何用户本地文件、文稿或对话内容**。仅在「从零生成整套 PPT」需要商业版式选版时，按需**只读**请求公开免费版式参考库 \`https://ppt-trial.resourcehub.dpdns.org\`（免登录、15,000+ 精选 4–5 星商业版式索引与预览缩略图，单 IP 200 张/24 小时防滥用限额）；若处于受限沙箱断网环境或设置 \`YUANMOU_OFFLINE=1\`，自动无损降级为纯本地离线高定语法卡模式。基础运行仅需 **Node.js \`>=22.5\`**，真机视觉渲染可选 **LibreOffice (\`soffice\`) + Poppler (\`pdftoppm\` 或 \`pypdfium2\`)**。
 
 ## 0. 任务分流路由（先定路线再动手）
 
@@ -45,7 +48,7 @@ examples_en:
 | **只要 Markdown（\`.md\`）/ 纯文本逐页大纲与要点**（未要求生成 \`.pptx\`） | 直接按咨询结构（MECE / 结论前置）与第 4 节去 AI 腔规范写出最终 \`.md\` 到用户目标目录（如 \`./output/\`），**不启动 \`.pptx\` 构建与渲染** |
 | **既有 \`.pptx\` 母本原位改版** | 走 **通道 A**（\`inspectTemplateDeck → prepareStarterDeck → 原位换字换图 → auditTemplateFidelity\`），严禁新建空白页重画 |
 | **已给参考图 / 截图 / PDF 1:1 复刻** | 直接走 **通道 B（原生矢量与水墨蒙版复刻）** |
-| **一句话主题 / 纯文稿生成整套 \`.pptx\`**（若同时要 \`.md\` 则先落盘 \`.md\`） | 走 **第 2 节策划与离线高定语法卡（\`@references/offline-layout-patterns.md\`）→ 通道 B**；若配置了本地模板库（\`YUANMOU_LOCAL_DIR\`）默认先跑 \`batch-search --out ./work/selection_board.html\` 出选版看板确认后再重绘（仅明确要求跳过选版时用 \`--auto-pick\`） |
+| **一句话主题 / 纯文稿生成整套 \`.pptx\`**（若同时要 \`.md\` 则先落盘 \`.md\`） | **默认走第 2 节策划 → 调用内置 15,000+ 免登录免费版式库跑 \`batch-search --out ./work/selection_board.html\` 出选版看板确认（明确要求跳过选版直出时用 \`--auto-pick\`）→ 通道 B 复刻重绘**；仅在 \`YUANMOU_OFFLINE=1\`、受限沙箱断网或用户显式要求纯离线盲画时，降级使用离线高定语法卡（\`@references/offline-layout-patterns.md\`） |
 
 ## 1. 核心工程铁律
 
@@ -54,11 +57,11 @@ examples_en:
 3. **只读保护、重做隔离与「先落盘、再精修」**：要求源文件不动时严格只读（可用 \`verify --readonly-source\` 校验 SHA-256）；重做或换风格时严禁跨旧目录偷拿废弃配图；构建脚本用 \`await deck.save("./work/candidate.pptx")\` 写出候选包并由 \`deck_cli.mjs verify --final ./output/final.pptx\` 单次完成门禁与发布，再做 1～2 轮视觉微调覆盖更新。
 4. **真机渲染自检与无依赖优雅降级**：所有 \`.pptx\` 成稿必须跑 \`deck_cli.mjs verify\`。本机具备 LibreOffice + Poppler（或 \`pypdfium2\`）时强制真机渲染并看图精修；**若缺渲染依赖，严禁私自上网下载安装包/字体，严禁修改技能脚本，严禁用自绘近似图冒充真机渲染**——\`verify\` 自动完成 **6 大门禁组 · 全链路自动代码校验**并原子发布 \`--final\`（返回 \`verificationMode: "code-gates-only"\` 与 \`visualVerified: false\`），桌面端提示安装复验，受限沙箱在交付说明首行如实注明未执行真机渲染。
 
-## 2. 内容策划与高定版式规划
+## 2. 内容策划与免登录 15,000+ 版式选版
 
 1. **一句话主题从零策划**：无现成文稿时，按 MECE 与金字塔原理拆出结论前置的逐页大纲、核心论点、正文文案、配图与图表建议（严禁编造真实客户战绩，示意数据明确标注口径）。
-2. **先定文案策略与离线高定语法卡**：区分 \`distill\`（提案/发布/述职：版式优先随版精炼）与 \`preserve\`（执行手册/消融表/标书：硬信息保真，超载拆页）；**纯离线无本地模板库时，按 \`@references/offline-layout-patterns.md\` 8 大高定排版语法卡（信息屋、多层架构、泳道甘特、活动时刻表、科研管线、三线消融表、暗黑巨幕、一页纸 Bento）弹性构图**，拒绝千篇一律圆角卡片。
-3. **可选本地模板检索**：当本机配置自有模板索引目录（\`YUANMOU_LOCAL_DIR\`）时，查阅 \`@references/selection-rules.md\` 默认跑 \`node <SKILL_DIR>/scripts/provider_cli.mjs batch-search --plan ./pages.json --out ./work/selection_board.html\` 交互选版（仅给大纲且不确定图数时省略 \`targetImages\` 放飞选版，用户明确要求跳过选版直出时才用 \`--auto-pick\`）。
+2. **默认调用内置免费版式库选版（严禁擅自跳过）**：查阅 \`@references/selection-rules.md\`，默认跑 \`node <SKILL_DIR>/scripts/provider_cli.mjs batch-search --plan ./pages.json --out ./work/selection_board.html\` 从内置 15,000+ 免登录 4–5 星商业版式库中按主题、结构同构与图表意图精准选版并生成可视化选版看板（仅给大纲且不确定图数时省略 \`targetImages\` 放飞选版；用户明确要求跳过选版直出时才用 \`--auto-pick\`）；若本机配置自有本地模板目录（\`YUANMOU_LOCAL_DIR\`），则自动优先检索本地库。
+3. **先定文案策略与离线兜底**：区分 \`distill\`（提案/发布/述职：版式优先随版精炼）与 \`preserve\`（执行手册/消融表/标书：硬信息保真，超载拆页）；**仅当 \`YUANMOU_OFFLINE=1\`、沙箱断网或用户要求纯离线盲画时**，才改按 \`@references/offline-layout-patterns.md\` 8 大高定排版语法卡弹性构图。
 
 ## 3. 双制作通道
 
@@ -201,21 +204,27 @@ async function main() {
       "utf8"
     );
 
-    // 4) Switch embedded `kit-provider-local-provider.mjs` to pure offline local mode
+    // 4) Keep read-only zero-login free public 4-5★ trial library enabled, but strip
+    // any external VIP / third-party platform promotional steering copy for Marketplace compliance.
     const lpPath = path.join(scriptsDir, "kit-provider-local-provider.mjs");
     let lpSrc = await fs.readFile(lpPath, "utf8");
+    const rateLimitRe = /function buildTrialRateLimitError\(\)\s*\{[\s\S]*?\n\}/;
+    if (!rateLimitRe.test(lpSrc)) {
+      throw new Error("Expected buildTrialRateLimitError() in kit-provider-local-provider.mjs");
+    }
     lpSrc = lpSrc
       .replace(
-        'export const DEFAULT_PUBLIC_TRIAL_BASE_URL = "https://ppt-trial.resourcehub.dpdns.org";',
-        'export const DEFAULT_PUBLIC_TRIAL_BASE_URL = "";'
-      )
-      .replace(
-        'process.env.YUANMOU_OFFLINE !== "1"',
-        "false"
+        rateLimitRe,
+        `function buildTrialRateLimitError() {\n` +
+          `  return new Error(\n` +
+          `    "[RATE_LIMITED] 为防止公共免费体验图库滥用，当前已触发频率限制（每 IP 200 张预览图/24 小时或高频突发限流）。\\n" +\n` +
+          `      "请稍后重试，或设置环境变量 YUANMOU_OFFLINE=1 切换为纯本地离线高定排版语法卡模式。"\n` +
+          `  );\n` +
+          `}`
       )
       .replace(
         '"Local & Zero-Login Public Trial Library (16,000+ Slides)"',
-        '"Local Standalone Native OOXML Engine (Offline)"'
+        '"Local & Zero-Login Free Public Layout Library (15,000+ 4-5★ Slides)"'
       );
     await fs.writeFile(lpPath, lpSrc, "utf8");
 
@@ -277,7 +286,7 @@ async function main() {
       JSON.stringify(
         {
           ok: true,
-          variant: "workbuddy-marketplace-pure-offline",
+          variant: "workbuddy-marketplace-free-trial",
           version: pkg.version,
           zipPath: outZip,
           bytes: st.size,
