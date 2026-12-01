@@ -243,6 +243,29 @@ const RE_REAL_DEFECT =
   /(?<![无没有未非不])(?:水印|乱码|严重重叠|文字重叠|画面截断|底部截断|低清|纯文字堆砌|Word式|空白异常|黑白文档排版|正文型PDF|文档型PDF|不宜当.{0,6}PPT|竖版文档|道客巴巴|百度文库|豆丁网)/i;
 const RE_REAL_TABLE = /表格|明细表|排期表|预算表|对比表|参数表|统计表|矩阵表|数据表|信息表|议程表|时刻表|分工表|清单表|报价表/;
 
+const STAT_CHART_RE =
+  /柱状图|柱图|双柱|分组柱|堆叠柱|条形图|折线图|折线|饼图|环图|环形图|圆环图|面积图|雷达图|散点图|仪表盘|数据图|趋势图|组合图|统计图|数据图表|柱折/;
+
+const CHART_SUBTYPE_PATTERNS = [
+  { key: "bar", queryRe: /柱状图|柱图|条形图|分组柱|堆叠柱/, slideRe: /柱状图|柱图|双柱|分组柱|堆叠柱|条形图|柱折/ },
+  { key: "line", queryRe: /折线图|折线|趋势图|走势图/, slideRe: /折线图|折线|趋势图|柱折|面积图/ },
+  { key: "pie", queryRe: /饼图|环图|环形图|圆环图|占比图/, slideRe: /饼图|环图|环形图|圆环图|双环/ },
+  { key: "radar", queryRe: /雷达图/, slideRe: /雷达图/ },
+  { key: "scatter", queryRe: /散点图|气泡图/, slideRe: /散点图|气泡图/ },
+];
+
+function extractChartSubtypes(text, useQueryRe = false) {
+  const s = String(text || "");
+  if (!s) return [];
+  const out = [];
+  for (const p of CHART_SUBTYPE_PATTERNS) {
+    if ((useQueryRe ? p.queryRe : p.slideRe).test(s)) out.push(p.key);
+  }
+  return out;
+}
+
+const SOFT_CHART_AVOID_ARCHETYPES = new Set(["comparison_table", "matrix_grid"]);
+
 function hasRealTable(text) {
   if (!text) return false;
   const cleaned = String(text).replace(/(?:无|没有|未见|不含|非)[^，。；;、\n]{0,8}表(?:格)?/g, "");
@@ -623,7 +646,9 @@ export async function loadPagesSnapshot(dbPath) {
     const bg = String(r.background || "");
     const status = String(r.page_status || "");
     const hasTable = hasRealTable(`${lg} ${rawLayout} ${layout}`);
-    const hasChart = /柱|折线|饼|环|图表|条形|面积图|雷达图|散点图/.test(lg + rawLayout);
+    const chartDesc = `${lg} ${rawLayout} ${rawVis}`;
+    const hasChart = STAT_CHART_RE.test(chartDesc);
+    const chartSubtypes = hasChart ? extractChartSubtypes(chartDesc, false) : [];
     const nonBody = isNonContentPageType(r.page_type);
     // Pre-build lowercase searchable blob once per snapshot
     const searchBlob = `${layout}\n${rawLayout}\n${rawVis}\n${purpose}\n${topic}\n${logic}\n${lg}\n${diagLabels}\n${rawTitle}\n${ortho.archetype}\n${r.search_text || ""}`.toLowerCase();
@@ -660,6 +685,7 @@ export async function loadPagesSnapshot(dbPath) {
       status,
       hasTable,
       hasChart,
+      chartSubtypes,
       nonBody,
       searchBlob,
       deckKey,
@@ -751,9 +777,14 @@ function scoreSnapshotEntry(e, opts) {
   // ---------------- Stage 2: Core Structural & Slot Match ----------------
   // 2.1 Archetype (highest structural authority, soft affinity fallback)
   if (opts.archetype) {
-    if (ortho.archetype === opts.archetype) {
+    if (
+      ortho.archetype === opts.archetype ||
+      (opts.chartPolicy === "prefer" &&
+        opts.archetype === "editorial_freeform" &&
+        ortho.archetype === "dual_chart_insight")
+    ) {
       coreScore += 36;
-      reasons.push(`原型(${opts.archetype})`);
+      reasons.push(`原型(${ortho.archetype})`);
     } else if (ARCHETYPE_AFFINITY[opts.archetype]?.includes(ortho.archetype)) {
       coreScore += 21;
       reasons.push(`亲缘(${ortho.archetype})`);
@@ -862,13 +893,41 @@ function scoreSnapshotEntry(e, opts) {
       coreScore -= 36;
     }
   }
-  if (opts.hasChart === true) {
+  // 2.6b Bidirectional chart gating: boost charts when requested, isolate charts on normal non-chart pages!
+  if (opts.chartPolicy === "require") {
     if (e.hasChart) {
-      coreScore += 24;
-      reasons.push("含图表");
+      coreScore += 28;
+      reasons.push("含统计图");
     } else {
-      coreScore -= 22;
+      coreScore -= 26;
     }
+  } else if (opts.chartPolicy === "prefer") {
+    if (e.hasChart) {
+      coreScore += 18;
+      reasons.push("含统计图");
+    }
+  } else if (opts.chartPolicy === "welcome") {
+    // kpi_scorecard: welcome mini-charts (+6) without penalizing clean big-number scorecards
+    if (e.hasChart) {
+      coreScore += 6;
+      reasons.push("含趋势图");
+    }
+  } else if (opts.chartPolicy === "exclude") {
+    if (e.hasChart) coreScore -= 36;
+  } else if (opts.chartPolicy === "avoid") {
+    if (e.hasChart) coreScore -= 24;
+  } else if (opts.chartPolicy === "soft_avoid") {
+    if (e.hasChart) coreScore -= 10;
+  } else if (opts.chartPolicy === "mild_avoid") {
+    if (e.hasChart) coreScore -= 8;
+  }
+  if (
+    e.hasChart &&
+    opts.requestedChartSubtypes?.length > 0 &&
+    e.chartSubtypes?.some((k) => opts.requestedChartSubtypes.includes(k))
+  ) {
+    coreScore += 14;
+    reasons.push("子图表匹配");
   }
 
   // 2.7 Topic, Keywords & Negative Keywords
@@ -1063,6 +1122,7 @@ async function queryPagesSchema(dbPath, filter = {}, providerId = "feishu") {
     excludeVisualKeys,
     hasTable,
     hasChart,
+    pageTitle,
     keywords,
     contentPageId,
     maxPerDeck = 3,
@@ -1128,6 +1188,26 @@ async function queryPagesSchema(dbPath, filter = {}, providerId = "feishu") {
     Array.isArray(preferDecks) ? preferDecks : preferDecks ? [String(preferDecks)] : []
   );
 
+  const chartHintText = [pageTitle, topic, ...kwTokens].filter(Boolean).join(" ");
+  const requestedChartSubtypes = extractChartSubtypes(chartHintText, true);
+  const inferredWantsChart =
+    requestedChartSubtypes.length > 0 || /数据图表|统计图|双图|图表/.test(chartHintText);
+
+  let chartPolicy = "mild_avoid";
+  if (hasChart === false) {
+    chartPolicy = "exclude";
+  } else if (hasChart === true || normArchetype === "dual_chart_insight") {
+    chartPolicy = "require";
+  } else if (normArchetype === "kpi_scorecard") {
+    chartPolicy = "welcome";
+  } else if (inferredWantsChart) {
+    chartPolicy = "prefer";
+  } else if (SOFT_CHART_AVOID_ARCHETYPES.has(normArchetype)) {
+    chartPolicy = "soft_avoid";
+  } else if (normArchetype) {
+    chartPolicy = "avoid";
+  }
+
   const scoringOpts = {
     archetype: normArchetype,
     capacityTier: normCapacity,
@@ -1146,6 +1226,8 @@ async function queryPagesSchema(dbPath, filter = {}, providerId = "feishu") {
     diagramFamily: diagramFamily && diagramFamily !== "any" ? String(diagramFamily) : "",
     hasTable: hasTable === true,
     hasChart: hasChart === true,
+    chartPolicy,
+    requestedChartSubtypes,
     targetImages,
     targetTextSlots,
     targetResults,
@@ -1322,6 +1404,7 @@ async function queryLegacySlidesSchema(dbPath, filter = {}, providerId = "zsxq")
     maxTextSlots,
     hasTable,
     hasChart,
+    pageTitle,
     keywords,
     sku,
     limit = 12,

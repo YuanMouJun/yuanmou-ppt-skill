@@ -914,6 +914,7 @@ async function main() {
         maxImages: specFilter.maxImages,
         hasTable: specFilter.hasTable,
         hasChart: specFilter.hasChart,
+        pageTitle: spec.pageTitle,
         limit: autoPick ? 1 : (specFilter.limit || defaultLimit),
       });
 

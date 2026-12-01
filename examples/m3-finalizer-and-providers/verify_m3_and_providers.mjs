@@ -2759,7 +2759,75 @@ async function testImportedNotesUnchangedSlotAndNarrowOrphan() {
       "Expected cleared notesSlide1.xml override removed from [Content_Types].xml"
     );
 
-    console.log("  [PASS] ImportedSlide.notes multi-paragraph round-trip, unchanged_slot_leak (zero false positives) & narrow_shape_orphan_wrap verified!");
+    // 4) Bidirectional chart gating + subtype preference + no false positive on "三大支柱 / 闭环"
+    const chartDbPath = path.join(tmpDir, "chart_gate.db");
+    const cdb = new DatabaseSync(chartDbPath);
+    cdb.exec(`
+      CREATE TABLE pages (
+        content_page_id TEXT PRIMARY KEY,
+        file_name TEXT,
+        page_status TEXT,
+        business_purpose TEXT,
+        business_topic TEXT,
+        page_type TEXT,
+        layout TEXT,
+        logic TEXT,
+        local_graphics TEXT,
+        visual_traits TEXT,
+        background TEXT,
+        text_slots INTEGER,
+        image_slots INTEGER,
+        result_slots INTEGER,
+        white_background INTEGER,
+        raw_title TEXT,
+        raw_layout TEXT,
+        raw_visual TEXT,
+        preview_sha256 TEXT,
+        archetype TEXT,
+        transferability TEXT,
+        capacity_tier TEXT,
+        aesthetic_tier INTEGER,
+        tone_chrome TEXT
+      );
+    `);
+    const ins = cdb.prepare(`
+      INSERT INTO pages (
+        content_page_id, file_name, page_status, business_purpose, business_topic, page_type,
+        layout, logic, local_graphics, visual_traits, background,
+        text_slots, image_slots, result_slots, white_background,
+        raw_title, raw_layout, raw_visual, preview_sha256,
+        archetype, transferability, capacity_tier, aesthetic_tier, tone_chrome
+      ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+    `);
+    // Clean editorial slide mentioning "三大支柱" and "闭环" (MUST NOT be misclassified as hasChart!)
+    ins.run("CP_clean_pillar", "d1.pptx", "可核", "执行策略", "战略", "正文页", "三栏卡片", "并列", "三大支柱闭环结构", "极简白底", "浅色", 4, 0, 0, 1, "战略三大支柱与增长闭环", "顶部标题下三大支柱卡片与底部闭环基座", "白底极简高级", "sha_clean_1", "editorial_freeform", "universal", "compact", 5, "light:frameless");
+    // Chart-heavy slide mistakenly tagged as editorial_freeform (bar chart)
+    ins.run("CP_chart_bar", "d2.pptx", "可核", "洞察分析", "增长", "正文页", "图表分析", "对比", "分组柱状图与折线图", "白底蓝红", "浅色", 4, 0, 0, 1, "2025营收柱状图", "主体满宽分组柱状图叠加同比折线图", "白底商务图表", "sha_bar_2", "editorial_freeform", "universal", "compact", 5, "light:frameless");
+    // Pie/ring chart slide properly tagged as dual_chart_insight
+    ins.run("CP_chart_pie", "d3.pptx", "可核", "洞察分析", "渠道", "正文页", "双图洞察", "对比", "双层环形图与占比", "白底红灰", "浅色", 4, 0, 0, 1, "各渠道占比环形图", "左侧双层环形图展示各渠道占比，右侧三要点", "白底现代数据", "sha_pie_3", "dual_chart_insight", "universal", "compact", 5, "light:frameless");
+    // Zero-chart slide mistakenly tagged as dual_chart_insight (like #24)
+    ins.run("CP_zero_chart", "d4.pptx", "可核", "洞察分析", "传播", "正文页", "三栏图标", "并列", "三个线性小图标", "纯白极简", "浅色", 4, 0, 0, 1, "双管齐下三重突围", "纯白底居中三枚线性图标与三段说明文字", "纯白留白", "sha_zero_4", "dual_chart_insight", "universal", "compact", 5, "light:frameless");
+    cdb.close();
+
+    // Case A: Normal editorial_freeform without chart intent -> CP_clean_pillar MUST beat CP_chart_bar (and hasChart=false for 支柱/闭环!)
+    clearSlideIndexCache();
+    const normRes = await querySlideIndexDb(chartDbPath, { archetype: "editorial_freeform", capacityTier: "compact", limit: 4 }, "local");
+    assert.equal(normRes[0].contentPageId, "CP_clean_pillar", "Expected clean non-chart slide #1 for normal editorial_freeform");
+    assert.equal(normRes[0].hasChart, false, "Expected 三大支柱/闭环 NOT misclassified as hasChart");
+    const barInNorm = normRes.find((x) => x.contentPageId === "CP_chart_bar");
+    assert.ok(normRes[0].matchScore - barInNorm.matchScore >= 20, "Expected chart slide isolated by ~24pts on normal editorial_freeform");
+
+    // Case B: dual_chart_insight -> CP_chart_pie MUST beat zero-chart CP_zero_chart!
+    const dualRes = await querySlideIndexDb(chartDbPath, { archetype: "dual_chart_insight", capacityTier: "compact", limit: 4 }, "local");
+    assert.equal(dualRes[0].contentPageId, "CP_chart_pie", "Expected real chart slide #1 for dual_chart_insight");
+    const zeroInDual = dualRes.find((x) => x.contentPageId === "CP_zero_chart");
+    assert.ok(dualRes[0].matchScore - zeroInDual.matchScore >= 40, "Expected zero-chart fake dual_chart_insight heavily penalized");
+
+    // Case C: pageTitle mentions "各渠道占比环图" even without explicit hasChart -> CP_chart_pie gets subtype boost over CP_chart_bar!
+    const titleRes = await querySlideIndexDb(chartDbPath, { archetype: "editorial_freeform", pageTitle: "2026 各渠道占比环图拆解", limit: 4 }, "local");
+    assert.equal(titleRes[0].contentPageId, "CP_chart_pie", "Expected pageTitle '环图' to auto-infer chart intent + pie subtype boost");
+
+    console.log("  [PASS] ImportedSlide.notes, unchanged_slot_leak, narrow_shape_orphan_wrap & bidirectional chart gating verified!");
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true });
   }

@@ -1,10 +1,10 @@
 {
   "name": "yuanmou-ppt",
-  "version": "0.6.6",
-  "highlights": "Selection Engine 2.0 双层视觉去重与画册放行、选版看板左侧原稿/原文对照、Phase 2 ImportedSlide 原生多行演讲者备注、unchanged_slot_leak 与 narrow_shape_orphan_wrap 门禁及缺图先问图源闭环",
+  "version": "0.6.7",
+  "highlights": "Selection Engine 2.0 双向统计图表隔离与细分图表自动感知（修复支柱/闭环误判）、补充云端体验库防爬取与限额使用条款",
   "fileCount": 34,
   "files": {
-    "SKILL.md": "558ab5dff3f29bef5462db56b2d7738bd38d555785930764fb1de8d36fe0ce7a",
+    "SKILL.md": "4b97482716182d3b9c02f344837c222dd7829170b09294722320a04ced391544",
     "agents/openai.yaml": "72200aa3b33c93da60523ac298c4f2745589bd0871a14affbb581ec92277f934",
     "packages/pptx-kit/index.mjs": "e66f8a4542b57e7315c100726d00987678282e14633000cfda9ec46c828e2a33",
     "packages/pptx-kit/src/brush-mask.mjs": "1321ab9a30fe30cf6516c74657b339a775e3922524c813ed7104c251f09ed897",
@@ -21,7 +21,7 @@
     "packages/pptx-kit/src/providers/feishu-provider.mjs": "f0e3d29c81b1f1125624f10bca54d3c6555a3ad44e8bcfb0095d87bbb9c59c99",
     "packages/pptx-kit/src/providers/index.mjs": "fb2104350b18484b3b6aaaa2544a97d38adcf410b92f9590ef95da85239135c2",
     "packages/pptx-kit/src/providers/local-provider.mjs": "d10d24ae3e31eaa3df93599d4783967304b304b9c09662ac1b28604024e76e31",
-    "packages/pptx-kit/src/providers/sqlite-index.mjs": "1c77f46f1d6579a58a4f2f7f1974674ca66b1c479f17c5a4807f4866f8cce0f8",
+    "packages/pptx-kit/src/providers/sqlite-index.mjs": "8dcea992e9af01b96dd67c01f231b73786a608b06059086022916be47e1d313e",
     "packages/pptx-kit/src/providers/yuanmou-cloud-provider.mjs": "cdca59e0b5926b7c571f6a57f4770908fbb62bf0efb732e746b22202572f77ba",
     "packages/pptx-kit/src/providers/zsxq-provider.mjs": "53e4d202a7291849b66a7b64cc41bf52d3f1d60c976ecf1b6dafa7d9a9938958",
     "packages/pptx-kit/src/render.mjs": "52ed8f38dee2b1fe5c876d60bdb0ad67ce1fd3d1575995572777c40821234d7b",
@@ -30,13 +30,13 @@
     "packages/pptx-kit/src/tables.mjs": "29a7f16c3324d296fcce0572f14b2db610c87fdb39dc0315201ece3efa0428d6",
     "packages/pptx-kit/src/tokens.mjs": "a87559c8f9d1117676573407f5a310a06b5ff543aa01b397dc09ea99a1c50073",
     "packages/pptx-kit/src/units.mjs": "7aba5619a8858e27c7cbdbd89468d42a8590663adfa50b85668563986f8bafa9",
-    "packages/pptx-kit/src/updater.mjs": "ef1db3ade379245a62d9cf8168cc92b42e2fdd3e01bfac8c721259eaf7070c00",
+    "packages/pptx-kit/src/updater.mjs": "dad7cd1a228a7befc14712680daa8fc997eabd3e3c7a7a389d1e5c2c38e29869",
     "packages/pptx-kit/src/xml.mjs": "a9d0b5c5159ef3ffa4a5e281f412767fb7ab9c4a0ec2776126b17eb6f626a350",
     "references/offline-layout-patterns.md": "c2266d6812db4824b5d985789813c473f76af32bba778e06b1e77114150962ed",
-    "references/selection-rules.md": "b9a23c1121bcd981443584f40c8c270fb37ebb49b3b7e6332192839116424bb5",
+    "references/selection-rules.md": "13b73ed5dccec7805e759013480f5667c7e82b37d3d7173b6a2a0e68a504cc55",
     "scripts/deck_cli.mjs": "5bd52080df47a4c8f0ec0ed25f16dce252deb70eb7b9e404a960d3cbc7044795",
     "scripts/kit.mjs": "8e6c2e8a738956d364c0df6b308007a8041d179359adccef1779ca37f46b7af3",
-    "scripts/provider_cli.mjs": "60f45ef5e4f22e3d96d9bdbdc87e1e0c0be8c270899ef195be67f7ba2557a556",
+    "scripts/provider_cli.mjs": "7a8e63e5fdfb50ef5c7f7f0c985d80c193f5f8835e21c8f31f5dffbe6dc028db",
     "scripts/vision_kernel.py": "24f467d667f38ebc0c77212d056c62e2caaefe3b9007549f3d1cfe8ecffc4829"
   }
 }

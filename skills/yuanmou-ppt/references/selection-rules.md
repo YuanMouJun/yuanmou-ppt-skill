@@ -19,6 +19,7 @@
    - 引擎会优先拉取全库 `transferability = universal`（纯结构无平台截图的 4A 顶级骨架，即便出自营销通案也能无损复用），并自动隔离 `scene_specific`（手机框/社媒笔记截图墙/达人报价墙/纯 VI 画册），**切忌一刀切用行业词屏蔽整个类别**。
    - **画册/品牌视觉/作品集 PPT 专项放行**：当用户明确要做画册、品牌视觉手册或摄影作品集时，传 `allowSceneSpecific: true`（或 `topic: "视觉画册"`），引擎会精准放行高定画册 `scene_specific` 页面而不受商业隔离扣分。
    - **单页内与跨页视觉双去重**：引擎默认按 `preview_sha256`（缺列库自动降级为视觉布局指纹）执行单页内与 `batch-search` 跨页去重，杜绝同一版式换壳克隆页占据多个候选位。
+   - **统计图表双向隔离**：页面含柱/折/饼/环等统计数据时，传 `archetype: "dual_chart_insight"` 或 `hasChart: true`（或在 `pageTitle/keywords` 写明具体子图表词如“环图/折线图”）精准召回；普通无图表页默认不传 `hasChart`，引擎会自动隔离统计图表页防串台（`kpi_scorecard` 兼容无图大数字卡，`comparison_table` 仅轻隔并支持传 `hasChart: true` 解锁左表右图）。
 4. **双档选版工作流（默认先出选版看板确认，必带左侧对照源）**
    - **交互选版看板（默认标准路线）**：`<=10` 页一步出 `<20KB` 极速轻量看板（同级硬链接 `*_assets/`，发微信给外人时加 `--portable`）；`>12` 页长全案建议先挑 **3 页定调**（封面 + 1 页核心正文 + 1 页核心图示）再批配剩余页；看板每张卡片自带 `图 N · 文 M` 标注，用户未确认前不提前重绘。
    - **左侧原稿/原文对照铁律**：出交互看板时，**每页必须传入左侧对照源**——原始资料是 `.pptx` / `.pdf` 时必传 `sourceImagePath`（原页渲染图，支持点击放大）；原始资料是非 PPT 文档（Word/Markdown/纪要）或一句话从零策划大纲时，必传 `sourceMarkdown`（或 `sourceMarkdownFile` 指向对应 `.md/.txt` 片段）把该页对应文本完整贴出（单页 `search-slides --out` 同样支持 `--source-image` / `--source-md` / `--source-md-file`）。若 JSON 返回 `missingSourcePages` 非空，须补全后再交用户选版。
