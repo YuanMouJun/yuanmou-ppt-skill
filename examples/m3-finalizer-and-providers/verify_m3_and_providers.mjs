@@ -23,6 +23,7 @@ import {
   resolveActiveSourceProvider,
   validateDeckBuffer,
   finalizeDeck,
+  auditStructuralCollapse,
   buildZipBuffer,
   readZipBuffer,
   encodeRgbaPng,
@@ -3244,6 +3245,325 @@ async function testCrossLingualI18nAndSpecExtractor() {
   }
 }
 
+async function testDiagramFidelityAndMixedPdfV071() {
+  console.log("\n=== [12/12] Testing Compact Pill Insets, Exact Non-Rect Collision, sliced_pic_imposter, 4-Guardrail template_collapse_detected & Mixed/Hollow-Frame pdf-to-master ===");
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "ym_v071_fidelity_"));
+  const deckCliPath = path.join(REPO_ROOT, "skills/yuanmou-ppt/scripts/deck_cli.mjs");
+  try {
+    const makeSolidPng = (r, g, b) => {
+      const rgba = new Uint8Array(64 * 64 * 4);
+      for (let i = 0; i < rgba.length; i += 4) {
+        rgba[i] = r;
+        rgba[i + 1] = g;
+        rgba[i + 2] = b;
+        rgba[i + 3] = 255;
+      }
+      return encodeRgbaPng(64, 64, rgba);
+    };
+    const imgPng = path.join(tmpDir, "tile.png");
+    await fs.writeFile(imgPng, makeSolidPng(45, 95, 180));
+
+    // 1) Smart compact pill default insets (96x34px pill with 4 CJK chars passes without explicit insets; 10 chars still blocked!)
+    {
+      const pillDeck = Presentation.create({ title: "Compact Pill Insets Test" });
+      const ps = pillDeck.slides.add({ background: "#FFFFFF" });
+      ps.shapes.add({
+        name: "slot:compact_pill_ok",
+        geometry: "roundRect",
+        borderRadius: 17,
+        left: 100,
+        top: 200,
+        width: 96,
+        height: 34,
+        fill: "#FF2442",
+        line: { fill: "none" },
+        text: "偏向后端",
+        textStyle: { fontSize: 12.5, bold: true, color: "#FFFFFF", alignment: "center", verticalAlignment: "middle" },
+      });
+      const pillBuf = pillDeck.toPptxBuffer();
+      const sXml = readZipBuffer(pillBuf).get("ppt/slides/slide1.xml").toString("utf8");
+      assert.ok(sXml.includes('lIns="38100"') && sXml.includes('rIns="38100"'), "Compact 96x34 pill must default to 4px (38100 EMU) horizontal insets");
+      const pillVal = await validateDeckBuffer(pillBuf, { antiSlop: "fail" });
+      assert.equal(pillVal.passed, true, `96x34 4-char CJK pill must pass all gates with compact default insets, got: ${JSON.stringify(pillVal.issues)}`);
+
+      // Overstuffed 10-char pill MUST still fail (proving validator was not weakened!)
+      const badPill = Presentation.create({ title: "Overstuffed Pill Fail" });
+      badPill.slides.add({ background: "#FFFFFF" }).shapes.add({
+        name: "slot:compact_pill_bad",
+        geometry: "roundRect",
+        borderRadius: 17,
+        left: 100,
+        top: 200,
+        width: 96,
+        height: 34,
+        fill: "#FF2442",
+        line: { fill: "none" },
+        text: "超长十个字胶囊必然溢出",
+        textStyle: { fontSize: 12.5, bold: true, color: "#FFFFFF", alignment: "center", verticalAlignment: "middle" },
+      });
+      const badPillVal = await validateDeckBuffer(badPill.toPptxBuffer(), { antiSlop: "fail" });
+      assert.equal(badPillVal.passed, false, "Overstuffed 10-char pill must still fail overflow gates");
+    }
+
+    // 2) Exact non-rectangular geometry collision: corner outside triangle AABB passes, true center overlap still fails!
+    {
+      const triOk = Presentation.create({ title: "Triangle Corner Non-Collision" });
+      const ts = triOk.slides.add({ background: "#FFFFFF" });
+      // Textbox in upper-left empty corner outside the sloped edge of an isosceles triangle [340..940, 120..620]
+      ts.shapes.add({
+        name: "slot:corner_label",
+        geometry: "textbox",
+        left: 350,
+        top: 135,
+        width: 145,
+        height: 44,
+        text: "左上留白标签",
+        textStyle: { fontSize: 15, bold: true, color: "#0F172A" },
+      });
+      ts.shapes.add({
+        name: "decor:pyramid_tri",
+        geometry: "triangle",
+        left: 340,
+        top: 120,
+        width: 600,
+        height: 500,
+        fill: "#FDE2E4",
+        line: { fill: "none" },
+      });
+      const triOkVal = await validateDeckBuffer(triOk.toPptxBuffer(), { antiSlop: "fail" });
+      assert.equal(triOkVal.passed, true, `Label outside triangle slope must not trigger z_order_text_occluded: ${JSON.stringify(triOkVal.issues)}`);
+
+      // Textbox buried in the true interior of the opaque triangle MUST STILL FAIL!
+      const triBad = Presentation.create({ title: "Triangle Interior Occlusion" });
+      const tb = triBad.slides.add({ background: "#FFFFFF" });
+      tb.shapes.add({
+        name: "slot:buried_center",
+        geometry: "textbox",
+        left: 560,
+        top: 420,
+        width: 160,
+        height: 44,
+        text: "被三角正中压死",
+        textStyle: { fontSize: 15, bold: true, color: "#0F172A" },
+      });
+      tb.shapes.add({
+        name: "decor:pyramid_tri_bad",
+        geometry: "triangle",
+        left: 340,
+        top: 120,
+        width: 600,
+        height: 500,
+        fill: "#FF2442",
+        line: { fill: "none" },
+      });
+      const triBadVal = await validateDeckBuffer(triBad.toPptxBuffer(), { antiSlop: "fail" });
+      assert.equal(triBadVal.passed, false);
+      assert.ok(triBadVal.issues.some((i) => i.code === "z_order_text_occluded"), "Interior triangle occlusion must still fail z_order_text_occluded");
+    }
+
+    // 3) `sliced_pic_imposter`: 4 tiled screenshots covering 100% canvas with 0 text FAILS; KOL/lookbook wall with native copy PASSES!
+    {
+      const slicedDeck = Presentation.create({ title: "Sliced Screenshot Cheat" });
+      const ss = slicedDeck.slides.add({ background: "#FFFFFF" });
+      ss.images.add({ name: "tile_tl", path: imgPng, left: 0, top: 0, width: 640, height: 360, fit: "cover" });
+      ss.images.add({ name: "tile_tr", path: imgPng, left: 640, top: 0, width: 640, height: 360, fit: "cover" });
+      ss.images.add({ name: "tile_bl", path: imgPng, left: 0, top: 360, width: 640, height: 360, fit: "cover" });
+      ss.images.add({ name: "tile_br", path: imgPng, left: 640, top: 360, width: 640, height: 360, fit: "cover" });
+      const slicedVal = await validateDeckBuffer(slicedDeck.toPptxBuffer(), { antiSlop: "fail" });
+      assert.equal(slicedVal.passed, false);
+      assert.ok(slicedVal.issues.some((i) => i.code === "sliced_pic_imposter"), "4 tiled bitmaps covering 100% canvas with 0 text must fail sliced_pic_imposter");
+
+      // Marketing lookbook / creator note wall with 6 photos + real headline/captions MUST PASS!
+      const wallDeck = Presentation.create({ title: "Creator Note Wall" });
+      const ws = wallDeck.slides.add({ background: "#FFFFFF" });
+      ws.shapes.add({ name: "slot:title", geometry: "textbox", left: 64, top: 36, width: 900, height: 48, text: "High-Converting Creator Seeding Visual Showcase", textStyle: { fontSize: 24, bold: true, color: "#0F172A" } });
+      for (let i = 0; i < 6; i++) {
+        ws.images.add({ name: `slot:note_${i + 1}`, path: imgPng, left: 64 + i * 194, top: 130, width: 178, height: 420, fit: "cover" });
+      }
+      const wallVal = await validateDeckBuffer(wallDeck.toPptxBuffer(), { antiSlop: "fail" });
+      assert.equal(wallVal.passed, true, `Legitimate creator showcase wall must pass: ${JSON.stringify(wallVal.issues)}`);
+    }
+
+    // 4) Pure-OOXML 4-guardrail `auditStructuralCollapse` (works even without LibreOffice!)
+    {
+      const buildFlattenedDeck = (slideCount) => {
+        const d = Presentation.create({ title: "Flattened Generic Card Deck" });
+        for (let i = 0; i < slideCount; i++) {
+          const s = d.slides.add({ background: "#FFFFFF" });
+          s.shapes.add({ name: "slot:title", left: 48, top: 36, width: 900, height: 44, text: `第 ${i + 1} 页通用卡片版式`, textStyle: { fontSize: 22, bold: true, color: "#0F172A" } });
+          for (let c = 0; c < 3; c++) {
+            s.shapes.add({ name: `slot:card_${c + 1}_hdr`, geometry: "rect", left: 48 + c * 400, top: 140, width: 380, height: 44, fill: "#FF2442", text: `模块 ${c + 1}`, textStyle: { fontSize: 15, bold: true, color: "#FFFFFF" } });
+            s.shapes.add({ name: `slot:card_${c + 1}_body`, geometry: "rect", left: 48 + c * 400, top: 184, width: 380, height: 440, fill: "#F8FAFC", line: { fill: "#E2E8F0", width: 1 }, text: "通用方块内容占位文案", textStyle: { fontSize: 13, color: "#334155" } });
+          }
+        }
+        return d.toPptxBuffer();
+      };
+      const flat8Buf = buildFlattenedDeck(8);
+      const flat4Buf = buildFlattenedDeck(4);
+
+      const diverseRefMeta = { refCount: 8, avgPairwiseEdgeSimPct: 31.2, diverseRefs: true, nonOrthoRefCount: 6 };
+      const uniformRefMeta = { refCount: 8, avgPairwiseEdgeSimPct: 78.4, diverseRefs: false, nonOrthoRefCount: 0 };
+
+      const colFail = auditStructuralCollapse(flat8Buf, { refDiversity: diverseRefMeta });
+      assert.equal(colFail.passed, false, "8 flattened rect-only slides against diverse non-ortho refs must fail template_collapse_detected");
+      assert.ok(colFail.issues.some((i) => i.code === "template_collapse_detected"));
+
+      // Guardrail 1: 4-slide pilot (<6 content slides) MUST NOT false-fail!
+      const pilotOk = auditStructuralCollapse(flat4Buf, { refDiversity: diverseRefMeta });
+      assert.equal(pilotOk.passed, true, "Short 4-slide pilot batch must not fail template_collapse_detected");
+
+      // Guardrail 2: Standardized corporate template (uniform refs) MUST NOT false-fail!
+      const uniformOk = auditStructuralCollapse(flat8Buf, { refDiversity: uniformRefMeta });
+      assert.equal(uniformOk.passed, true, "Uniform corporate reference deck must not fail template_collapse_detected");
+
+      // Faithful diagram deck with varied native non-rect shapes & connectors MUST PASS!
+      const richDeck = Presentation.create({ title: "Faithful Diagram Deck" });
+      const richShapes = ["chevron", "triangle", "ellipse", "trapezoid", "diamond", "rightArrow", "donut", "hexagon"];
+      for (let i = 0; i < 8; i++) {
+        const s = richDeck.slides.add({ background: "#FFFFFF" });
+        s.shapes.add({ name: "slot:title", left: 48, top: 36, width: 900, height: 44, text: `第 ${i + 1} 页原生图示`, textStyle: { fontSize: 22, bold: true, color: "#0F172A" } });
+        s.shapes.add({ name: `slot:diag_${i + 1}`, geometry: richShapes[i], left: 120 + i * 40, top: 180, width: 320, height: 220, fill: "#0F3A7D", text: "图示节点", textStyle: { fontSize: 16, bold: true, color: "#FFFFFF", alignment: "center", verticalAlignment: "middle" } });
+        s.shapes.add({ name: `decor:lnk_${i + 1}`, geometry: "connector", kind: "straight", startPoint: { x: 460 + i * 40, y: 290 }, endPoint: { x: 640 + i * 40, y: 290 }, line: { color: "#E85D04", width: 2 }, tail: { type: "triangle" } });
+        s.shapes.add({ name: `slot:note_${i + 1}`, left: 660, top: 200, width: 420, height: 180, text: "结构化要点说明文本", textStyle: { fontSize: 14, color: "#1E293B" } });
+      }
+      const richOk = auditStructuralCollapse(richDeck.toPptxBuffer(), { refDiversity: diverseRefMeta });
+      assert.equal(richOk.passed, true, `Faithful diagram deck must pass structural collapse audit: ${JSON.stringify(richOk.issues)}`);
+    }
+
+    // 5) Uncapped `parsePageSelectionSpec`, hollow dashed-frame recovery & `mixed_split` PDF pipeline
+    {
+      assert.equal(parsePageSelectionSpec(null, 27).length, 27, "Omitted --pages must NOT silently truncate at 20 pages");
+
+      const hollowPath = path.join(tmpDir, "hollow_frame_master.pptx");
+      await compilePdfVectorSpecToMasterPptx({
+        outPptxPath: hollowPath,
+        placeholdersDir: path.join(tmpDir, "hollow_ph"),
+        pages: [
+          {
+            page: 1,
+            pdfKind: "vector",
+            slideBgHex: "#FFFFFF",
+            drawings: [
+              { x: 120, y: 180, w: 360, h: 140, fill: "#FFFFFF", fillOpacity: 1, zOrder: 1 },
+              {
+                x: 118,
+                y: 178,
+                w: 364,
+                h: 144,
+                fill: null,
+                isHollowFrame: true,
+                frameStyle: "dashed",
+                isRounded: true,
+                frameStroke: "#FF4C6C",
+                frameStrokeW: 1.8,
+                opCount: 637,
+                zOrder: 2,
+              },
+            ],
+            images: [],
+            texts: [
+              { text: "红字位于白色虚线框内", x: 160, y: 230, w: 280, h: 32, fontPt: 16, font: "PingFangSC-Semibold", color: "#FF3A5E", dir: [1, 0], zOrder: 5 },
+            ],
+          },
+        ],
+      });
+      const hollowBuf = await fs.readFile(hollowPath);
+      const hollowXml = readZipBuffer(hollowBuf).get("ppt/slides/slide1.xml").toString("utf8");
+      assert.ok(hollowXml.includes('name="decor:frame_') && hollowXml.includes('<a:prstDash val="dash"/>'), "Hollow dashed PDF border must compile as dashed hollow roundRect frame");
+      const hollowVal = await validateDeckBuffer(hollowBuf, { antiSlop: "off", masterMode: true });
+      assert.equal(hollowVal.passed, true, `Red text inside hollow dashed red frame must pass low_contrast_text: ${JSON.stringify(hollowVal.issues)}`);
+
+      // End-to-end synthetic 2-page mixed PDF (Page 1 vector + dashed frame, Page 2 raster) via `pdf-to-master`
+      const pyCheck = spawnSync("python3", ["-c", "import pymupdf, PIL"], { encoding: "utf8" });
+      if (pyCheck.status === 0) {
+        const mixPdf = path.join(tmpDir, "mixed_2p.pdf");
+        const mkPy = `
+import pymupdf as fitz
+from PIL import Image, ImageDraw
+doc = fitz.open()
+# Page 1: clean vector slide with white card + dashed red outline + text
+p1 = doc.new_page(width=1280, height=720)
+p1.draw_rect(fitz.Rect(0, 0, 1280, 720), fill=(1, 1, 1), color=None)
+p1.draw_rect(fitz.Rect(80, 140, 520, 340), fill=(1, 1, 1), color=None)
+# Simulate PPT/WPS dashed border exported as many filled dash rectangles
+sh = p1.new_shape()
+for x in range(80, 520, 12):
+    sh.draw_rect(fitz.Rect(x, 140, x + 6, 142))
+    sh.draw_rect(fitz.Rect(x, 338, x + 6, 340))
+for y in range(140, 340, 12):
+    sh.draw_rect(fitz.Rect(80, y, 82, y + 6))
+    sh.draw_rect(fitz.Rect(518, y, 520, y + 6))
+sh.finish(fill=(1.0, 0.30, 0.42), color=None)
+sh.commit()
+p1.insert_text((120, 220), "Vector Page Title", fontsize=24, color=(1.0, 0.23, 0.37))
+p1.insert_text((120, 255), "Second wrapped line", fontsize=24, color=(1.0, 0.23, 0.37))
+# Off-canvas pasteboard text (x < 0) must be filtered out instead of clamped onto visible title
+p1.insert_text((-260, 40), "HiddenPasteboard", fontsize=20, color=(0, 0, 0))
+
+# Page 2: pure raster slide
+p2 = doc.new_page(width=1280, height=720)
+im = Image.new("RGB", (640, 360), (245, 240, 235))
+d = ImageDraw.Draw(im)
+d.polygon([(320, 40), (540, 310), (100, 310)], fill=(230, 60, 80))
+tmp_png = ${JSON.stringify(path.join(tmpDir, "ras_p2.png"))}
+im.save(tmp_png)
+p2.insert_image(fitz.Rect(0, 0, 1280, 720), filename=tmp_png)
+doc.save(${JSON.stringify(mixPdf)})
+`;
+        const mkRes = spawnSync("python3", ["-c", mkPy], { encoding: "utf8" });
+        assert.equal(mkRes.status, 0, mkRes.stderr);
+
+        const mixOut = path.join(tmpDir, "mix_out");
+        const p2m = spawnSync(process.execPath, [deckCliPath, "pdf-to-master", "--pdf", mixPdf, "--out", mixOut], { encoding: "utf8" });
+        assert.equal(p2m.status, 0, `mixed pdf-to-master failed:\n${p2m.stderr}`);
+        const p2mJson = JSON.parse(p2m.stdout);
+        assert.equal(p2mJson.mode, "mixed_split", `Expected mode="mixed_split", got ${p2mJson.mode}`);
+        assert.deepEqual(p2mJson.vectorPages, [1]);
+        assert.deepEqual(p2mJson.rasterPages, [2]);
+        assert.equal(await fs.stat(p2mJson.mastersVectorPptx).then(() => true, () => false), true);
+        assert.equal(await fs.stat(p2mJson.rebuildManifestPath).then(() => true, () => false), true);
+        assert.equal(await fs.stat(p2mJson.assemblePlanPath).then(() => true, () => false), true);
+
+        // verify-master on the split vector half MUST PASS with zero low_contrast_text fails!
+        const vmRes = spawnSync(
+          process.execPath,
+          [deckCliPath, "verify-master", "--pptx", p2mJson.mastersVectorPptx, "--ref-dir", p2mJson.vectorRefDir, "--out", path.join(mixOut, "qa_vec")],
+          { encoding: "utf8" }
+        );
+        assert.equal(vmRes.status, 0, `verify-master on mixed_split masters_vector.pptx failed:\n${vmRes.stderr}\n${vmRes.stdout}`);
+        const vmJson = JSON.parse(vmRes.stdout);
+        assert.equal(vmJson.passed, true);
+        const parsedMixSpec = JSON.parse(await fs.readFile(p2mJson.pdfMasterSpecPath, "utf8"));
+        assert.ok(
+          !parsedMixSpec.pages[0].texts.some((t) => String(t.text || "").includes("HiddenPasteboard")),
+          "Off-canvas pasteboard PDF text must be filtered out rather than clamped onto visible canvas"
+        );
+
+        // Two-stage bypass guard: `verify --ref-dir` without `--master` or `--source` MUST FAIL with TWO_STAGE_BYPASS_BLOCKED;
+        // passing `--allow-single-stage` (or Channel-A `--source`) exempts it cleanly!
+        const bypassRes = spawnSync(
+          process.execPath,
+          [deckCliPath, "verify", "--pptx", p2mJson.mastersVectorPptx, "--ref-dir", p2mJson.vectorRefDir, "--out", path.join(mixOut, "qa_bypass")],
+          { encoding: "utf8" }
+        );
+        assert.notEqual(bypassRes.status, 0, "verify --ref-dir without --master or --source must block two-stage bypass");
+        assert.ok((bypassRes.stderr || "").includes("TWO_STAGE_BYPASS_BLOCKED"), `Expected TWO_STAGE_BYPASS_BLOCKED, got: ${bypassRes.stderr}`);
+
+        const singleOkRes = spawnSync(
+          process.execPath,
+          [deckCliPath, "verify", "--pptx", p2mJson.mastersVectorPptx, "--ref-dir", p2mJson.vectorRefDir, "--allow-single-stage", "--out", path.join(mixOut, "qa_single_ok")],
+          { encoding: "utf8" }
+        );
+        assert.equal(singleOkRes.status, 0, `verify --ref-dir --allow-single-stage should pass:\n${singleOkRes.stderr}`);
+      }
+    }
+
+    console.log("  [PASS] Compact pill default insets, exact non-rect geometry collision, sliced_pic_imposter, 4-guardrail template_collapse_detected & mixed_split/hollow-frame pdf-to-master verified!");
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+}
+
 async function main() {
   await testPluggableProviders();
   await testM3Finalizer();
@@ -3256,7 +3576,8 @@ async function main() {
   await testVisualDedupLookbookAndBoardSources();
   await testImportedNotesUnchangedSlotAndNarrowOrphan();
   await testCrossLingualI18nAndSpecExtractor();
-  console.log("\nALL 11 PROVIDER SPI + M3 FINALIZER + SKILL UPDATER + SELECTION ENGINE 2.0 + CROSS-LINGUAL I18N ARCHITECTURE TESTS PASSED!");
+  await testDiagramFidelityAndMixedPdfV071();
+  console.log("\nALL 12 PROVIDER SPI + M3 FINALIZER + SKILL UPDATER + SELECTION ENGINE 2.0 + CROSS-LINGUAL I18N + DIAGRAM FIDELITY ARCHITECTURE TESTS PASSED!");
 }
 
 main().catch((err) => {

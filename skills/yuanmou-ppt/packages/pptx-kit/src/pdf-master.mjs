@@ -12,7 +12,7 @@ import { buildZipBuffer, escapeXmlAttr, readZipBuffer } from "./xml.mjs";
  */
 export function parsePageSelectionSpec(spec, maxPages = Infinity) {
   if (!spec || typeof spec !== "string") {
-    const cap = Number.isFinite(maxPages) ? Math.min(maxPages, 20) : 1;
+    const cap = Number.isFinite(maxPages) ? maxPages : 1;
     return Array.from({ length: Math.max(1, cap) }, (_, i) => i + 1);
   }
   const seen = new Set();
@@ -415,27 +415,32 @@ export async function compilePdfVectorSpecToMasterPptx({
     let vecCount = 0;
     let spineCount = 0;
 
-    if (pg.pdfKind === "raster") {
-      // Raster-only page inside a mixed PDF: emit non-slot decor guide so verify-master naturally flags it for visual rebuild
+    if (pg.pdfKind === "raster" || pg.pdfKind === "png_heavy_diagram") {
+      // Raster or PNG-heavy pseudo-vector diagram page: emit non-slot decor guide so verify-master flags it for native rebuild
       const stubPh = path.join(phDir, `m${String(pIdx + 1).padStart(2, "0")}_raster_stub.png`);
       await makeNeutralPlaceholderPng(stubPh, 1280, 720, [215, 220, 228], [185, 192, 202]);
       s.images.add({ name: "decor:raster_rebuild_guide", path: stubPh, left: 0, top: 0, width: 1280, height: 720, fit: "cover" });
+      const isPngDiagram = pg.pdfKind === "png_heavy_diagram";
       s.shapes.add({
         name: "decor:raster_notice",
         geometry: "roundRect",
         borderRadius: 12,
-        left: 300,
-        top: 310,
-        width: 680,
-        height: 100,
+        left: 260,
+        top: 300,
+        width: 760,
+        height: 112,
         fill: { color: "#0F172A", opacity: 0.85 },
         line: { fill: "none" },
         text: isEn
-          ? `PDF Page ${pg.page} is raster-only — rebuild layout skeleton via the bitmap replica workflow`
-          : `PDF 第 ${pg.page} 页为纯光栅位图，请按位图复刻路线手工精绘纯骨架母版`,
+          ? isPngDiagram
+            ? `PDF Page ${pg.page} uses overlapping decorative PNG diagram layers — use pdf_master_spec.json coords/colors as ruler and rebuild natively`
+            : `PDF Page ${pg.page} is raster-only — rebuild layout skeleton via the bitmap replica workflow`
+          : isPngDiagram
+            ? `PDF 第 ${pg.page} 页为 PNG 叠层伪矢量图示，请以 pdf_master_spec.json 坐标/配色为标尺原生精绘骨架`
+            : `PDF 第 ${pg.page} 页为纯光栅位图，请按位图复刻路线手工精绘纯骨架母版`,
         textStyle: {
           fontFamily: isEn ? effLatinFont : effEaFont,
-          fontSize: isEn ? 16 : 18,
+          fontSize: isEn ? 15 : 17,
           bold: true,
           color: "#FFFFFF",
           alignment: "center",
@@ -445,7 +450,7 @@ export async function compilePdfVectorSpecToMasterPptx({
       pageSummary.push({
         masterSlide: pIdx + 1,
         pdfPage: pg.page,
-        pdfKind: "raster",
+        pdfKind: pg.pdfKind,
         needsVisualRebuild: true,
         expectedImageCount: pg.expectedImageCount ?? 0,
         emittedImageSlots: 0,
@@ -552,7 +557,7 @@ export async function compilePdfVectorSpecToMasterPptx({
     const isEligibleFusionDrawing = (dr) => {
       const w = Number(dr.w) || 0;
       const h = Number(dr.h) || 0;
-      if (w < 20 || h < 16 || dr.isStrokePath) return false;
+      if (w < 20 || h < 16 || dr.isStrokePath || dr.isHollowFrame) return false;
       if (dr.x <= 2 && dr.y <= 2 && w >= 1270 && h >= 712 && dr.fill && (dr.fillOpacity ?? 1) >= 0.98 && !dr.stroke) {
         return false;
       }
@@ -678,6 +683,27 @@ export async function compilePdfVectorSpecToMasterPptx({
         const cw = Math.max(1, Math.min(1360, w));
         const ch = Math.max(1, Math.min(760, h));
 
+        if (dr.isHollowFrame) {
+          vecCount++;
+          const borderRadius = dr.isRounded ? Math.min(16, Math.max(4, Math.round(Math.min(cw, ch) * 0.22))) : undefined;
+          s.shapes.add({
+            name: `decor:frame_${vecCount}`,
+            geometry: dr.isRounded ? "roundRect" : "rect",
+            borderRadius,
+            left: x,
+            top: y,
+            width: cw,
+            height: ch,
+            fill: "none",
+            line: {
+              fill: dr.frameStroke || dr.stroke || "#CBD5E1",
+              width: Math.max(1.0, Number(dr.frameStrokeW) || 1.5),
+              style: dr.frameStyle === "dashed" ? "dashed" : "solid",
+            },
+          });
+          continue;
+        }
+
         if (dr.isStrokePath && dr.svgPath) {
           vecCount++;
           s.shapes.add({
@@ -699,12 +725,19 @@ export async function compilePdfVectorSpecToMasterPptx({
             ? { color: dr.fill, opacity: dr.fillOpacity }
             : dr.fill
           : "none";
-        const lineSpec = dr.stroke && (dr.strokeW || 0) > 0 ? { fill: dr.stroke, width: Math.max(0.8, dr.strokeW) } : { fill: "none" };
+        const lineSpec =
+          dr.stroke && (dr.strokeW || 0) > 0
+            ? {
+                fill: dr.stroke,
+                width: Math.max(0.8, dr.strokeW),
+                ...(dr.lineStyle === "dashed" ? { style: "dashed" } : {}),
+              }
+            : { fill: "none" };
         if (fillSpec === "none" && lineSpec.fill === "none") continue;
 
         vecCount++;
         const name = `decor:vec_${vecCount}`;
-        if (dr.opCount > 48 && cw >= 40 && ch >= 40 && Math.abs(cw / ch - 1) <= 0.25) {
+        if (dr.opCount > 48 && !dr.svgPath && cw >= 40 && ch >= 40 && Math.abs(cw / ch - 1) <= 0.25) {
           // High-segment PDF-flattened circular ring -> crisp native ellipse outline
           s.shapes.add({
             name,
@@ -716,7 +749,7 @@ export async function compilePdfVectorSpecToMasterPptx({
             fill: "none",
             line: { fill: dr.fill || dr.stroke || "#CBD5E1", width: 1.5 },
           });
-        } else if (dr.svgPath && dr.opCount >= 2 && dr.opCount <= 48) {
+        } else if (dr.svgPath) {
           s.shapes.add({
             name,
             svgPath: dr.svgPath,

@@ -72,7 +72,23 @@ def items_to_svg(items, sx, sy, close_path=True):
                 parts.append(f"M {p1[0]} {p1[1]}")
             parts.append(f"C {p2[0]} {p2[1]} {p3[0]} {p3[1]} {p4[0]} {p4[1]}")
             cur = p4
-    if parts and close_path:
+        elif k == "re" and len(it) >= 2:
+            r = it[1]
+            x0, y0 = round(r.x0 * sx, 1), round(r.y0 * sy, 1)
+            x1, y1 = round(r.x1 * sx, 1), round(r.y1 * sy, 1)
+            parts.append(f"M {x0} {y0} L {x1} {y0} L {x1} {y1} L {x0} {y1} Z")
+            cur = (x0, y0)
+        elif k == "qu" and len(it) >= 2:
+            q = it[1]
+            pts = [
+                (round(q.ul.x * sx, 1), round(q.ul.y * sy, 1)),
+                (round(q.ur.x * sx, 1), round(q.ur.y * sy, 1)),
+                (round(q.lr.x * sx, 1), round(q.lr.y * sy, 1)),
+                (round(q.ll.x * sx, 1), round(q.ll.y * sy, 1)),
+            ]
+            parts.append(f"M {pts[0][0]} {pts[0][1]} L {pts[1][0]} {pts[1][1]} L {pts[2][0]} {pts[2][1]} L {pts[3][0]} {pts[3][1]} Z")
+            cur = pts[0]
+    if parts and close_path and not parts[-1].endswith("Z"):
         parts.append("Z")
     return " ".join(parts)
 
@@ -92,11 +108,153 @@ def compute_items_bbox(items, sx, sy):
             r = it[1]
             xs.extend((r.x0 * sx, r.x1 * sx))
             ys.extend((r.y0 * sy, r.y1 * sy))
+        elif k == "qu" and len(it) >= 2:
+            q = it[1]
+            for pt in (q.ul, q.ur, q.lr, q.ll):
+                xs.append(pt.x * sx)
+                ys.append(pt.y * sy)
     if not xs or not ys:
         return None
     x0, x1 = round(min(xs), 1), round(max(xs), 1)
     y0, y1 = round(min(ys), 1), round(max(ys), 1)
     return [x0, y0, round(max(1.0, x1 - x0), 1), round(max(1.0, y1 - y0), 1)]
+
+
+def _extract_raw_item_segments(raw_items, sx, sy):
+    pts = []
+    jumps = 0
+    prev_end = None
+    for it in raw_items:
+        k = it[0]
+        if k == "l":
+            p1 = (it[1].x * sx, it[1].y * sy)
+            p2 = (it[2].x * sx, it[2].y * sy)
+            if prev_end is not None and math.hypot(p1[0] - prev_end[0], p1[1] - prev_end[1]) > 2.5:
+                jumps += 1
+            pts.append(p1)
+            pts.append(p2)
+            prev_end = p2
+        elif k == "c":
+            p1 = (it[1].x * sx, it[1].y * sy)
+            p4 = (it[4].x * sx, it[4].y * sy)
+            if prev_end is not None and math.hypot(p1[0] - prev_end[0], p1[1] - prev_end[1]) > 2.5:
+                jumps += 1
+            pts.append(p1)
+            pts.append(p4)
+            prev_end = p4
+        elif k == "re" and len(it) >= 2:
+            r = it[1]
+            x0, y0, x1, y1 = r.x0 * sx, r.y0 * sy, r.x1 * sx, r.y1 * sy
+            if prev_end is not None:
+                jumps += 1
+            pts.extend([(x0, y0), (x1, y0), (x1, y1), (x0, y1)])
+            prev_end = (x0, y0)
+        elif k == "qu" and len(it) >= 2:
+            q = it[1]
+            if prev_end is not None:
+                jumps += 1
+            pts.extend([
+                (q.ul.x * sx, q.ul.y * sy),
+                (q.ur.x * sx, q.ur.y * sy),
+                (q.lr.x * sx, q.lr.y * sy),
+                (q.ll.x * sx, q.ll.y * sy),
+            ])
+            prev_end = (q.ul.x * sx, q.ul.y * sy)
+    return pts, jumps
+
+
+def detect_hollow_frame_path(raw_items, sx, sy, bx, by, bw, bh):
+    """
+    Detects PPT/WPS-exported dashed or thin solid rounded/rectangular outlines baked into PDF
+    as high-segment filled paths (`opCount >= 24`, `fill != None`, `stroke == None`), preventing
+    them from collapsing into opaque solid-colored rectangles that bury inner cards & text!
+    """
+    if len(raw_items) < 20 or bw < 36.0 or bh < 18.0:
+        return None
+    pts, jumps = _extract_raw_item_segments(raw_items, sx, sy)
+    if len(pts) < 16:
+        return None
+
+    band = min(14.0, max(4.5, min(bw, bh) * 0.24))
+    x_max = bx + bw
+    y_max = by + bh
+    perim_cnt = 0
+    top_cnt = bot_cnt = left_cnt = right_cnt = 0
+    insets = []
+    corner_tol = min(5.0, bw * 0.04, bh * 0.14)
+    corner_hits = 0
+
+    for px, py in pts:
+        d_left = px - bx
+        d_right = x_max - px
+        d_top = py - by
+        d_bot = y_max - py
+        d_edge = min(d_left, d_right, d_top, d_bot)
+        if d_edge <= band:
+            perim_cnt += 1
+            insets.append(max(0.0, d_edge))
+            if d_top <= band:
+                top_cnt += 1
+            if d_bot <= band:
+                bot_cnt += 1
+            if d_left <= band:
+                left_cnt += 1
+            if d_right <= band:
+                right_cnt += 1
+        if (d_left <= corner_tol or d_right <= corner_tol) and (d_top <= corner_tol or d_bot <= corner_tol):
+            corner_hits += 1
+
+    n = float(len(pts))
+    if perim_cnt / n < 0.90:
+        return None
+    # Require all 4 sides to have perimeter presence (avoids misclassifying single lines or L-brackets)
+    min_side = max(2, int(n * 0.03))
+    if top_cnt < min_side or bot_cnt < min_side or left_cnt < min_side or right_cnt < min_side:
+        return None
+
+    insets.sort()
+    p90_inset = insets[min(len(insets) - 1, int(len(insets) * 0.90))]
+    stroke_w = round(max(1.2, min(3.5, p90_inset if p90_inset >= 0.8 else 1.5)), 1)
+    is_dashed = jumps >= 6
+    is_rounded = (corner_hits / n) < 0.04
+    return {
+        "isHollowFrame": True,
+        "frameStyle": "dashed" if is_dashed else "solid",
+        "isRounded": is_rounded,
+        "strokeW": stroke_w,
+    }
+
+
+def simplify_complex_path_to_svg(raw_items, sx, sy, bx, by, bw, bh, close_path=True):
+    """Simplifies >48-op vector silhouettes via RDP into lightweight <=44-vertex <a:custGeom> SVG paths."""
+    if bw < 16.0 and bh < 16.0:
+        return None
+    pts, _ = _extract_raw_item_segments(raw_items, sx, sy)
+    if len(pts) < 4:
+        return None
+    # Deduplicate consecutive near-identical points before RDP
+    dedup = [pts[0]]
+    for pt in pts[1:]:
+        if math.hypot(pt[0] - dedup[-1][0], pt[1] - dedup[-1][1]) >= 0.8:
+            dedup.append(pt)
+    if len(dedup) < 3:
+        return None
+    eps = 1.6
+    simp = rdp_simplify(dedup, epsilon=eps)
+    while len(simp) > 44 and eps < 16.0:
+        eps *= 1.5
+        simp = rdp_simplify(dedup, epsilon=eps)
+    if len(simp) < 2:
+        return None
+    parts = [f"M {round(simp[0][0], 1)} {round(simp[0][1], 1)}"] + [
+        f"L {round(p[0], 1)} {round(p[1], 1)}" for p in simp[1:]
+    ]
+    if close_path and len(simp) >= 3:
+        parts.append("Z")
+    return {
+        "svgPath": " ".join(parts),
+        "viewBox": [bx, by, bw, bh],
+    }
 
 
 def _point_line_dist(pt, a, b):
@@ -261,17 +419,110 @@ def measure_tilt(sub_rgb, min_angle=3, min_share=0.09, min_val=28000.0, max_side
 def calc_edge_similarity(ri, gi):
     from PIL import Image, ImageFilter
 
-    re = ri.resize((320, 180), Image.Resampling.BILINEAR).convert("L").filter(ImageFilter.FIND_EDGES)
-    ge = gi.resize((320, 180), Image.Resampling.BILINEAR).convert("L").filter(ImageFilter.FIND_EDGES)
+    # Mild 3x3 MaxFilter dilation absorbs 1–2px cross-font baseline jitter so real 1:1 structural layouts
+    # are not penalized down to zero while flattened cookie-cutter grids still score low.
+    re = ri.resize((320, 180), Image.Resampling.BILINEAR).convert("L").filter(ImageFilter.FIND_EDGES).filter(ImageFilter.MaxFilter(3))
+    ge = gi.resize((320, 180), Image.Resampling.BILINEAR).convert("L").filter(ImageFilter.FIND_EDGES).filter(ImageFilter.MaxFilter(3))
     inter = 0.0
     union = 0.0
     for a, b in zip(re.getdata(), ge.getdata()):
-        if a > 28 or b > 28:
+        if a > 32 or b > 32:
             inter += min(a, b)
             union += max(a, b)
     if union < 1e-3:
         return 100.0
     return round(min(100.0, 100.0 * inter / union), 1)
+
+
+def measure_non_ortho_contour_share(im_rgb):
+    """Returns the fraction of strong Sobel edge magnitude oriented >8 deg away from horizontal/vertical."""
+    from PIL import Image
+
+    gw, gh = 220, 124
+    # Crop body region (skip top/bottom chrome bars)
+    w, h = im_rgb.size
+    body = im_rgb.crop((0, int(h * 0.14), w, int(h * 0.93))).resize((gw, gh), Image.Resampling.BILINEAR).convert("L")
+    px = body.load()
+    total_mag = 0.0
+    non_ortho_mag = 0.0
+    for y in range(2, gh - 2):
+        for x in range(2, gw - 2):
+            gx = (px[x + 1, y - 1] + 2 * px[x + 1, y] + px[x + 1, y + 1]) - (
+                px[x - 1, y - 1] + 2 * px[x - 1, y] + px[x - 1, y + 1]
+            )
+            gy = (px[x - 1, y + 1] + 2 * px[x, y + 1] + px[x + 1, y + 1]) - (
+                px[x - 1, y - 1] + 2 * px[x, y - 1] + px[x + 1, y - 1]
+            )
+            mag = math.hypot(gx, gy)
+            if mag < 110.0:
+                continue
+            total_mag += mag
+            rel = abs(((math.degrees(math.atan2(gy, gx)) + 45.0) % 90.0) - 45.0)
+            if rel >= 10.0:
+                non_ortho_mag += mag
+    if total_mag < 1e-3:
+        return 0.0
+    return round(non_ortho_mag / total_mag, 3)
+
+
+def cmd_ref_diversity(cfg):
+    """
+    Reference-set visual diversity & non-orthogonal diagram contour analyzer (Pillow-only; works without LibreOffice).
+    Used by `verify-master` to enforce the 4-guardrail `template_collapse_detected` gate cleanly without misfiring
+    on uniform corporate templates or short pilot batches.
+    """
+    from PIL import Image, ImageFilter
+
+    refs = cfg.get("refs") or []
+    n = len(refs)
+    if n == 0:
+        return {
+            "refCount": 0,
+            "avgPairwiseEdgeSimPct": 100.0,
+            "diverseRefs": False,
+            "nonOrthoRefCount": 0,
+            "nonOrthoShares": [],
+        }
+
+    edge_vecs = []
+    non_ortho_shares = []
+    non_ortho_count = 0
+    for rp in refs:
+        im = Image.open(rp).convert("RGB")
+        w, h = im.size
+        body = im.crop((0, int(h * 0.14), w, int(h * 0.93)))
+        ed = body.resize((160, 74), Image.Resampling.BILINEAR).convert("L").filter(ImageFilter.FIND_EDGES).filter(ImageFilter.MaxFilter(3))
+        edge_vecs.append(list(ed.getdata()))
+        no_share = measure_non_ortho_contour_share(im)
+        non_ortho_shares.append(no_share)
+        if no_share >= 0.24:
+            non_ortho_count += 1
+
+    # Compute pairwise body edge IoU across reference slides (sample evenly when n > 18)
+    step = max(1, n // 16) if n > 18 else 1
+    sim_sum = 0.0
+    pair_cnt = 0
+    for i in range(0, n, step):
+        va = edge_vecs[i]
+        for j in range(i + step, n, step):
+            vb = edge_vecs[j]
+            inter = 0.0
+            union = 0.0
+            for a, b in zip(va, vb):
+                if a > 32 or b > 32:
+                    inter += min(a, b)
+                    union += max(a, b)
+            sim_sum += (100.0 * inter / union) if union > 1e-3 else 100.0
+            pair_cnt += 1
+
+    avg_pair_sim = round(sim_sum / max(1, pair_cnt), 1) if pair_cnt > 0 else 100.0
+    return {
+        "refCount": n,
+        "avgPairwiseEdgeSimPct": avg_pair_sim,
+        "diverseRefs": bool(n >= 2 and avg_pair_sim < 55.0),
+        "nonOrthoRefCount": non_ortho_count,
+        "nonOrthoShares": non_ortho_shares[:40],
+    }
 
 
 def measure_photo_tile_pct(im_rgb):
@@ -474,7 +725,7 @@ def cmd_pdf_extract_master(cfg):
     doc = fitz.open(pdf_path)
     total_pages = len(doc)
     if not page_list:
-        page_list = list(range(1, min(total_pages, 20) + 1))
+        page_list = list(range(1, total_pages + 1))
 
     out_pages = []
     for idx, pno in enumerate(page_list, start=1):
@@ -495,13 +746,14 @@ def cmd_pdf_extract_master(cfg):
         txt_log = [(z, bb) for z, (kind, bb) in enumerate(bboxlog) if kind in ("fill-text", "stroke-text")]
         used_img_z = set()
 
-        # 1) Text lines (with true zOrder + typographic baseline normalization for abnormal font descenders!)
+        # 1) Text lines (with true zOrder + typographic baseline normalization + intra-block paragraph line clustering!)
         texts = []
         td = page.get_text("dict")
         t_seq = 0
         for blk in td.get("blocks", []):
             if blk.get("type") != 0:
                 continue
+            blk_lines = []
             for ln in blk.get("lines", []):
                 dv = ln.get("dir", (1, 0))
                 spans = [sp for sp in ln.get("spans", []) if sp.get("text", "").strip()]
@@ -537,6 +789,9 @@ def cmd_pdf_extract_master(cfg):
 
                 # Normalize oversized PDF font-descriptor ascent/descent bboxes on horizontal lines using exact baseline `origin`
                 cx0, cy0, cx1, cy1 = x0 * sx, y0 * sy, x1 * sx, y1 * sy
+                # Skip completely off-canvas hidden PDF master/pasteboard text (prevents clamping onto visible titles)
+                if cx1 <= 2.0 or cx0 >= 1278.0 or cy1 <= 2.0 or cy0 >= 718.0:
+                    continue
                 is_horiz = abs(float(dv[0])) >= 0.85 and abs(float(dv[1])) <= 0.25
                 if is_horiz and font_px > 8.0 and (cy1 - cy0) > font_px * 1.42 and dom_sp.get("origin"):
                     origin_y = float(dom_sp["origin"][1]) * sy
@@ -550,32 +805,95 @@ def cmd_pdf_extract_master(cfg):
                     if tight_y1 - tight_y0 >= font_px * 0.80:
                         cy0, cy1 = tight_y0, tight_y1
 
-                texts.append({
+                blk_lines.append({
                     "text": raw_text,
                     "x": round(cx0, 1),
                     "y": round(cy0, 1),
                     "w": round(max(4.0, cx1 - cx0), 1),
                     "h": round(max(4.0, cy1 - cy0), 1),
                     "fontPt": font_pt,
+                    "fontPx": font_px,
                     "font": dom_sp.get("font", ""),
                     "color": hexc,
                     "alpha": round(max(0.0, min(1.0, float(dom_sp.get("alpha", 255)) / 255.0)), 2),
                     "dir": [round(float(dv[0]), 2), round(float(dv[1]), 2)],
                     "zOrder": int(best_z),
+                    "isHoriz": is_horiz,
                 })
                 t_seq += 1
 
-        # 2) Vector drawings (preserving exact `seqno` zOrder + RDP skeletonization for elongated high-segment strokes)
+            # Merge wrapped consecutive horizontal lines within the same block into editable multi-line paragraphs
+            merged_blk = []
+            for item in blk_lines:
+                if merged_blk and item["isHoriz"] and merged_blk[-1]["isHoriz"]:
+                    prev = merged_blk[-1]
+                    y_gap = item["y"] - (prev["y"] + prev["h"])
+                    same_style = (
+                        prev["color"] == item["color"]
+                        and abs(prev["fontPt"] - item["fontPt"]) <= 1.2
+                        and abs(prev["alpha"] - item["alpha"]) <= 0.05
+                    )
+                    aligned = (
+                        abs(prev["x"] - item["x"]) <= 16.0
+                        or abs((prev["x"] + prev["w"] * 0.5) - (item["x"] + item["w"] * 0.5)) <= 16.0
+                    )
+                    horiz_overlap = min(prev["x"] + prev["w"], item["x"] + item["w"]) - max(prev["x"], item["x"]) > 8.0
+                    close_z = abs(item["zOrder"] - prev["zOrder"]) <= 4
+                    not_bullet_split = not item["text"].startswith(("•", "·", "1.", "2.", "3.", "4.", "5."))
+                    if (
+                        same_style
+                        and aligned
+                        and horiz_overlap
+                        and close_z
+                        and not_bullet_split
+                        and -3.0 <= y_gap <= max(10.0, prev["fontPx"] * 0.85)
+                    ):
+                        nx0 = min(prev["x"], item["x"])
+                        ny0 = min(prev["y"], item["y"])
+                        nx1 = max(prev["x"] + prev["w"], item["x"] + item["w"])
+                        ny1 = max(prev["y"] + prev["h"], item["y"] + item["h"])
+                        prev["text"] = prev["text"] + "\n" + item["text"]
+                        prev["x"] = round(nx0, 1)
+                        prev["y"] = round(ny0, 1)
+                        prev["w"] = round(nx1 - nx0, 1)
+                        prev["h"] = round(ny1 - ny0, 1)
+                        prev["zOrder"] = max(prev["zOrder"], item["zOrder"])
+                        continue
+                merged_blk.append(item)
+
+            for item in merged_blk:
+                item.pop("fontPx", None)
+                item.pop("isHoriz", None)
+                texts.append(item)
+
+        # 2) Vector drawings (up to 400 prioritized drawings; hollow dashed/solid border detection; open-path fidelity; RDP silhouette preservation)
         slide_bg = "#FFFFFF"
         drawings = []
-        raw_drawings = page.get_drawings()
-        for d_idx, d in enumerate(raw_drawings[:150]):
+        raw_drawings_all = page.get_drawings()
+        if len(raw_drawings_all) > 400:
+            indexed_dr = []
+            for d_idx, d in enumerate(raw_drawings_all):
+                r = d.get("rect")
+                if not r:
+                    continue
+                dw, dh = (r.x1 - r.x0) * sx, (r.y1 - r.y0) * sy
+                if dw < 1.5 and dh < 1.5:
+                    continue
+                indexed_dr.append((max(dw * dh, max(dw, dh) * 4.0), d_idx, d))
+            indexed_dr.sort(key=lambda t: t[0], reverse=True)
+            selected_drawings = sorted([(d_idx, d) for _, d_idx, d in indexed_dr[:400]], key=lambda t: t[0])
+        else:
+            selected_drawings = list(enumerate(raw_drawings_all))
+
+        for d_idx, d in selected_drawings:
             r = d.get("rect")
             if not r:
                 continue
             x, y = round(r.x0 * sx, 1), round(r.y0 * sy, 1)
             w, h = round((r.x1 - r.x0) * sx, 1), round((r.y1 - r.y0) * sy, 1)
-            if w < 1 and h < 1:
+            if w < 1.5 and h < 1.5:
+                continue
+            if x + w <= 2.0 or x >= 1278.0 or y + h <= 2.0 or y >= 718.0:
                 continue
             fill = to_hex(d.get("fill"))
             stroke = to_hex(d.get("color"))
@@ -591,6 +909,10 @@ def cmd_pdf_extract_master(cfg):
                 and sum(1 for it in raw_items if it[0] == "c") == 4
                 and sum(1 for it in raw_items if it[0] == "l") == 2
             )
+            dashes_raw = str(d.get("dashes") or "").strip()
+            line_style = "dashed" if (dashes_raw and "[" in dashes_raw and "[]" not in dashes_raw) else "solid"
+            is_open_stroke = (fill is None and stroke is not None and not bool(d.get("closePath")))
+
             rec = {
                 "x": x,
                 "y": y,
@@ -600,24 +922,46 @@ def cmd_pdf_extract_master(cfg):
                 "fillOpacity": op,
                 "stroke": stroke,
                 "strokeW": round(float(d.get("width") or 0) * sx, 2),
+                "lineStyle": line_style,
                 "opCount": len(raw_items),
                 "isCapsule": is_capsule,
                 "zOrder": z_ord,
             }
-            if not is_capsule and 2 <= len(raw_items) <= 48 and any(it[0] in ("l", "c") for it in raw_items):
-                sp = items_to_svg(raw_items, sx, sy)
+
+            # Detect PPT/WPS-baked hollow dashed or thin rounded frames BEFORE >48-op solid-rect fallback!
+            hollow = detect_hollow_frame_path(raw_items, sx, sy, x, y, w, h) if (fill and not stroke and len(raw_items) >= 20) else None
+            if hollow:
+                rec["isHollowFrame"] = True
+                rec["frameStyle"] = hollow["frameStyle"]
+                rec["isRounded"] = hollow["isRounded"]
+                rec["frameStroke"] = fill
+                rec["frameStrokeW"] = hollow["strokeW"]
+                rec["fill"] = None
+                drawings.append(rec)
+                continue
+
+            if not is_capsule and 2 <= len(raw_items) <= 48 and any(it[0] in ("l", "c", "qu") for it in raw_items):
+                sp = items_to_svg(raw_items, sx, sy, close_path=not is_open_stroke)
                 if sp:
                     vb = compute_items_bbox(raw_items, sx, sy) or [x, y, w, h]
                     rec["svgPath"] = sp
                     rec["viewBox"] = vb
                     rec["x"], rec["y"], rec["w"], rec["h"] = vb[0], vb[1], vb[2], vb[3]
             elif len(raw_items) > 48:
+                # Skip tiny outlined glyph/logo dust (<18x18px with >48 ops) so it never turns into bogus rectangles
+                if w < 18.0 and h < 18.0:
+                    continue
                 stroke_skel = extract_elongated_stroke_path(raw_items, sx, sy, x, y, w, h)
                 if stroke_skel:
                     rec["isStrokePath"] = True
                     rec["svgPath"] = stroke_skel["svgPath"]
                     rec["viewBox"] = stroke_skel["viewBox"]
                     rec["strokeW"] = stroke_skel["strokeW"]
+                elif not (w >= 40 and h >= 40 and abs(w / max(1.0, h) - 1.0) <= 0.25):
+                    simp_svg = simplify_complex_path_to_svg(raw_items, sx, sy, x, y, w, h, close_path=not is_open_stroke)
+                    if simp_svg:
+                        rec["svgPath"] = simp_svg["svgPath"]
+                        rec["viewBox"] = simp_svg["viewBox"]
             drawings.append(rec)
 
         # 3) Non-rectangular vector clipping paths (TRUE unclamped bbox matching svgPath coordinates!)
@@ -638,15 +982,39 @@ def cmd_pdf_extract_master(cfg):
         except Exception:
             pass
 
-        # 4) Embedded images (exact content-stream zOrder + placeholder tone sampling + exact unclamped vector clip)
+        # 4) Embedded images (dedup stacked identical bboxes, filter tiny decorative icon dust, detect flat full-bg PNGs & `png_heavy_diagram`)
         img_infos = page.get_image_info(xrefs=True)
+        raw_images_count = len(img_infos)
         images = []
-        for i_seq, im in enumerate(img_infos[:40]):
+        seen_img_boxes = []
+        ref_photo_pct = measure_photo_tile_pct(ref_pil) if ref_pil is not None else 0.0
+        for i_seq, im in enumerate(img_infos[:120]):
             x0, y0, x1, y1 = im["bbox"]
             ix, iy = round(x0 * sx, 1), round(y0 * sy, 1)
             iw, ih = round((x1 - x0) * sx, 1), round((y1 - y0) * sy, 1)
             if iw < 12 or ih < 12:
                 continue
+            if ix + iw <= 2.0 or ix >= 1278.0 or iy + ih <= 2.0 or iy >= 718.0:
+                continue
+            # Filter tiny decorative icon/bullet bitmaps when page has native vector text
+            if len(texts) > 0 and iw < 36.0 and ih < 36.0:
+                continue
+            # Deduplicate stacked near-identical image bboxes (PPT/WPS shadow & gradient layer duplicates)
+            is_dup_box = any(
+                abs(ix - px0) <= 6.0 and abs(iy - py0) <= 6.0 and abs((ix + iw) - px1) <= 6.0 and abs((iy + ih) - py1) <= 6.0
+                for (px0, py0, px1, py1) in seen_img_boxes
+            )
+            if is_dup_box:
+                continue
+            seen_img_boxes.append((ix, iy, ix + iw, iy + ih))
+
+            # Full-canvas flat/subtle-gradient background PNG on vector slides -> absorb corner color into slideBgHex instead of a giant gray photo placeholder
+            is_full_canvas = iw >= 1240.0 and ih >= 690.0
+            if is_full_canvas and len(texts) >= 4 and ref_pil is not None and ref_photo_pct < 12.0:
+                corner_px = [ref_pil.getpixel((8, 8)), ref_pil.getpixel((1271, 8)), ref_pil.getpixel((8, 711)), ref_pil.getpixel((1271, 711))]
+                slide_bg = rgb_to_hex(median_rgb(corner_px))
+                continue
+
             # Match exact `fill-image` zOrder in bboxlog
             im_z = i_seq + 1
             best_dist = float("inf")
@@ -699,7 +1067,36 @@ def cmd_pdf_extract_master(cfg):
                 im_rec["clipViewBox"] = matched_clip["bbox"]
             images.append(im_rec)
 
-        if len(texts) > 0 and len(drawings) >= 2:
+        # Detect pseudo-vector `png_heavy_diagram` pages (PPT/WPS exports gradient wings/steps/shadows as overlapping decorative PNG layers)
+        mid_imgs = [im for im in images if not (im["w"] >= 1220 and im["h"] >= 660)]
+        overlapping_img_pairs = 0
+        for ii in range(len(mid_imgs)):
+            a = mid_imgs[ii]
+            ab = (a["x"], a["y"], a["x"] + a["w"], a["y"] + a["h"])
+            for jj in range(ii + 1, len(mid_imgs)):
+                b = mid_imgs[jj]
+                bb = (b["x"], b["y"], b["x"] + b["w"], b["y"] + b["h"])
+                _, ov_min = _bbox_iou_and_overlap(ab, bb)
+                if ov_min >= 0.25:
+                    overlapping_img_pairs += 1
+        text_covered_imgs = 0
+        for im in mid_imgs:
+            ib = (im["x"], im["y"], im["x"] + im["w"], im["y"] + im["h"])
+            if any(_bbox_iou_and_overlap(ib, (t["x"], t["y"], t["x"] + t["w"], t["y"] + t["h"]))[1] >= 0.50 for t in texts):
+                text_covered_imgs += 1
+
+        is_png_heavy_diagram = (
+            len(texts) > 0
+            and (
+                (len(mid_imgs) >= 6 and overlapping_img_pairs >= 4)
+                or (len(mid_imgs) >= 5 and overlapping_img_pairs >= 2 and text_covered_imgs >= 3)
+                or (raw_images_count >= 24 and len(mid_imgs) >= 8 and overlapping_img_pairs >= 2)
+            )
+        )
+
+        if is_png_heavy_diagram:
+            pdf_kind = "png_heavy_diagram"
+        elif len(texts) > 0 and len(drawings) >= 2:
             pdf_kind = "vector"
         elif len(texts) > 0 or len(drawings) >= 2:
             pdf_kind = "hybrid"
@@ -713,6 +1110,8 @@ def cmd_pdf_extract_master(cfg):
             "pdfKind": pdf_kind,
             "slideBgHex": slide_bg,
             "expectedImageCount": len(images),
+            "rawImageCount": raw_images_count,
+            "overlappingImagePairs": overlapping_img_pairs,
             "texts": texts,
             "drawings": drawings,
             "images": images,
@@ -1155,6 +1554,7 @@ COMMANDS = {
     "pdf-probe": cmd_pdf_probe,
     "pdf-extract-master": cmd_pdf_extract_master,
     "inspect-ref": cmd_inspect_ref,
+    "ref-diversity": cmd_ref_diversity,
     "diff": cmd_diff,
     "contact-sheet": cmd_contact_sheet,
     "multi-compare": cmd_multi_compare,

@@ -74,6 +74,7 @@ export {
   validateDeckBuffer,
   finalizeDeck,
   archivePreviousDeliveredFile,
+  auditStructuralCollapse,
 } from "./src/finalizer.mjs";
 export {
   SlideCacheStore,

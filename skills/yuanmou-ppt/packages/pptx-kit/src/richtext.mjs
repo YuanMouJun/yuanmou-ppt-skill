@@ -545,12 +545,31 @@ export function renderTxBodyXml({
   eaFont,
   lang,
   isTextbox = false,
+  shapeWidth,
+  shapeHeight,
+  geometry,
+  borderRadius,
   registerHyperlink,
 }) {
   const normParas = normalizeParagraphs(paragraphs);
+  const wNum = Number(shapeWidth);
+  const hNum = Number(shapeHeight);
+  const hasDims = Number.isFinite(wNum) && wNum > 0 && Number.isFinite(hNum) && hNum > 0;
+  const isCompactPillOrBadge =
+    !isTextbox &&
+    (geometry === "pill" ||
+      (hasDims &&
+        (hNum <= 44 ||
+          wNum <= 130 ||
+          ((geometry === "roundRect" || geometry === "rect") &&
+            typeof borderRadius === "number" &&
+            borderRadius >= Math.min(wNum, hNum) * 0.35 &&
+            hNum <= 56))));
   const defaultInsets = isTextbox
     ? { top: 0, right: 0, bottom: 0, left: 0 }
-    : { top: 6, right: 10, bottom: 6, left: 10 };
+    : isCompactPillOrBadge
+      ? { top: 2, right: 4, bottom: 2, left: 4 }
+      : { top: 6, right: 10, bottom: 6, left: 10 };
   const insets = normalizeInsetsPx(baseStyle.insets, defaultInsets);
   const wrap = baseStyle.wrap === "none" ? "none" : "square";
   const anchor =

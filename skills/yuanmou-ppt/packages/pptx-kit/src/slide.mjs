@@ -295,6 +295,10 @@ export class ShapeElement extends BaseSlideElement {
           eaFont: this.slide.eaFont ?? pres.eaFont ?? pres.theme?.eaFont,
           lang: this.slide.lang ?? pres.lang ?? pres.theme?.lang,
           isTextbox,
+          shapeWidth: this.position.width,
+          shapeHeight: this.position.height,
+          geometry: this.geometry,
+          borderRadius: this.borderRadius,
           registerHyperlink: ctx.registerHyperlink,
         })
       : "";

@@ -1,7 +1,7 @@
 {
   "name": "@yuanmou/pptx-kit",
-  "version": "0.7.0",
-  "latestHighlights": "Agency-grade Marketing & Pitch positioning, English skill spec & ZH↔EN cross-lingual deck engine | 升级广告营销提案定位、全英文技能协议与中英跨语言规范提取重流引擎",
+  "version": "0.7.1",
+  "latestHighlights": "Diagram fidelity & mixed-PDF compiler upgrade: hollow dashed-frame recovery, png_heavy_diagram mixed_split scaffolding, compact pill default insets, exact non-rect collision, 4-guardrail template_collapse_detected & two-stage anti-bypass gate | 升级版式保真与混合 PDF 编译引擎：虚线空心框还原、伪矢量 PNG 叠层自动分流合流、紧凑胶囊智能边距、非矩形精确几何碰撞、无渲染器也生效的 4 护栏反压扁与两阶段防跳步硬门禁",
   "description": "Agency-grade Editable PPTX Generator, 1:1 Screenshot/PDF Layout Compiler & Cross-Lingual ZH↔EN Deck Engine for Marketing Campaigns (IMC), Brand Strategy, Product Launches, and Executive Pitch Decks — 13,000+ commercial layouts, live .xlsx Excel charts, lossless .pptx surgery, zero npm dependencies",
   "keywords": [
     "ppt-generator",

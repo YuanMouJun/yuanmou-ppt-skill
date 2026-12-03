@@ -464,6 +464,8 @@ function extractTopLevelShapeBoxes(slideXml) {
     let rotation = rotRaw ? (Number.parseInt(rotRaw, 10) || 0) / 60000 : 0;
     rotation = ((rotation % 360) + 360) % 360;
     if (rotation > 180) rotation -= 360;
+    const flipH = /\bflipH="(?:1|true)"/i.test(xfrmTag);
+    const flipV = /\bflipV="(?:1|true)"/i.test(xfrmTag);
 
     const xfrm = blk.match(/<(?:a|p):xfrm\b[^>]*>([\s\S]*?)<\/(?:a|p):xfrm>/)?.[1] || "";
     const off = xfrm.match(/<a:off\b[^>]*\bx="(-?\d+)"[^>]*\by="(-?\d+)"/);
@@ -571,6 +573,8 @@ function extractTopLevelShapeBoxes(slideXml) {
       width,
       height,
       rotation,
+      flipH,
+      flipV,
       aabb,
       blipEmbedId,
       isPic,
@@ -601,6 +605,86 @@ function aabbIntersectionArea(boxA, boxB) {
   const ix = Math.max(0, Math.min(boxA.right, boxB.right) - Math.max(boxA.left, boxB.left));
   const iy = Math.max(0, Math.min(boxA.bottom, boxB.bottom) - Math.max(boxA.top, boxB.top));
   return { ix, iy, area: ix * iy };
+}
+
+const NON_RECT_COLLISION_GEOMS = new Set(["ellipse", "triangle", "rtTriangle", "diamond", "trapezoid"]);
+
+function pointInShapeLocal(shape, px, py) {
+  const w = Math.max(1e-3, shape.width);
+  const h = Math.max(1e-3, shape.height);
+  const cx = shape.left + w * 0.5;
+  const cy = shape.top + h * 0.5;
+  let dx = px - cx;
+  let dy = py - cy;
+  if (shape.rotation && Math.abs(shape.rotation) > 1e-4) {
+    const rad = (-shape.rotation * Math.PI) / 180;
+    const cos = Math.cos(rad);
+    const sin = Math.sin(rad);
+    const rx = dx * cos - dy * sin;
+    const ry = dx * sin + dy * cos;
+    dx = rx;
+    dy = ry;
+  }
+  let u = dx / w; // [-0.5, 0.5]
+  let v = dy / h; // [-0.5, 0.5]
+  if (shape.flipH) u = -u;
+  if (shape.flipV) v = -v;
+  if (Math.abs(u) > 0.5 || Math.abs(v) > 0.5) return false;
+
+  const prst = shape.prst || "rect";
+  if (prst === "ellipse") {
+    return 4 * u * u + 4 * v * v <= 1.0;
+  }
+  if (prst === "diamond") {
+    return Math.abs(2 * u) + Math.abs(2 * v) <= 1.0;
+  }
+  if (prst === "triangle") {
+    // Isosceles triangle: apex at (0, -0.5), base at v = +0.5
+    return Math.abs(u) <= 0.5 * (v + 0.5);
+  }
+  if (prst === "rtTriangle") {
+    // Right triangle: top-left (u=-0.5, v=-0.5) to bottom-right (u=0.5, v=0.5), filled lower-left
+    return u + 0.5 <= v + 0.5;
+  }
+  if (prst === "trapezoid") {
+    // Default ECMA-376 trapezoid top inset = adjVal/100000 (default 25000 = 0.25 of min(w,h))
+    const adj = shape.adjVal > 0 ? Math.min(50000, shape.adjVal) / 100000 : 0.25;
+    const topHalfSpan = Math.max(0.05, 0.5 - (adj * Math.min(w, h)) / w);
+    const t = v + 0.5; // 0 at top, 1 at bottom
+    const halfSpan = topHalfSpan + (0.5 - topHalfSpan) * t;
+    return Math.abs(u) <= halfSpan;
+  }
+  return true;
+}
+
+/**
+ * Exact non-rectangular geometry intersection area via fast 10x10 grid sampling over AABB overlap
+ * whenever either shape is an ellipse/triangle/rtTriangle/diamond/trapezoid (zero naming backdoors).
+ */
+function estimateShapeIntersectionArea(shapeA, shapeB) {
+  const { ix, iy, area: aabbArea } = aabbIntersectionArea(shapeA.aabb, shapeB.aabb);
+  if (ix <= 4 || iy <= 4) return { ix, iy, area: 0 };
+  const needsExact =
+    NON_RECT_COLLISION_GEOMS.has(shapeA.prst) ||
+    NON_RECT_COLLISION_GEOMS.has(shapeB.prst) ||
+    Math.abs(shapeA.rotation || 0) >= 8 ||
+    Math.abs(shapeB.rotation || 0) >= 8;
+  if (!needsExact) return { ix, iy, area: aabbArea };
+
+  const x0 = Math.max(shapeA.aabb.left, shapeB.aabb.left);
+  const y0 = Math.max(shapeA.aabb.top, shapeB.aabb.top);
+  const N = 10;
+  let hits = 0;
+  for (let r = 0; r < N; r++) {
+    const py = y0 + ((r + 0.5) / N) * iy;
+    for (let c = 0; c < N; c++) {
+      const px = x0 + ((c + 0.5) / N) * ix;
+      if (pointInShapeLocal(shapeA, px, py) && pointInShapeLocal(shapeB, px, py)) {
+        hits++;
+      }
+    }
+  }
+  return { ix, iy, area: (hits / (N * N)) * aabbArea };
 }
 
 function measureParagraphWidthPx(p) {
@@ -1217,10 +1301,11 @@ function runGates2And4GeometryAndText(
       }
     }
 
-    // 3) Full-bleed bitmap imposter check (严禁整页贴图冒充可编辑重绘，允许“全出血氛围底图 + 半透明罩 + 真实可编辑标题”封面/过渡页)
+    // 3) Full-bleed & multi-tile sliced bitmap imposter check (严禁整页贴图或切块拼图冒充可编辑重绘；允许“全出血氛围底图 + 真实可编辑标题”与多图画册/笔记墙)
     if (!allowFullBgPic) {
       const slideArea = slideW * slideH;
-      const fullPics = items.filter((x) => x.isPic && x.width * x.height >= slideArea * 0.88);
+      const allPics = items.filter((x) => x.isPic && x.width > 8 && x.height > 8);
+      const fullPics = allPics.filter((x) => x.width * x.height >= slideArea * 0.88);
       const editableTextShapes = items.filter((x) => x.tag === "p:sp" && x.plainText.length >= 2);
       const totalEditableChars = editableTextShapes.reduce((acc, x) => acc + x.plainText.trim().length, 0);
       const dataObjCount = items.filter((x) => x.isTable || x.isChart).length;
@@ -1237,6 +1322,33 @@ function runGates2And4GeometryAndText(
           element: fullPics[0].name,
           message: `Slide ${slideNo} contains a full-bleed bitmap "${fullPics[0].name}" with almost no native editable shapes/text — rebuild natively instead of pasting a flat slide image`,
         });
+      } else if (allPics.length >= 2 && dataObjCount === 0 && totalEditableChars <= 15) {
+        // Compute non-double-counted bitmap union coverage on a 64x36 grid to catch sliced-screenshot cheats
+        // without false-failing KOL walls / lookbooks that carry real native titles, tags, and commentary (>15 chars).
+        const GW = 64;
+        const GH = 36;
+        let coveredCells = 0;
+        for (let gy = 0; gy < GH; gy++) {
+          const py = ((gy + 0.5) / GH) * slideH;
+          for (let gx = 0; gx < GW; gx++) {
+            const px = ((gx + 0.5) / GW) * slideW;
+            if (allPics.some((p) => px >= p.aabb.left && px <= p.aabb.right && py >= p.aabb.top && py <= p.aabb.bottom)) {
+              coveredCells++;
+            }
+          }
+        }
+        const unionCov = coveredCells / (GW * GH);
+        if (unionCov >= 0.8) {
+          issues.push({
+            gate: "layout_geometry",
+            severity: "fail",
+            code: "sliced_pic_imposter",
+            slide: slideNo,
+            picCount: allPics.length,
+            coveragePct: Math.round(unionCov * 100),
+            message: `Slide ${slideNo} tiles ${allPics.length} bitmaps covering ${Math.round(unionCov * 100)}% of canvas with almost no editable text (${totalEditableChars} chars) — rebuild layout natively instead of slicing a reference image into tiles`,
+          });
+        }
       }
     }
 
@@ -1278,7 +1390,7 @@ function runGates2And4GeometryAndText(
       }
     }
 
-    // 3c) Z-order Occlusion Check (uses unified scene `isBackgroundDecor`, `isOpaqueOccluder`, `aabb`)
+    // 3c) Z-order Occlusion Check (uses unified scene `isBackgroundDecor`, `isOpaqueOccluder`, exact non-rect geometry)
     for (let ti = 0; ti < items.length; ti++) {
       const tb = items[ti];
       if (tb.tag !== "p:sp" || tb.plainText.length < 2 || tb.width <= 12 || tb.height <= 12) continue;
@@ -1288,8 +1400,8 @@ function runGates2And4GeometryAndText(
       for (let oi = ti + 1; oi < items.length; oi++) {
         const ov = items[oi];
         if (!ov.isOpaqueOccluder) continue;
-        const { ix, iy, area } = aabbIntersectionArea(tb.aabb, ov.aabb);
-        if (ix <= 6 || iy <= 6) continue;
+        const { ix, iy, area } = estimateShapeIntersectionArea(tb, ov);
+        if (ix <= 6 || iy <= 6 || area <= 0) continue;
         const covRatio = area / tbArea;
         if (covRatio >= 0.18) {
           issues.push({
@@ -1306,7 +1418,7 @@ function runGates2And4GeometryAndText(
       }
     }
 
-    // 4) Substantive Text-on-Text Rotated-AABB Collision Check (uses unified scene `isBackgroundDecor` & `aabb`)
+    // 4) Substantive Text-on-Text Collision Check (exact geometry for ellipse/triangle/diamond/trapezoid/rotated boxes)
     const textBoxes = items.filter(
       (x) => !x.isPic && x.plainText.length >= 2 && x.width > 12 && x.height > 12 && !x.isBackgroundDecor
     );
@@ -1314,8 +1426,8 @@ function runGates2And4GeometryAndText(
       for (let j = i + 1; j < textBoxes.length; j++) {
         const a = textBoxes[i];
         const b = textBoxes[j];
-        const { ix, iy, area: interArea } = aabbIntersectionArea(a.aabb, b.aabb);
-        if (ix <= 4 || iy <= 4) continue;
+        const { ix, iy, area: interArea } = estimateShapeIntersectionArea(a, b);
+        if (ix <= 4 || iy <= 4 || interArea <= 0) continue;
         const aArea = Math.max(1, a.aabb.width * a.aabb.height);
         const bArea = Math.max(1, b.aabb.width * b.aabb.height);
         const minArea = Math.min(aArea, bArea);
@@ -1808,5 +1920,175 @@ export async function finalizeDeck({
     sha256: report.sha256,
     bytes: report.bytes,
     validation: report,
+  };
+}
+
+/**
+ * Pure-OOXML Cross-Slide Structural Collapse Auditor (`auditStructuralCollapse`).
+ * Works identically in BOTH full-visual and `code-gates-only` (no LibreOffice) environments!
+ * Enforces a strict 4-guardrail Red-Blue contract so it NEVER misfires on short 3–4 slide pilots
+ * or uniform corporate templates, while decisively blocking flattening diverse diagram decks
+ * into cookie-cutter `rect`/`roundRect` cards + tables:
+ *   1) At least 6 substantive content slides (excludes cover/TOC/divider/closing chrome slides).
+ *   2) Reference visual diversity metadata (`refDiversity` from Pillow) confirms diverse reference slides.
+ *   3) Reference deck contains >=30% non-orthogonal diagram contours (funnels, triangles, circles, arrows, arcs).
+ *   4) Generated content slides exhibit severe geometric flattening (<18% slides with any connector/custGeom/non-rect shape).
+ */
+export function auditStructuralCollapse(pptxBuffer, { refDiversity = null } = {}) {
+  const buf = Buffer.isBuffer(pptxBuffer) ? pptxBuffer : Buffer.from(pptxBuffer);
+  const zipMap = readZipBuffer(buf);
+  const presXml = zipMap.get("ppt/presentation.xml")?.toString("utf8") || "";
+  const szM = presXml.match(/<p:sldSz\b[^>]*\bcx="(\d+)"[^>]*\bcy="(\d+)"/);
+  const slideW = szM ? emuToPx(Number.parseInt(szM[1], 10)) : 1280;
+  const slideH = szM ? emuToPx(Number.parseInt(szM[2], 10)) : 720;
+
+  const slideParts = [...zipMap.keys()]
+    .filter((k) => /^ppt\/slides\/slide\d+\.xml$/.test(k))
+    .sort((a, b) => Number(a.match(/\d+/)[0]) - Number(b.match(/\d+/)[0]));
+
+  const GW = 16;
+  const GH = 9;
+  const bodyTop = slideH * 0.15;
+  const bodyBot = slideH * 0.94;
+  const contentSlides = [];
+
+  for (const partName of slideParts) {
+    const slideNo = Number(partName.match(/\d+/)[0]);
+    const xml = zipMap.get(partName).toString("utf8");
+    const items = extractTopLevelShapeBoxes(xml);
+    const connectorCount = (xml.match(/<p:cxnSp\b/g) || []).length;
+    const customGeomCount = (xml.match(/<a:custGeom\b/g) || []).length;
+    const tableCount = (xml.match(/<a:tbl\b/g) || []).length;
+    const chartCount = items.filter((it) => it.isChart).length;
+
+    let nonRectPresetCount = 0;
+    for (const pm of xml.matchAll(/<a:prstGeom\b[^>]*\bprst="([^"]+)"/g)) {
+      const prst = pm[1];
+      if (prst !== "rect" && prst !== "roundRect") {
+        nonRectPresetCount++;
+      }
+    }
+
+    const namedSlots = items.filter((it) => /^slot[:_-]/i.test(it.name || ""));
+    const nonChromeShapes = items.filter(
+      (it) => !it.isPic && !/^(?:chrome|decor|bg|watermark)[:_-]/i.test(it.name || "")
+    );
+    // Exclude cover / TOC / section divider / closing slides from content-slide collapse statistics
+    const isChromeOnly = items.length > 0 && namedSlots.length === 0 && nonChromeShapes.length <= 2 && tableCount === 0 && chartCount === 0;
+    const isContentSlide =
+      !isChromeOnly && (namedSlots.length >= 3 || tableCount > 0 || chartCount > 0 || nonChromeShapes.length >= 6);
+    if (!isContentSlide) continue;
+
+    // Build 16x9 body-zone occupancy grid of painted containers & tables
+    const grid = new Uint8Array(GW * GH);
+    const bodyContainers = items.filter(
+      (it) =>
+        !it.isPic &&
+        (it.hasVisibleFillOrBorder || it.isTable || it.isChart) &&
+        it.width >= 36 &&
+        it.height >= 20 &&
+        it.aabb.bottom > bodyTop &&
+        it.aabb.top < bodyBot
+    );
+    for (let gy = 0; gy < GH; gy++) {
+      const py = bodyTop + ((gy + 0.5) / GH) * (bodyBot - bodyTop);
+      for (let gx = 0; gx < GW; gx++) {
+        const px = ((gx + 0.5) / GW) * slideW;
+        if (
+          bodyContainers.some(
+            (b) => px >= b.aabb.left && px <= b.aabb.right && py >= b.aabb.top && py <= b.aabb.bottom
+          )
+        ) {
+          grid[gy * GW + gx] = 1;
+        }
+      }
+    }
+
+    contentSlides.push({
+      slide: slideNo,
+      connectorCount,
+      customGeomCount,
+      nonRectPresetCount,
+      diagramGeomCount: connectorCount + customGeomCount + nonRectPresetCount,
+      tableCount,
+      chartCount,
+      grid,
+    });
+  }
+
+  const n = contentSlides.length;
+  let totalDiagramGeom = 0;
+  let slidesWithDiagramGeom = 0;
+  let rectOnlySlides = 0;
+  for (const cs of contentSlides) {
+    totalDiagramGeom += cs.diagramGeomCount;
+    if (cs.diagramGeomCount >= 1) slidesWithDiagramGeom++;
+    else rectOnlySlides++;
+  }
+
+  // Pairwise body occupancy IoU across content slides (sampled evenly when n > 20)
+  let pairCount = 0;
+  let iouSum = 0;
+  const step = n > 20 ? Math.max(1, Math.floor(n / 18)) : 1;
+  for (let i = 0; i < n; i += step) {
+    for (let j = i + step; j < n; j += step) {
+      let inter = 0;
+      let union = 0;
+      const gA = contentSlides[i].grid;
+      const gB = contentSlides[j].grid;
+      for (let k = 0; k < gA.length; k++) {
+        if (gA[k] && gB[k]) inter++;
+        if (gA[k] || gB[k]) union++;
+      }
+      iouSum += union > 0 ? inter / union : 0;
+      pairCount++;
+    }
+  }
+  const avgBodyGridIoU = pairCount > 0 ? Number((iouSum / pairCount).toFixed(3)) : 0;
+  const diagramGeomSlideRatio = n > 0 ? Number((slidesWithDiagramGeom / n).toFixed(3)) : 0;
+  const avgDiagramGeomPerSlide = n > 0 ? Number((totalDiagramGeom / n).toFixed(2)) : 0;
+  const rectOnlySlideRatio = n > 0 ? Number((rectOnlySlides / n).toFixed(3)) : 0;
+
+  const metrics = {
+    totalSlides: slideParts.length,
+    contentSlideCount: n,
+    slidesWithDiagramGeom,
+    diagramGeomSlideRatio,
+    totalDiagramGeom,
+    avgDiagramGeomPerSlide,
+    rectOnlySlideRatio,
+    avgBodyGridIoU,
+    refDiversity: refDiversity || null,
+  };
+
+  const issues = [];
+  const hasDiverseNonOrthoRefs = Boolean(
+    refDiversity &&
+      Number(refDiversity.refCount || 0) >= 6 &&
+      refDiversity.diverseRefs === true &&
+      Number(refDiversity.nonOrthoRefCount || 0) >= Math.ceil(Number(refDiversity.refCount) * 0.3)
+  );
+
+  if (
+    n >= 6 &&
+    hasDiverseNonOrthoRefs &&
+    diagramGeomSlideRatio < 0.18 &&
+    avgDiagramGeomPerSlide < 0.35 &&
+    (rectOnlySlideRatio >= 0.82 || avgBodyGridIoU >= 0.45)
+  ) {
+    issues.push({
+      gate: "structural_fidelity",
+      severity: "fail",
+      code: "template_collapse_detected",
+      metrics,
+      message: `Structural collapse detected across ${n} content slides: reference deck has diverse non-rectangular diagrams (${refDiversity.nonOrthoRefCount}/${refDiversity.refCount} slides, pairwise ref edge sim ${refDiversity.avgPairwiseEdgeSimPct}%), but generated OOXML flattened ${Math.round(rectOnlySlideRatio * 100)}% of slides into plain rect/roundRect/table blocks (only ${slidesWithDiagramGeom}/${n} slides use connectors/arrows/non-rect/custom geometries; total=${totalDiagramGeom}) — rebuild each page's actual visual components (arrows, funnels, triangles, ellipses, connectors, custom paths) in 3–4 slide batches instead of a generic card wrapper`,
+    });
+  }
+
+  return {
+    passed: !issues.some((i) => i.severity === "fail"),
+    enforced: hasDiverseNonOrthoRefs && n >= 6,
+    metrics,
+    issues,
   };
 }
