@@ -1,8 +1,8 @@
 {
   "name": "@yuanmou/pptx-kit",
-  "version": "0.6.7",
-  "latestHighlights": "Selection Engine 2.0 双向统计图表隔离与细分图表自动感知（修复支柱/闭环误判）、补充云端体验库防爬取与限额使用条款",
-  "description": "All-in-One AI PPT Generator & Image/Screenshot/PDF to Editable PPTX Skill — 一句话从零策划整套商业PPT / 1.6W+免登录版式库选版 / 图片截图PDF转可编辑PPT / 既有PPTX无损改版",
+  "version": "0.7.0",
+  "latestHighlights": "Agency-grade Marketing & Pitch positioning, English skill spec & ZH↔EN cross-lingual deck engine | 升级广告营销提案定位、全英文技能协议与中英跨语言规范提取重流引擎",
+  "description": "Agency-grade Editable PPTX Generator, 1:1 Screenshot/PDF Layout Compiler & Cross-Lingual ZH↔EN Deck Engine for Marketing Campaigns (IMC), Brand Strategy, Product Launches, and Executive Pitch Decks — 13,000+ commercial layouts, live .xlsx Excel charts, lossless .pptx surgery, zero npm dependencies",
   "keywords": [
     "ppt-generator",
     "ai-ppt",

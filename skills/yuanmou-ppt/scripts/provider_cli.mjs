@@ -189,6 +189,69 @@ canvas.save(out_path, quality=86, optimize=True)
   return { path: absOut, skipped: null };
 }
 
+const CJK_LOCALE_RE = /[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]/;
+
+function flattenLocaleField(val, bucket) {
+  if (val === undefined || val === null) return;
+  if (Array.isArray(val)) {
+    for (const item of val) flattenLocaleField(item, bucket);
+    return;
+  }
+  if (typeof val === "string" && val.trim()) {
+    bucket.push(val);
+  }
+}
+
+/**
+ * Auto-detects UI & blueprint locale from `pages.json` (`deckTitle`, `pageTitle`, `coreMessage`, `purpose`, `keywords`, etc.):
+ * - Explicit `lang` (`en*` vs `zh*`) wins when provided.
+ * - Any CJK character (`hasCjk === true`) -> `"zh"` (preserves 100% exact Chinese labels/buttons).
+ * - Zero CJK characters (`hasCjk === false`) -> `"en"` when `defaultWhenNoCjk === "en"` (plan files) or when Latin text is present.
+ */
+function detectPlanLocale({
+  explicitLang,
+  deckMeta = {},
+  pageSpecs = [],
+  extraTexts = [],
+  defaultWhenNoCjk = "en",
+} = {}) {
+  const rawLang = explicitLang || deckMeta?.lang || deckMeta?.locale;
+  if (typeof rawLang === "string" && rawLang.trim()) {
+    return rawLang.trim().toLowerCase().startsWith("en") ? "en" : "zh";
+  }
+  const bucket = [];
+  for (const k of ["deckTitle", "title", "coreMessage", "purpose", "topic", "keywords"]) {
+    flattenLocaleField(deckMeta?.[k], bucket);
+  }
+  for (const p of pageSpecs) {
+    if (!p || typeof p !== "object") continue;
+    for (const k of [
+      "pageTitle",
+      "title",
+      "coreMessage",
+      "brief",
+      "purpose",
+      "topic",
+      "keywords",
+      "sourceLabel",
+      "sourceMarkdown",
+    ]) {
+      flattenLocaleField(p[k], bucket);
+    }
+    if (p.filter && typeof p.filter === "object") {
+      for (const fk of ["purpose", "topic", "keywords"]) {
+        flattenLocaleField(p.filter[fk], bucket);
+      }
+    }
+  }
+  for (const t of extraTexts) flattenLocaleField(t, bucket);
+
+  const joined = bucket.join(" ");
+  if (CJK_LOCALE_RE.test(joined)) return "zh";
+  if (defaultWhenNoCjk === "en") return "en";
+  return /[A-Za-z]/.test(joined) ? "en" : "zh";
+}
+
 /**
  * Renders a lightweight, single-select-per-page, cross-browser compatible HTML selection board.
  * Default mode uses zero-copy sibling hardlinks (`<stem>_assets/` -> ~15-25 KB HTML, instant load).
@@ -202,6 +265,14 @@ async function buildMultiPageSelectionBoardHtml(sections, outHtmlPath, options =
   const assetsDir = path.join(outDir, assetsRelDir);
   const portable = Boolean(options.portable);
   const defaultChromePolicy = options.chromePolicy || (sections.length <= 1 ? "keep_all" : "auto");
+  const resolvedLocale =
+    options.locale ||
+    detectPlanLocale({
+      explicitLang: options.lang,
+      pageSpecs: sections,
+      defaultWhenNoCjk: "zh",
+    });
+  const isEn = resolvedLocale === "en";
 
   await fs.mkdir(outDir, { recursive: true });
   const sectionHtmlList = [];
@@ -210,11 +281,13 @@ async function buildMultiPageSelectionBoardHtml(sections, outHtmlPath, options =
     const sec = sections[sIdx];
     const pageId = sec.pageId || `p${sIdx + 1}`;
     const pageBadge = sec.pageBadge || `P${sIdx + 1}`;
-    const pageTitle = sec.pageTitle || `第 ${sIdx + 1} 页`;
+    const pageTitle = sec.pageTitle || (isEn ? `Slide ${sIdx + 1}` : `第 ${sIdx + 1} 页`);
     const brief = sec.brief || "";
     const candidates = sec.candidates || [];
     const fallbackBanner = sec.fallbackRecommended
-      ? `<div class="fallback-banner">提示：当前库内高结构匹配偏少，如候选不理想可直接按离线高定语法卡 <code>${escapeHtml(sec.offlinePatternHint || "references/offline-layout-patterns.md")}</code> 原生绘制。</div>`
+      ? isEn
+        ? `<div class="fallback-banner">Note: Few high-scoring library matches for this structure. If none fit, the Agent can compose natively from <code>${escapeHtml(sec.offlinePatternHint || "references/offline-layout-patterns.md")}</code>.</div>`
+        : `<div class="fallback-banner">提示：当前库内高结构匹配偏少，如候选不理想可直接按离线高定语法卡 <code>${escapeHtml(sec.offlinePatternHint || "references/offline-layout-patterns.md")}</code> 原生绘制。</div>`
       : "";
 
     // Left-hand source preview (original slide image OR verbatim source document / planned copy)
@@ -225,61 +298,92 @@ async function buildMultiPageSelectionBoardHtml(sections, outHtmlPath, options =
     if (hasSrcImg || hasSrcMd) {
       const srcHeadLabel =
         sec.sourceLabel ||
-        (hasSrcImg && hasSrcMd
-          ? "原稿页面与原文对照"
-          : hasSrcImg
-            ? "原稿页面参考（点击放大）"
-            : sec.copyPolicy === "preserve"
-              ? "原始资料文本（逐字对照）"
-              : "本页策划文案（拟上屏要点）");
+        (isEn
+          ? hasSrcImg && hasSrcMd
+            ? "Original Slide & Source Copy"
+            : hasSrcImg
+              ? "Original Slide Reference (Click to Zoom)"
+              : sec.copyPolicy === "preserve"
+                ? "Verbatim Source Copy (Side-by-Side)"
+                : "Planned Slide Copy (Key Points)"
+          : hasSrcImg && hasSrcMd
+            ? "原稿页面与原文对照"
+            : hasSrcImg
+              ? "原稿页面参考（点击放大）"
+              : sec.copyPolicy === "preserve"
+                ? "原始资料文本（逐字对照）"
+                : "本页策划文案（拟上屏要点）");
       let inner = "";
       if (hasSrcImg) {
         const sUrl = portable
           ? await fileToDataUrl(sec.sourceImagePath)
           : await stageBoardAsset(sec.sourceImagePath, assetsDir, assetsRelDir, `src_${pageId}`);
-        inner += `<div class="src-img" data-cap="${escapeHtml(pageBadge)} · 原稿参考" onclick="openLightboxFromEl(this)" title="点击放大原稿"><img src="${sUrl}" loading="lazy" alt="原稿" /></div>`;
+        inner += isEn
+          ? `<div class="src-img" data-cap="${escapeHtml(pageBadge)} · Original Reference" onclick="openLightboxFromEl(this)" title="Click to zoom original slide"><img src="${sUrl}" loading="lazy" alt="Original reference" /></div>`
+          : `<div class="src-img" data-cap="${escapeHtml(pageBadge)} · 原稿参考" onclick="openLightboxFromEl(this)" title="点击放大原稿"><img src="${sUrl}" loading="lazy" alt="原稿" /></div>`;
       }
       if (hasSrcMd) {
         inner += `<pre class="src-md">${escapeHtml(sec.sourceMarkdown)}</pre>`;
       }
       sourceColHtml = `<aside class="src-pane"><div class="src-head">${escapeHtml(srcHeadLabel)}</div>${inner}</aside>`;
     } else if (brief) {
-      missingSourceNoticeHtml = `<div class="src-missing-bar"><strong>原稿/原文未传入（仅摘要）</strong>：${escapeHtml(brief)}</div>`;
+      missingSourceNoticeHtml = isEn
+        ? `<div class="src-missing-bar"><strong>No source image/copy attached (brief only)</strong>: ${escapeHtml(brief)}</div>`
+        : `<div class="src-missing-bar"><strong>原稿/原文未传入（仅摘要）</strong>：${escapeHtml(brief)}</div>`;
     } else {
-      missingSourceNoticeHtml = `<div class="src-missing-bar"><strong>提示：本页未附原稿图（sourceImagePath）或原文/策划文案（sourceMarkdown）</strong>，建议对照本页大纲选版。</div>`;
+      missingSourceNoticeHtml = isEn
+        ? `<div class="src-missing-bar"><strong>Tip: No reference image (sourceImagePath) or copy (sourceMarkdown) attached for this slide</strong> — review layout candidates against your outline.</div>`
+        : `<div class="src-missing-bar"><strong>提示：本页未附原稿图（sourceImagePath）或原文/策划文案（sourceMarkdown）</strong>，建议对照本页大纲选版。</div>`;
     }
 
     const cards = [];
     for (let i = 0; i < candidates.length; i++) {
       const c = candidates[i];
       const cid = c.contentPageId || c.sku;
-      let imgHtml = `<div class="thumb empty">暂无预览图</div>`;
+      let imgHtml = `<div class="thumb empty">${isEn ? "No preview available" : "暂无预览图"}</div>`;
       if (c.localPreviewPath && existsSync(c.localPreviewPath)) {
         const imgUrl = portable
           ? await fileToDataUrl(c.localPreviewPath)
           : await stageBoardAsset(c.localPreviewPath, assetsDir, assetsRelDir, cid);
-        imgHtml = `<div class="thumb" data-cap="${escapeHtml(pageBadge)} · ${escapeHtml(cid)}" onclick="openLightboxFromEl(this)" title="点击放大"><img src="${imgUrl}" loading="lazy" alt="${escapeHtml(cid)}" /></div>`;
+        imgHtml = `<div class="thumb" data-cap="${escapeHtml(pageBadge)} · ${escapeHtml(cid)}" onclick="openLightboxFromEl(this)" title="${isEn ? "Click to zoom" : "点击放大"}"><img src="${imgUrl}" loading="lazy" alt="${escapeHtml(cid)}" /></div>`;
       }
       const archTag = c.archetype ? `<span class="chip arch">${escapeHtml(c.archetype)}</span>` : "";
       const tierLabel = aestheticBadgeLabel(c.aestheticTier);
-      const tierTag = tierLabel ? `<span class="chip tier-${tierLabel.toLowerCase()}">${tierLabel}级</span>` : "";
+      const tierTag = tierLabel
+        ? `<span class="chip tier-${tierLabel.toLowerCase()}">${isEn ? `Tier ${tierLabel}` : `${tierLabel}级`}</span>`
+        : "";
       const capTag = c.capacityTier ? `<span class="chip cap">${escapeHtml(c.capacityTier)}</span>` : "";
       const transTag =
         c.transferability === "universal"
-          ? `<span class="chip univ">万能骨架</span>`
+          ? `<span class="chip univ">${isEn ? "Universal" : "万能骨架"}</span>`
           : c.transferability === "scene_specific"
-            ? `<span class="chip scene">场景专属</span>`
+            ? `<span class="chip scene">${isEn ? "Scene-Specific" : "场景专属"}</span>`
             : "";
-      const toneTag = c.toneChrome ? `<span class="chip wb">${escapeHtml(c.toneChrome.split(":")[0] === "dark" ? "暗底" : "浅底")}</span>` : "";
-      const reasons =
-        Array.isArray(c.matchReasons) && c.matchReasons.length > 0
+      const isDarkTone = c.toneChrome ? c.toneChrome.split(":")[0] === "dark" : false;
+      const toneTag = c.toneChrome
+        ? `<span class="chip wb">${isEn ? (isDarkTone ? "Dark" : "Light") : (isDarkTone ? "暗底" : "浅底")}</span>`
+        : "";
+      const reasons = isEn
+        ? c.matchScore !== undefined
+          ? `<div class="reason-line">Match Score ${escapeHtml(c.matchScore)}${c.diagramFamily ? ` · ${escapeHtml(c.diagramFamily)}` : ""}</div>`
+          : ""
+        : Array.isArray(c.matchReasons) && c.matchReasons.length > 0
           ? `<div class="reason-line">${escapeHtml(c.matchReasons.slice(0, 4).join(" · "))}</div>`
           : "";
-      const briefLine = truncateText(c.layoutSummary || c.deckTitle || "", 52);
-      const slotLine = `图 ${c.imageCount ?? 0} · 文 ${c.textSlots ?? "-"} · 成果 ${c.resultCount ?? 0}${c.hasChart ? " · 图表" : ""}${c.hasTable ? " · 表格" : ""}`;
+      const rawBriefCandidate = c.layoutSummary || c.deckTitle || "";
+      const briefLine =
+        isEn && CJK_LOCALE_RE.test(rawBriefCandidate)
+          ? `${(c.archetype || "editorial_freeform").replace(/_/g, " ")} · ${c.capacityTier || "compact"} layout`
+          : truncateText(rawBriefCandidate, 52);
+      const slotLine = isEn
+        ? `Img ${c.imageCount ?? 0} · Text ${c.textSlots ?? "-"} · KPI ${c.resultCount ?? 0}${c.hasChart ? " · Chart" : ""}${c.hasTable ? " · Table" : ""}`
+        : `图 ${c.imageCount ?? 0} · 文 ${c.textSlots ?? "-"} · 成果 ${c.resultCount ?? 0}${c.hasChart ? " · 图表" : ""}${c.hasTable ? " · 表格" : ""}`;
+      const noteAttr = isEn
+        ? truncateText(c.archetype || cid, 24)
+        : truncateText(c.deckTitle || cid, 24);
 
       cards.push(`
-        <div class="card" data-page="${escapeHtml(pageId)}" data-cid="${escapeHtml(cid)}" data-note="${escapeHtml(truncateText(c.deckTitle || cid, 24))}">
+        <div class="card" data-page="${escapeHtml(pageId)}" data-cid="${escapeHtml(cid)}" data-note="${escapeHtml(noteAttr)}">
           ${imgHtml}
           <div class="card-body">
             <div class="meta-row">
@@ -290,7 +394,7 @@ async function buildMultiPageSelectionBoardHtml(sections, outHtmlPath, options =
             ${reasons}
             <p class="brief">${escapeHtml(briefLine)}</p>
             <div class="slot-line">${escapeHtml(slotLine)}</div>
-            <button class="pick-btn" type="button" onclick="toggleSelectFromBtn(this)">选此版式</button>
+            <button class="pick-btn" type="button" onclick="toggleSelectFromBtn(this)">${isEn ? "Select Layout" : "选此版式"}</button>
           </div>
         </div>`);
     }
@@ -299,7 +403,10 @@ async function buildMultiPageSelectionBoardHtml(sections, outHtmlPath, options =
       ? `<div class="split-body">${sourceColHtml}<div class="grid">${cards.join("\n")}</div></div>`
       : `<div class="grid">${cards.join("\n")}</div>`;
 
-    const policyTag = sec.copyPolicy === "preserve" ? `<span class="policy-pill preserve">保真少删</span>` : `<span class="policy-pill">文案随版精炼</span>`;
+    const policyTag =
+      sec.copyPolicy === "preserve"
+        ? `<span class="policy-pill preserve">${isEn ? "Preserve Copy" : "保真少删"}</span>`
+        : `<span class="policy-pill">${isEn ? "Distill Copy" : "文案随版精炼"}</span>`;
     sectionHtmlList.push(`
       <section class="page-section" id="sec-${escapeHtml(pageId)}" data-page="${escapeHtml(pageId)}" data-label="${escapeHtml(pageBadge)} ${escapeHtml(pageTitle)}">
         <div class="sec-header">
@@ -310,7 +417,7 @@ async function buildMultiPageSelectionBoardHtml(sections, outHtmlPath, options =
               ${brief ? `<p class="sec-brief">${escapeHtml(truncateText(brief, 110))}</p>` : ""}
             </div>
           </div>
-          <span class="sec-status" id="st-${escapeHtml(pageId)}">未选（单选）</span>
+          <span class="sec-status" id="st-${escapeHtml(pageId)}">${isEn ? "Not Selected (Single Choice)" : "未选（单选）"}</span>
         </div>
         ${fallbackBanner}
         ${missingSourceNoticeHtml}
@@ -318,18 +425,81 @@ async function buildMultiPageSelectionBoardHtml(sections, outHtmlPath, options =
       </section>`);
   }
 
+  const skeletonNoteBanner = isEn
+    ? `\n  <div class="skeleton-note-banner">Structural layout skeleton — sample Chinese text &amp; colors are replaced 100% with your English copy and brand palette in Phase 2</div>`
+    : "";
+
+  const uiStrings = isEn
+    ? {
+        htmlLang: "en",
+        docTitle: "Yuanmou PPT Skill · Selection Engine 2.0 Layout Board",
+        h1: `Yuanmou PPT · Slide Layout Selection Board (${sections.length} ${sections.length === 1 ? "Slide" : "Slides"} · ${portable ? "Portable Single-File" : "Fast Lightweight"})`,
+        lead: `Click any thumbnail to zoom. Single-select per slide (click again to deselect). When finished, click "Copy Confirmation Reply" at bottom-right and paste back to your Agent.`,
+        chromeLabel: "Master Chrome Policy:",
+        optAuto: "Auto (Strip L2 heavy outer frames across multi-deck mixes; keep shell on single-deck)",
+        optStrip: "Frameless Minimal (Always strip L1 foreign logos + strip L2 outer borders)",
+        optKeep: "1:1 Faithful Shell (Only strip L1 foreign logos & watermarks)",
+        fbGenerated: "Confirmation reply generated (Press Ctrl/Cmd+C to copy)",
+        fbClose: "Close",
+        footerInit: `Selected <strong>0 / ${sections.length}</strong> slides`,
+        copyBtn: "Copy Confirmation Reply",
+        copiedBtn: "✓ Copied",
+        pickBtn: "Select Layout",
+        pickedBtn: "✓ Selected (Click to Undo)",
+        unpickedStatus: "Not Selected (Single Choice)",
+        pickedStatusPrefix: "✓ Selected ",
+        footerPrefix: "Selected <strong>",
+        footerSuffix: "</strong> slides",
+        replyHead: "[Layout Selection Confirmed]",
+        replyChromePrefix: "Master Chrome Policy: ",
+        replyColon: ": ",
+        replyLparen: " (",
+        replyRparen: ")",
+        replyUnpicked: "Not selected (fetch alternatives)",
+        lbCloseHint: " (Click anywhere to close)",
+      }
+    : {
+        htmlLang: "zh-CN",
+        docTitle: "渊眸 PPT Skill · Selection Engine 2.0 选版看板",
+        h1: `渊眸策略 · 待排页选版看板（共 ${sections.length} 页 · ${portable ? "单文件便携版" : "极速轻量版"}）`,
+        lead: "点击图片可放大原图；每页严格单选（默认不选，再次点击取消）。选完后点右下角「一键复制确认回复」发给 Agent。",
+        chromeLabel: "母版外框策略：",
+        optAuto: "自动（多页跨套脱L2强外框统一母版；单页/同套保壳）",
+        optStrip: "全套极简无外框（必清L1原Logo + 脱L2四周粗框）",
+        optKeep: "1:1 忠实保壳（仅清L1原Logo与水印）",
+        fbGenerated: "已生成确认文本（按 Ctrl/Cmd+C 复制）",
+        fbClose: "关闭",
+        footerInit: `已选 <strong>0 / ${sections.length}</strong> 页`,
+        copyBtn: "一键复制确认回复",
+        copiedBtn: "✓ 已复制",
+        pickBtn: "选此版式",
+        pickedBtn: "✓ 已选（再点取消）",
+        unpickedStatus: "未选（单选）",
+        pickedStatusPrefix: "✓ 已选 ",
+        footerPrefix: "已选 <strong>",
+        footerSuffix: "</strong> 页",
+        replyHead: "【选版确认】",
+        replyChromePrefix: "母版外框策略：",
+        replyColon: "：",
+        replyLparen: "（",
+        replyRparen: "）",
+        replyUnpicked: "未选（再找一批）",
+        lbCloseHint: "（点击空白关闭）",
+      };
+
   const html = `<!DOCTYPE html>
-<html lang="zh-CN">
+<html lang="${uiStrings.htmlLang}">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>渊眸 PPT Skill · Selection Engine 2.0 选版看板</title>
+  <title>${escapeHtml(uiStrings.docTitle)}</title>
   <style>
     * { box-sizing: border-box; }
     body { background: #0B1220; color: #F8FAFC; font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", "Segoe UI", sans-serif; padding: 24px 28px 104px; margin: 0; line-height: 1.45; }
     .top-bar { max-width: 1480px; margin: 0 auto 22px; display: flex; justify-content: space-between; align-items: flex-end; gap: 16px; flex-wrap: wrap; }
     h1 { font-size: 21px; margin: 0 0 6px; font-weight: 700; }
     p.lead { color: #94A3B8; font-size: 13px; margin: 0; }
+    .skeleton-note-banner { max-width: 1480px; margin: -8px auto 20px; background: #0F2238; border: 1px solid #1E3A5F; color: #BAE6FD; border-radius: 8px; padding: 9px 14px; font-size: 12.5px; }
     .chrome-bar { display: flex; align-items: center; gap: 8px; background: #111C30; border: 1px solid #24324A; border-radius: 8px; padding: 8px 12px; font-size: 12.5px; color: #CBD5E1; }
     .chrome-bar select { background: #0B1220; color: #F8FAFC; border: 1px solid #334155; border-radius: 6px; padding: 4px 8px; font-size: 12.5px; }
     .page-section { max-width: 1480px; margin: 0 auto 28px; background: #111C30; border: 1px solid #24324A; border-top: 4px solid #38BDF8; border-radius: 12px; padding: 18px 20px 22px; }
@@ -391,31 +561,31 @@ async function buildMultiPageSelectionBoardHtml(sections, outHtmlPath, options =
 <body>
   <div class="top-bar">
     <div>
-      <h1>渊眸策略 · 待排页选版看板（共 ${sections.length} 页 · ${portable ? "单文件便携版" : "极速轻量版"}）</h1>
-      <p class="lead">点击图片可放大原图；每页严格单选（默认不选，再次点击取消）。选完后点右下角「一键复制确认回复」发给 Agent。</p>
+      <h1>${escapeHtml(uiStrings.h1)}</h1>
+      <p class="lead">${escapeHtml(uiStrings.lead)}</p>
     </div>
     <div class="chrome-bar">
-      <label for="chromePolicy">母版外框策略：</label>
+      <label for="chromePolicy">${escapeHtml(uiStrings.chromeLabel)}</label>
       <select id="chromePolicy">
-        <option value="auto"${defaultChromePolicy === "auto" ? " selected" : ""}>自动（多页跨套脱L2强外框统一母版；单页/同套保壳）</option>
-        <option value="strip_l2"${defaultChromePolicy === "strip_l2" ? " selected" : ""}>全套极简无外框（必清L1原Logo + 脱L2四周粗框）</option>
-        <option value="keep_all"${defaultChromePolicy === "keep_all" ? " selected" : ""}>1:1 忠实保壳（仅清L1原Logo与水印）</option>
+        <option value="auto"${defaultChromePolicy === "auto" ? " selected" : ""}>${escapeHtml(uiStrings.optAuto)}</option>
+        <option value="strip_l2"${defaultChromePolicy === "strip_l2" ? " selected" : ""}>${escapeHtml(uiStrings.optStrip)}</option>
+        <option value="keep_all"${defaultChromePolicy === "keep_all" ? " selected" : ""}>${escapeHtml(uiStrings.optKeep)}</option>
       </select>
     </div>
-  </div>
+  </div>${skeletonNoteBanner}
   ${sectionHtmlList.join("\n")}
 
   <div id="fallbackBox">
     <div style="font-size:12px;color:#93C5FD;margin-bottom:6px;display:flex;justify-content:space-between;">
-      <span>已生成确认文本（按 Ctrl/Cmd+C 复制）</span>
-      <span style="cursor:pointer;color:#94A3B8;" onclick="document.getElementById('fallbackBox').style.display='none'">关闭</span>
+      <span>${escapeHtml(uiStrings.fbGenerated)}</span>
+      <span style="cursor:pointer;color:#94A3B8;" onclick="document.getElementById('fallbackBox').style.display='none'">${escapeHtml(uiStrings.fbClose)}</span>
     </div>
     <textarea id="fallbackText" readonly></textarea>
   </div>
 
   <div class="footer-bar">
-    <div class="status-text" id="statusText">已选 <strong>0 / ${sections.length}</strong> 页</div>
-    <button class="copy-btn" type="button" id="copyBtn" onclick="copySelection()">一键复制确认回复</button>
+    <div class="status-text" id="statusText">${uiStrings.footerInit}</div>
+    <button class="copy-btn" type="button" id="copyBtn" onclick="copySelection()">${escapeHtml(uiStrings.copyBtn)}</button>
   </div>
 
   <div class="lightbox" id="lightbox" onclick="closeLightbox()">
@@ -424,6 +594,23 @@ async function buildMultiPageSelectionBoardHtml(sections, outHtmlPath, options =
   </div>
 
   <script>
+    var UI = ${JSON.stringify({
+      pickBtn: uiStrings.pickBtn,
+      pickedBtn: uiStrings.pickedBtn,
+      unpickedStatus: uiStrings.unpickedStatus,
+      pickedStatusPrefix: uiStrings.pickedStatusPrefix,
+      footerPrefix: uiStrings.footerPrefix,
+      footerSuffix: uiStrings.footerSuffix,
+      replyHead: uiStrings.replyHead,
+      replyChromePrefix: uiStrings.replyChromePrefix,
+      replyColon: uiStrings.replyColon,
+      replyLparen: uiStrings.replyLparen,
+      replyRparen: uiStrings.replyRparen,
+      replyUnpicked: uiStrings.replyUnpicked,
+      copyBtn: uiStrings.copyBtn,
+      copiedBtn: uiStrings.copiedBtn,
+      lbCloseHint: uiStrings.lbCloseHint,
+    })};
     var selections = {};
     function findParentByClass(el, cls) {
       var cur = el;
@@ -445,17 +632,17 @@ async function buildMultiPageSelectionBoardHtml(sections, outHtmlPath, options =
       var allCards = sec.querySelectorAll(".card");
       for (var i = 0; i < allCards.length; i++) {
         allCards[i].classList.remove("selected");
-        allCards[i].querySelector(".pick-btn").textContent = "选此版式";
+        allCards[i].querySelector(".pick-btn").textContent = UI.pickBtn;
       }
       if (already) {
         delete selections[pageId];
-        stEl.textContent = "未选（单选）";
+        stEl.textContent = UI.unpickedStatus;
         stEl.classList.remove("picked");
       } else {
         card.classList.add("selected");
-        card.querySelector(".pick-btn").textContent = "✓ 已选（再点取消）";
+        card.querySelector(".pick-btn").textContent = UI.pickedBtn;
         selections[pageId] = { cid: card.getAttribute("data-cid"), note: card.getAttribute("data-note") };
-        stEl.textContent = "✓ 已选 " + selections[pageId].cid;
+        stEl.textContent = UI.pickedStatusPrefix + selections[pageId].cid;
         stEl.classList.add("picked");
       }
       updateFooter();
@@ -463,17 +650,17 @@ async function buildMultiPageSelectionBoardHtml(sections, outHtmlPath, options =
     function updateFooter() {
       var total = document.querySelectorAll(".page-section").length;
       var count = Object.keys(selections).length;
-      document.getElementById("statusText").innerHTML = "已选 <strong>" + count + " / " + total + "</strong> 页";
+      document.getElementById("statusText").innerHTML = UI.footerPrefix + count + " / " + total + UI.footerSuffix;
     }
     function buildReplyText() {
       var chromeSel = document.getElementById("chromePolicy");
-      var lines = ["【选版确认】", "母版外框策略：" + (chromeSel ? chromeSel.value : "auto")];
+      var lines = [UI.replyHead, UI.replyChromePrefix + (chromeSel ? chromeSel.value : "auto")];
       var secs = document.querySelectorAll(".page-section");
       for (var i = 0; i < secs.length; i++) {
         var pid = secs[i].getAttribute("data-page");
         var label = secs[i].getAttribute("data-label");
         var pick = selections[pid];
-        lines.push((i + 1) + ". " + label + "：" + (pick ? (pick.cid + "（" + pick.note + "）") : "未选（再找一批）"));
+        lines.push((i + 1) + ". " + label + UI.replyColon + (pick ? (pick.cid + UI.replyLparen + pick.note + UI.replyRparen) : UI.replyUnpicked));
       }
       return lines.join("\\n");
     }
@@ -481,8 +668,8 @@ async function buildMultiPageSelectionBoardHtml(sections, outHtmlPath, options =
       var text = buildReplyText();
       var btn = document.getElementById("copyBtn");
       var done = function() {
-        btn.textContent = "✓ 已复制";
-        setTimeout(function() { btn.textContent = "一键复制确认回复"; }, 1800);
+        btn.textContent = UI.copiedBtn;
+        setTimeout(function() { btn.textContent = UI.copyBtn; }, 1800);
       };
       if (navigator.clipboard && navigator.clipboard.writeText) {
         navigator.clipboard.writeText(text).then(done, function() { fallbackCopy(text, done); });
@@ -508,7 +695,7 @@ async function buildMultiPageSelectionBoardHtml(sections, outHtmlPath, options =
     }
     function openLightbox(src, cap) {
       document.getElementById("lbImg").src = src;
-      document.getElementById("lbCap").textContent = cap + "（点击空白关闭）";
+      document.getElementById("lbCap").textContent = cap + UI.lbCloseHint;
       document.getElementById("lightbox").classList.add("open");
     }
     function closeLightbox() {
@@ -522,13 +709,14 @@ async function buildMultiPageSelectionBoardHtml(sections, outHtmlPath, options =
   return abs;
 }
 
-async function buildSelectionBoardHtml(candidates, outHtmlPath, slideLabel = "当前待排页", options = {}) {
+async function buildSelectionBoardHtml(candidates, outHtmlPath, slideLabel, options = {}) {
+  const isEn = options.locale === "en";
   return buildMultiPageSelectionBoardHtml(
     [
       {
         pageId: "p1",
         pageBadge: "P1",
-        pageTitle: slideLabel,
+        pageTitle: slideLabel || (isEn ? "Current Slide" : "当前待排页"),
         brief: options.brief || "",
         copyPolicy: options.copyPolicy || "distill",
         sourceImagePath: options.sourceImagePath,
@@ -546,7 +734,15 @@ async function buildSelectionBoardHtml(candidates, outHtmlPath, slideLabel = "�
  * Generates compact `deck_blueprint.json` handoff contract bridging Selection Engine 2.0 -> Channel B.
  * Preserves copyPolicy (`distill` vs `preserve`), L1/L2/L3 chrome rules, and offline pattern fallback hints.
  */
-function buildDeckBlueprint({ mode, deckMeta = {}, sections = [], chromePolicy = "auto" }) {
+function buildDeckBlueprint({ mode, deckMeta = {}, sections = [], chromePolicy = "auto", locale }) {
+  const resolvedLocale =
+    locale ||
+    detectPlanLocale({
+      deckMeta,
+      pageSpecs: sections,
+      defaultWhenNoCjk: "en",
+    });
+  const isEn = resolvedLocale === "en";
   const pickedDeckKeys = new Set();
   for (const sec of sections) {
     const pick = sec.picked || sec.candidates?.[0];
@@ -572,6 +768,35 @@ function buildDeckBlueprint({ mode, deckMeta = {}, sections = [], chromePolicy =
     const reqArch = normalizeArchetype(sec.archetype) || pick?.archetype || "editorial_freeform";
     const fallbackRecommended = Boolean(sec.fallbackRecommended || !pick || pick.fallbackRecommended);
 
+    const chromeRules = isEn
+      ? {
+          L1_alwaysStrip: [
+            "Source company logo",
+            "Brand watermarks",
+            "Original project running header",
+            "Original slide page numbers",
+            "Confidentiality badges",
+          ],
+          L2_shellAction:
+            chromeAction === "strip_l2_unify_master"
+              ? "Strip foreign outer frames from reference slide and unify under target deck master margins and header hierarchy"
+              : chromeAction === "unify_header_footer_strip_l1"
+                ? "Preserve subtle structural hairlines while unifying header, footer, and brand color tokens"
+                : "Preserve reference outer frame and trim 1:1, stripping only L1 foreign brand artifacts",
+          L3_protectedSkeleton:
+            "Preserve 100% of content-zone load-bearing dividers, message-house pillars, timeline spines, card accent bars, and chart axes (recolor to target brand palette in Phase 2)",
+        }
+      : {
+          L1_alwaysStrip: ["原公司Logo", "品牌水印", "原项目名页眉", "原页码", "保密角标"],
+          L2_shellAction:
+            chromeAction === "strip_l2_unify_master"
+              ? "脱除原参考页四周异质粗外框，套用全套统一母版安全区与标题体系"
+              : chromeAction === "unify_header_footer_strip_l1"
+                ? "保留原版精致细线呼吸感，仅统一页眉/页脚/色板基准线"
+                : "1:1忠实保留原版外框与饰条，仅清理L1原品牌污染",
+          L3_protectedSkeleton: "100%保留内容区承重分割线、屋顶支柱、时间轴主干、卡片强调色条与图表轴线（允许统一换色）",
+        };
+
     return {
       pageId: sec.pageId,
       pageBadge: sec.pageBadge,
@@ -582,16 +807,7 @@ function buildDeckBlueprint({ mode, deckMeta = {}, sections = [], chromePolicy =
       copyPolicy: sec.copyPolicy === "preserve" ? "preserve" : "distill",
       tone: sec.tone || toneChrome.split(":")[0] || "light",
       chromeAction,
-      chromeRules: {
-        L1_alwaysStrip: ["原公司Logo", "品牌水印", "原项目名页眉", "原页码", "保密角标"],
-        L2_shellAction:
-          chromeAction === "strip_l2_unify_master"
-            ? "脱除原参考页四周异质粗外框，套用全套统一母版安全区与标题体系"
-            : chromeAction === "unify_header_footer_strip_l1"
-              ? "保留原版精致细线呼吸感，仅统一页眉/页脚/色板基准线"
-              : "1:1忠实保留原版外框与饰条，仅清理L1原品牌污染",
-        L3_protectedSkeleton: "100%保留内容区承重分割线、屋顶支柱、时间轴主干、卡片强调色条与图表轴线（允许统一换色）",
-      },
+      chromeRules,
       refContentPageId: pick?.contentPageId || null,
       refPreviewPath: pick?.localPreviewPath || null,
       toneChrome,
@@ -612,7 +828,8 @@ function buildDeckBlueprint({ mode, deckMeta = {}, sections = [], chromePolicy =
     generatedAt: new Date().toISOString(),
     providerMode: mode,
     deckTokens: {
-      title: deckMeta.title || "",
+      title: deckMeta.title || deckMeta.deckTitle || "",
+      locale: isEn ? "en-US" : "zh-CN",
       deliveryMode: deckMeta.deliveryMode || "reading",
       coverTone: deckMeta.coverTone || "auto",
       bodyTone: deckMeta.bodyTone || "light",
@@ -645,6 +862,7 @@ async function main() {
     options: {
       provider: { type: "string" },
       "cache-dir": { type: "string" },
+      lang: { type: "string" },
       purpose: { type: "string" },
       topic: { type: "string" },
       "page-type": { type: "string" },
@@ -789,13 +1007,29 @@ async function main() {
     const hasBoardSource =
       Boolean(sourceImagePath && existsSync(sourceImagePath)) ||
       Boolean(sourceMarkdown && String(sourceMarkdown).trim());
+    const singleLocale = detectPlanLocale({
+      explicitLang: values.lang,
+      extraTexts: [
+        values["slide-label"],
+        values.purpose,
+        values.topic,
+        values.keywords,
+        values.brief,
+        values["source-label"],
+        sourceMarkdown,
+      ],
+      defaultWhenNoCjk: "zh",
+    });
+    const singleSlideLabel =
+      values["slide-label"] || (singleLocale === "en" ? "Current Slide" : "当前待排页");
     let boardPath = null;
     const warnings = [];
     if (values.out) {
-      boardPath = await buildSelectionBoardHtml(items, values.out, values["slide-label"] || "当前待排页", {
+      boardPath = await buildSelectionBoardHtml(items, values.out, singleSlideLabel, {
         portable: Boolean(values.portable),
         chromePolicy: values["chrome-policy"] || "keep_all",
         copyPolicy: values["copy-policy"] || "distill",
+        locale: singleLocale,
         brief: values.brief || "",
         sourceImagePath,
         sourceMarkdown,
@@ -803,12 +1037,14 @@ async function main() {
       });
       if (!hasBoardSource) {
         warnings.push(
-          "选版看板未附原稿图（--source-image）或原文/策划文案（--source-md / --source-md-file）：原始资料为 PPT/PDF 请传原页渲染图，非 PPT/纯文本资料请贴出对应文本对照。"
+          singleLocale === "en"
+            ? "Selection board has no reference slide image (--source-image) or source copy (--source-md / --source-md-file): pass a rendered page image for PPT/PDF sources or verbatim/planned copy for text sources."
+            : "选版看板未附原稿图（--source-image）或原文/策划文案（--source-md / --source-md-file）：原始资料为 PPT/PDF 请传原页渲染图，非 PPT/纯文本资料请贴出对应文本对照。"
         );
       }
     }
     const sheet = await maybeBuildContactSheet(
-      [{ pageId: "p1", pageBadge: "P1", pageTitle: values["slide-label"] || "当前待排页", candidates: items }],
+      [{ pageId: "p1", pageBadge: "P1", pageTitle: singleSlideLabel, candidates: items }],
       values["contact-sheet"]
     );
     console.log(
@@ -944,8 +1180,10 @@ async function main() {
       sections.push({
         pageId: spec.pageId || `p${i + 1}`,
         pageBadge,
-        pageTitle: spec.pageTitle || `第 ${i + 1} 页`,
-        brief: spec.brief || "",
+        pageTitle: spec.pageTitle || "",
+        _hasExplicitTitle: Boolean(spec.pageTitle),
+        brief: spec.brief || spec.coreMessage || "",
+        coreMessage: spec.coreMessage || "",
         archetype: specFilter.archetype || spec.archetype,
         capacityTier: specFilter.capacityTier || spec.capacityTier,
         copyPolicy: pageCopyPolicy,
@@ -962,6 +1200,18 @@ async function main() {
       });
     }
     const searchMs = Number((performance.now() - t0).toFixed(1));
+    const planLocale = detectPlanLocale({
+      explicitLang: values.lang,
+      deckMeta,
+      pageSpecs,
+      extraTexts: sections.map((s) => s.sourceMarkdown),
+      defaultWhenNoCjk: "en",
+    });
+    for (let i = 0; i < sections.length; i++) {
+      if (!sections[i]._hasExplicitTitle) {
+        sections[i].pageTitle = planLocale === "en" ? `Slide ${i + 1}` : `第 ${i + 1} 页`;
+      }
+    }
 
     if (values["fetch-previews"] || values.out || values["contact-sheet"] || autoPick) {
       await fetchPreviewsForItems(provider, previewQueue, { concurrency: 4, paceMs: 120 });
@@ -972,10 +1222,13 @@ async function main() {
       boardPath = await buildMultiPageSelectionBoardHtml(sections, values.out, {
         portable: Boolean(values.portable),
         chromePolicy,
+        locale: planLocale,
       });
       if (missingSourcePages.length > 0) {
         warnings.push(
-          `以下页面未提供原稿图（sourceImagePath）或原文/策划文案（sourceMarkdown / sourceMarkdownFile）：${missingSourcePages.join("、")}。原始资料为 PPT/PDF 请传原页渲染图，非 PPT/纯文本资料请贴出对应文本对照。`
+          planLocale === "en"
+            ? `Slides missing reference image (sourceImagePath) or copy (sourceMarkdown / sourceMarkdownFile): ${missingSourcePages.join(", ")}. Pass rendered slide images for PPT/PDF sources or verbatim/planned copy for text sources.`
+            : `以下页面未提供原稿图（sourceImagePath）或原文/策划文案（sourceMarkdown / sourceMarkdownFile）：${missingSourcePages.join("、")}。原始资料为 PPT/PDF 请传原页渲染图，非 PPT/纯文本资料请贴出对应文本对照。`
         );
       }
     }
@@ -983,7 +1236,7 @@ async function main() {
 
     let blueprintPath = null;
     if (values.blueprint || autoPick) {
-      const bp = buildDeckBlueprint({ mode, deckMeta, sections, chromePolicy });
+      const bp = buildDeckBlueprint({ mode, deckMeta, sections, chromePolicy, locale: planLocale });
       if (values.blueprint) {
         blueprintPath = path.resolve(values.blueprint);
         await fs.mkdir(path.dirname(blueprintPath), { recursive: true });
@@ -1046,6 +1299,13 @@ async function main() {
     const picksMap = values.picks ? JSON.parse(await fs.readFile(path.resolve(values.picks), "utf8")) : {};
     const chromePolicy = values["chrome-policy"] || picksMap.chromePolicy || deckMeta.chromePolicy || "auto";
 
+    const bpLocale = detectPlanLocale({
+      explicitLang: values.lang,
+      deckMeta,
+      pageSpecs,
+      defaultWhenNoCjk: "en",
+    });
+
     const sections = [];
     const toFetch = [];
     for (let i = 0; i < pageSpecs.length; i++) {
@@ -1061,8 +1321,8 @@ async function main() {
       sections.push({
         pageId: pid,
         pageBadge: spec.pageBadge || `P${i + 1}`,
-        pageTitle: spec.pageTitle || `第 ${i + 1} 页`,
-        brief: spec.brief || "",
+        pageTitle: spec.pageTitle || (bpLocale === "en" ? `Slide ${i + 1}` : `第 ${i + 1} 页`),
+        brief: spec.brief || spec.coreMessage || "",
         archetype: spec.archetype || spec.filter?.archetype,
         capacityTier: spec.capacityTier || spec.filter?.capacityTier,
         copyPolicy: spec.copyPolicy || spec.filter?.copyPolicy || deckMeta.copyPolicy || "distill",
@@ -1074,7 +1334,7 @@ async function main() {
     if (values["fetch-previews"] && toFetch.length > 0) {
       await fetchPreviewsForItems(provider, toFetch, { concurrency: 4, paceMs: 120 });
     }
-    const bp = buildDeckBlueprint({ mode, deckMeta, sections, chromePolicy });
+    const bp = buildDeckBlueprint({ mode, deckMeta, sections, chromePolicy, locale: bpLocale });
     const absOut = path.resolve(values.out);
     await fs.mkdir(path.dirname(absOut), { recursive: true });
     await fs.writeFile(absOut, `${JSON.stringify(bp, null, 2)}\n`, "utf8");
@@ -1087,7 +1347,14 @@ async function main() {
       throw new Error("build-board requires --plan <board_plan.json> --out <selection_board.html>");
     }
     const raw = JSON.parse(await fs.readFile(path.resolve(values.plan), "utf8"));
-    const sections = Array.isArray(raw) ? raw : (raw.sections || []);
+    const deckMeta = Array.isArray(raw) ? {} : (raw.deck || raw.meta || {});
+    const sections = Array.isArray(raw) ? raw : (raw.sections || raw.pages || []);
+    const boardLocale = detectPlanLocale({
+      explicitLang: values.lang,
+      deckMeta,
+      pageSpecs: sections,
+      defaultWhenNoCjk: "en",
+    });
     if (values["fetch-previews"]) {
       const flat = sections.flatMap((s) => s.candidates || []);
       await fetchPreviewsForItems(provider, flat, { concurrency: 4, paceMs: 120 });
@@ -1095,6 +1362,7 @@ async function main() {
     const boardPath = await buildMultiPageSelectionBoardHtml(sections, values.out, {
       portable: Boolean(values.portable),
       chromePolicy: values["chrome-policy"] || "auto",
+      locale: boardLocale,
     });
     console.log(JSON.stringify({ mode, sections: sections.length, selectionBoardHtml: boardPath }, null, 2));
     return;

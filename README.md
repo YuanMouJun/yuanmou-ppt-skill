@@ -1,171 +1,170 @@
-<sub>🌐 <b>中文</b> · <a href="./README.en.md">English</a> · <a href="https://ppt.resourcehub.dpdns.org">官网预览</a></sub>
-
 <div align="center">
 
-# Yuanmou PPT · 渊眸
+<sub>🌐 <b>English</b> · <a href="./README.zh-CN.md">简体中文</a> · <a href="https://ppt.resourcehub.dpdns.org">Live Gallery</a></sub>
 
-> *「打字。回车。一份能在 PowerPoint 里直接改数的成品 PPT。」*
-> *"Type. Hit enter. A native editable `.pptx` lands in your lap."*
+# Yuanmou PPT
 
 [![License](https://img.shields.io/badge/License-Apache--2.0-161514?style=flat-square)](./LICENSE)
-[![Zero Dependencies](https://img.shields.io/badge/npm%20dependencies-0-C85A32?style=flat-square)](#装上就能用)
-[![Skills](https://img.shields.io/badge/skills.sh-Compatible-161514?style=flat-square)](#装上就能用)
+[![Zero Dependencies](https://img.shields.io/badge/npm%20dependencies-0-C85A32?style=flat-square)](#quick-install)
+[![Skills](https://img.shields.io/badge/skills.sh-Compatible-161514?style=flat-square)](#quick-install)
+[![Security: A — Skills Directory](https://www.skillsdirectory.com/api/skills/yuanmoujun-yuanmou-ppt/badge)](https://www.skillsdirectory.com/skills/yuanmoujun-yuanmou-ppt)
 
-<br>
-
-**在你的 agent 里打一句话，拿回一份真能交付的 `.pptx`。**
-
-<br>
-
-不是「AI 生成的网页截图」，也不是改一个数字就得推倒重画的死图——是放进 PowerPoint / WPS 里，文字直接改、图片右键直接换、**双击柱状图直接弹出真 Excel 工作簿**的原生演示文稿。
-
-给它一句主题，它帮你从零策划大纲并匹配 **1.6W+ 商业版式库**；丢给它一张参考截图或 PDF，它 1:1 还原为原生可编辑矢量；丢给它公司 35 MB 的老旧 `.pptx` 模板，它保留原母版骨架原地换血升级，顺手把文件瘦身 97%。
-
-**你在下面主展厅看到的每一套 PPT，都由渊眸引擎原生生成，并直接附上 `.pptx` 源文件供你下载验真。**
+**Agency-grade editable `.pptx` generator, 1:1 screenshot/PDF layout compiler & cross-lingual `ZH↔EN` deck engine built for Marketing Campaigns, Brand Strategy, Product Launches, and Pitch Decks.**
 
 ```bash
 npx skills add YuanMouJun/yuanmou-ppt-skill
 ```
 
-跨 agent 通用——WorkBuddy、Trae、Qoder、CodeBuddy、OpenClaw、Claude Code、Cursor、Codex、Antigravity 都能装。
+<p align="center">
+  <img src="./docs/showcase/hero-agency-pitch-composite.jpg" alt="Yuanmou PPT — Agency-Grade Marketing, Launch & Cross-Lingual Decks with 100% Native Editable .pptx Vectors and Live .xlsx Charts" width="100%">
+</p>
 
-[作品展厅](#作品展厅) · [职场实战](#真实职场刚需) · [装上就能用](#装上就能用) · [为什么不一样](#为什么和常见-ppt-工具不一样) · [安全与数据流](./SECURITY.md)
+<sub>
+  🎬 <a href="https://github.com/YuanMouJun/yuanmou-ppt-skill/releases/download/media-v2/launch-yuanmou-0.2.gif">Watch 11s Live Workflow GIF</a> · Works with Claude Code, Cursor, Codex, Antigravity, WorkBuddy, Trae, Qoder, CodeBuddy &amp; OpenClaw · <a href="./SECURITY.md">100% Local-First &amp; Zero Telemetry</a>
+</sub>
 
 </div>
 
 ---
 
+## Copy-Paste Starter Prompts
+
+Drop any prompt below straight into your AI coding agent after installing (more in [`test-prompts.json`](./test-prompts.json)):
+
+**① Product Launch / Omni-Channel IMC Pitch Deck (From Scratch + `13,000+` Layout Matching)**
+```text
+Plan and build an 8-slide Go-To-Market & omni-channel IMC pitch deck for a smart acoustic hardware launch: include consumer insight, creator/influencer seeding matrix, social campaign mockups, phased rollout roadmap, and a live double-click-editable .xlsx ROAS benchmark chart. Output a native editable .pptx.
+```
+
+**② 1:1 Screenshot / PDF to Native Editable `.pptx` (Two-Stage Layout Compiler)**
+```text
+Compile ./reference-slide.png 1:1 into a native editable .pptx: lock the exact vector geometry, translucent glass cards, and photo masks in Stage 1 and verify them against the reference with a side-by-side comparison PDF (add --xray for a 50% overlay diff), then fill my Q4 EV launch review copy and live .xlsx chart data in Stage 2.
+```
+
+**③ Cross-Lingual `ZH → EN` Brand Deck Adaptation (`extract-spec` + Geometry Reflow)**
+```text
+Extract the visual design spec from ./brand-master-zh.pptx (`extract-spec --target-lang en`)—preserving brand colors, layout archetypes, 0.85x CJK-to-Latin type scale, and vert270 spine labels—and generate a style-consistent English Global GTM Pitch Deck (.pptx) with zero text clipping.
+```
+
+---
+
+## Showcase Gallery (100% Native OOXML `.pptx`)
+
+Every deck below was generated natively by `@yuanmou/pptx-kit`, passed **6 gate groups (15 OOXML & geometry checks, `0 fail, 0 warn`)**, and rendered at 260 DPI. Every chart embeds a real `.xlsx` workbook you can double-click inside PowerPoint, Keynote, or WPS.
+
+### 1. Product Launch Keynote & Live `.xlsx` Charts — *AURA 01 Spatial Acoustics*
+
+Dark studio industrial launch deck featuring a `20 Hz–40 kHz` spectrum cover ruler, six vector cutaway leader callouts on `#000000`, dual embedded `.xlsx` acoustic benchmark charts beside a Swiss spec table, materiality macro swatches, and a 3-stage architecture grid. 👉 [**Download real `.pptx` source**](https://github.com/YuanMouJun/yuanmou-ppt-skill/releases/download/media-v2/yuanmou-aura-01-flagship-sample.pptx)
+
 <p align="center">
-  <img src="https://github.com/YuanMouJun/yuanmou-ppt-skill/releases/download/media-v2/launch-yuanmou-0.2.gif" alt="Yuanmou PPT 0.2 发布片" width="100%">
+  <img src="https://github.com/YuanMouJun/yuanmou-ppt-skill/releases/download/media-v2/case-aura-cover.jpg" width="49%" alt="AURA 01 Product Launch Cover">
+  <img src="https://github.com/YuanMouJun/yuanmou-ppt-skill/releases/download/media-v2/case-aura-pages.jpg" width="49%" alt="AURA 01 Hardware Cutaway and Live Excel Charts">
 </p>
 
-<p align="center"><sub>
-  ▲ 0.2 发布片 · 11 秒 · 每一页均由原生 OOXML 引擎渲染出图，内嵌真实 <code>.xlsx</code> Excel 工作簿，支持 PowerPoint / WPS 双击改数
-</sub></p>
+### 2. 23-Slide Omni-Channel IMC Campaign & Luxury / EV Brand KVs
 
----
+Powered by **`13,000+` real agency, brand, and commercial layouts**—including creator/social seeding mockups, interactive H5 campaign flows, procedural dry-brush alpha masks, 45° diamond photo grids (every frame right-clickable to swap photos), and distinct visual languages across Luxury Skincare and Smart EV launches.
 
-## 作品展厅
+<p align="center">
+  <img src="https://github.com/YuanMouJun/yuanmou-ppt-skill/releases/download/media-v2/case-luxury-duo.jpg" width="96%" alt="Luxury Skincare Annual Brand Strategy and Smart EV Campaign KVs">
+</p>
+<p align="center">
+  <img src="https://github.com/YuanMouJun/yuanmou-ppt-skill/releases/download/media-v2/case-yuanmou-tv-grid.jpg" width="96%" alt="23-Slide Omni-Channel IMC Campaign Proposal">
+</p>
 
-下面三套完整展品全部由 `@yuanmou/pptx-kit` 原生生成标准 `.pptx`，经 6 组 15 项自动门禁（0 报错 0 警告）与 LibreOffice 260 DPI 真机渲染直出。每一套都附上了真实 `.pptx` 原件——你可以直接下载，打开 PowerPoint 随便改字、换图、双击图表弹 Excel。
+### 3. Cross-Lingual `ZH↔EN` Brand Adaptation, Growth Funnels & `.pptx` Template Surgery
 
-### PPT · 《声如建筑》渊眸声学 AURA 01 发布会
+- **Cross-Lingual `ZH↔EN` Engine (`extract-spec` + Stage-1 Pre-Lock Reflow)**: Extract `design_spec.json` from any Chinese `.pptx` or PDF to localize the same deck into English (**Mode C1**) or author a brand-new English GTM Pitch Deck in the exact house style (**Mode C2**)—automatically handling `0.85x` CJK→Latin font scaling, `eaVert → vert270` spine rotation, dual `<a:latin>` / `<a:ea>` font slots, `narrow_shape_word_clip` protection, and baked-CJK image auditing.
+- **High-Density Strategy & Lossless `.pptx` Surgery**: Match omni-channel funnels, seeding matrices, and executive B2B frameworks (`crossDomain: true`), or upgrade bloated 35 MB corporate `.pptx` templates in place with embedded `.xlsx` charts and 97% orphaned-media slimming.
 
-> 「给一台整块铝锭切削的空间声学音箱做一套暗场工业设计发布会 PPT，要有机械剖面引线标注和能双击改数的实测声学图表」
-
-走的是暗场工业画册路子：封面底部一条 20Hz 到 40kHz 的细长声谱标尺压住画面重心，暗影顺着玄武岩底座沉进纯黑；第二页在纯黑背景里直接用细引线标出六处内部紫铜波导结构；第三页左右两张声学实测图内嵌了标准 `.xlsx` 工作簿，第四页切出微距质感与矿物色卡，收尾落在极克制的三段式瑞士网格。👉 [下载这套 `.pptx` 源文件验真](https://github.com/YuanMouJun/yuanmou-ppt-skill/releases/download/media-v2/yuanmou-aura-01-flagship-sample.pptx)
-
-<p align="center"><img src="https://github.com/YuanMouJun/yuanmou-ppt-skill/releases/download/media-v2/case-aura-cover.jpg" width="100%" alt="声如建筑：渊眸声学 AURA 01 发布会封面"></p>
-<p align="center"><img src="https://github.com/YuanMouJun/yuanmou-ppt-skill/releases/download/media-v2/case-aura-pages.jpg" width="100%" alt="声如建筑内页四联：硬件剖面、双真 Excel 图表、材质微距、三段式架构"></p>
-
-### PPT · 《光影与混凝土》极简建筑美学讲演
-
-> 「做一个关于清水混凝土与自然光影的极简建筑美学演讲 PPT，克制留白，像建筑展馆画册」
-
-全案约束在黑、灰、暖米白和一缕哑光铜金里，把 68% 的版面主动留给光和墙。封面底部用一条 06:00 到 18:30 的日照入射角标尺定位午后 28° 的光束；第三页把十二小时墙面照度变化做成可双击改数的真 Excel 折线图，右侧只用细线分隔三个光影时刻，不画多余卡片框。👉 [下载这套 `.pptx` 源文件验真](https://github.com/YuanMouJun/yuanmou-ppt-skill/releases/download/media-v2/yuanmou-arch-monograph-sample.pptx)
-
-<p align="center"><img src="https://github.com/YuanMouJun/yuanmou-ppt-skill/releases/download/media-v2/case-arch-cover.jpg" width="100%" alt="光影与混凝土：建筑美学讲演封面"></p>
-<p align="center"><img src="https://github.com/YuanMouJun/yuanmou-ppt-skill/releases/download/media-v2/case-arch-pages.jpg" width="100%" alt="光影与混凝土内页四联：光缝留白、十二小时照度真 Excel 折线图、材料反射率、空间结语"></p>
-
-### PPT · 《深空之眼》我们如何看见 130 亿年前的光
-
-> 「做一套讲红外空间望远镜如何穿透星际尘埃拍下深空星云的科普演讲 PPT，纯黑底，照片做主角」
-
-纯黑底色、照片做主角、标注直接落在光学结构上。第二页把镀金六边形铍镜悬浮在纯黑画布正中，六条细引线精准指向镀层、致动器与次镜；第三页把可见光尘埃与红外穿透并排对照，底部拉出一条 0.4–28 μm 光谱窗口；第四页用纯黑原生表格拉平两代望远镜参数。👉 [下载这套 `.pptx` 源文件验真](https://github.com/YuanMouJun/yuanmou-ppt-skill/releases/download/media-v2/yuanmou-cosmos-keynote-sample.pptx)
-
-<p align="center"><img src="https://github.com/YuanMouJun/yuanmou-ppt-skill/releases/download/media-v2/case-cosmos-pages.jpg" width="100%" alt="深空之眼：纯黑红外空间望远镜科普演讲四联"></p>
-
-### 品牌高定 · 跨赛道单页风格样张
-
-> 「轻奢护肤年度规划与智能出行战役总纲——两个截然不同的行业，各自找到对味的视觉语言」
-
-内置的 1.6W+ 商业版式库不是千篇一律的模板套壳，而是按行业气质、构图骨架与内容槽位同构匹配：轻奢护肤走香槟丝绸横幅与极简徽标，智能出行走红黑杂志风战役主视觉与三图拼贴（示例已统一脱敏为「渊眸」品牌）。
-
-<p align="center"><img src="https://github.com/YuanMouJun/yuanmou-ppt-skill/releases/download/media-v2/case-luxury-duo.jpg" width="85%" alt="渊眸美研轻奢画册封面与渊眸智行红黑战役总纲"></p>
-
----
-
-## 真实职场刚需
-
-画册级美学之外，打工人每天最头疼的三件实战硬活——**20+ 页完整商业提案、既有公司旧模板改版、高密度咨询结构图**——才是渊眸引擎真正拉开代差的地方。
-
-### 23 页完整商业全案 · 渊眸电视「一家一屏 100 天」
-
-> 「给我一套 23 页的大屏电视百日全域推广方案，借用跨行业参考版式骨架，全套内容、水墨切图、菱形画框和 H5 交互表单都要原生可编辑」
-
-整套 23 页一气呵成通过 6 组 15 项门禁（0 告警）。左侧水墨干笔飞白切片与朱砂印章由内置纯 Node 蒙版引擎实时合成，菱形九宫格每一张照片都保留独立图片槽位，在 PowerPoint 里右键就能单张换图。
-
-<p align="center"><img src="https://github.com/YuanMouJun/yuanmou-ppt-skill/releases/download/media-v2/case-yuanmou-tv-grid.jpg" width="92%" alt="渊眸电视 23 页全套原生商业方案精选 12 页"></p>
-<p align="center"><img src="https://github.com/YuanMouJun/yuanmou-ppt-skill/releases/download/media-v2/case-yuanmou-tv-craft.jpg" width="75%" alt="水墨飞白切图、45度菱形裁图与九宫格多图画廊特写"></p>
-
-### 1.6W+ 商业版式库 · 高密度咨询结构图样张
-
-给咨询顾问、品牌市场部和 Agency 准备的高密度策略结构页（全域增长三阶闭环矩阵、多阶投放漏斗与搜索回环图、跨行业品牌视觉页，示例统一脱敏为「渊眸」品牌），开箱免登录即可按槽位指纹毫秒级同构挑版；也支持对既有公司 `.pptx` 母本原位换字换图、注入双真 Excel 图表并自动清理冗余媒体瘦身。
-
-<p align="center"><img src="https://github.com/YuanMouJun/yuanmou-ppt-skill/releases/download/media-v2/case-industry-highlights.jpg" width="82%" alt="多行业商业版式与高密度咨询结构图样张"></p>
-
----
-
-## 装上就能用
-
-```bash
-npx skills add YuanMouJun/yuanmou-ppt-skill
-```
-
-仅需 **Node.js `>= 22.5`**（零第三方 npm 依赖，仓库约 1.2 MB）。装完直接对你的 agent 说话就行，开箱 Prompt 可直接抄 [`test-prompts.json`](./test-prompts.json)。
+<p align="center">
+  <img src="https://github.com/YuanMouJun/yuanmou-ppt-skill/releases/download/media-v2/case-industry-highlights.jpg" width="49%" alt="Omni-Channel Growth Funnels and Brand Strategy Frameworks">
+  <img src="https://github.com/YuanMouJun/yuanmou-ppt-skill/releases/download/media-v2/case-surgery-clean.jpg" width="49%" alt="Campaign ROAS Dual-Peak Chart and Native Merged Table">
+</p>
 
 <details>
-<summary><strong>更多安装方式（WorkBuddy 拖包导入 / 本地克隆 / 真机渲染环境 / 增量升级）</strong></summary>
+<summary><strong>More Visual Range: Minimalist Architecture &amp; Deep Space Keynotes (with downloadable .pptx files)</strong></summary>
 
-<br>
+#### *Light & Concrete* — Minimalist Architectural Monograph
+Restrained monochrome palette with 68% negative space, a `06:00–18:30` solar incidence ruler, and a live 12-hour `.xlsx` daylight luminance line chart. 👉 [**Download real `.pptx` source**](https://github.com/YuanMouJun/yuanmou-ppt-skill/releases/download/media-v2/yuanmou-arch-monograph-sample.pptx)
 
-**WorkBuddy / 非命令行用户零配置导入**
-1. 前往 [Latest Releases](https://github.com/YuanMouJun/yuanmou-ppt-skill/releases/latest) 下载 `yuanmou-ppt-skill.zip`。
-2. 打开腾讯 WorkBuddy → 左侧「专家 · 技能 · 连接器」→「上传技能」→ 拖入 `.zip` 即用。
+<p align="center">
+  <img src="https://github.com/YuanMouJun/yuanmou-ppt-skill/releases/download/media-v2/case-arch-cover.jpg" width="49%" alt="Light and Concrete Cover">
+  <img src="https://github.com/YuanMouJun/yuanmou-ppt-skill/releases/download/media-v2/case-arch-pages.jpg" width="49%" alt="Light and Concrete Interior Slides">
+</p>
 
-**本地克隆多端同步**
-```bash
-git clone https://github.com/YuanMouJun/yuanmou-ppt-skill.git
-cd yuanmou-ppt-skill
-node scripts/install.mjs --target all
-node skills/yuanmou-ppt/scripts/deck_cli.mjs check-env
-```
+#### *Eye of Deep Space* — Seeing Light From 13 Billion Years Ago
+Pitch-black `#000000` scientific keynote with optical vector callouts pinned directly onto the hexagonal mirror array, `0.4–28 μm` infrared comparison, and a native spec table. 👉 [**Download real `.pptx` source**](https://github.com/YuanMouJun/yuanmou-ppt-skill/releases/download/media-v2/yuanmou-cosmos-keynote-sample.pptx)
 
-**推荐安装本地渲染器（开启 260 DPI 真机审图与左右对照 PDF）**
-未安装时引擎仍可零依赖完成构建与 15 项代码门禁（自动降级 `code-gates-only`），安装后解锁真机高清验收：
-```bash
-# macOS
-brew install --cask libreoffice && brew install poppler
-# Ubuntu / Debian
-sudo apt update && sudo apt install -y libreoffice poppler-utils
-# Windows
-winget install TheDocumentFoundation.LibreOffice
-```
-
-**后续版本升级（国内直连镜像 + SHA-256 逐文件校验）**
-```bash
-node <SKILL_DIR>/scripts/deck_cli.mjs update
-```
+<p align="center">
+  <img src="https://github.com/YuanMouJun/yuanmou-ppt-skill/releases/download/media-v2/case-cosmos-pages.jpg" width="96%" alt="Eye of Deep Space Keynote">
+</p>
 
 </details>
 
 ---
 
-## 为什么和常见 PPT 工具不一样
+## Quick Install
 
-| 对比维度 | 生图 / 截图流 PPT | HTML 转 PPT | 传统 `python-pptx` | **`yuanmou-ppt-skill`** |
-| :--- | :--- | :--- | :--- | :--- |
-| **原生可编辑性** | 整页死图，不可修改 | 导出后易错位散架 | 原生可编辑 | **100% 原生 OOXML，字/图/形/表全可改** |
-| **图表双击改 Excel** | 静态图 | 静态图或前端 Canvas | 配置繁琐、易乱码 | **零依赖内嵌 `.xlsx` 工作簿，双击弹 Excel** |
-| **旧 `.pptx` 无损改版** | 不支持 | 不支持 | 易炸母版与蒙版 | **五步原位手术 + 保蒙版换图 + 瘦身 97%** |
-| **复杂视觉 1:1 复刻** | 仅风格近似 | 依赖前端 CSS | 缺透明渐变与蒙版 | **`<a:alpha>` 玻璃叠层 + 干笔飞白 + X-Ray 校准** |
-| **依赖与体积** | 外部生图 API | 常需无头浏览器 | 50–400 MB 依赖 | **0 npm 依赖（仅 Node >=22.5），克隆 ~1.2 MB** |
-| **自动化质检兜底** | 靠肉眼 | 靠肉眼 | 无内置门禁 | **6 组 15 项自动代码门禁 + 真机对照 PDF** |
+```bash
+npx skills add YuanMouJun/yuanmou-ppt-skill
+```
+
+Requires only **Node.js `>= 22.5`** (**0 npm dependencies**, `~1.2 MB` clone). Built for Marketing/IMC/Pitch workflows out of the box, and seamlessly handles clean Executive, Consulting & B2B Reports via cross-domain analytical skeletons.
+
+<details>
+<summary><strong>More install options (ZIP drag-and-drop / local clone / LibreOffice visual QA / CLI reference)</strong></summary>
+
+- **Zero-CLI ZIP Import**: Download `yuanmou-ppt-skill.zip` from [Latest Releases](https://github.com/YuanMouJun/yuanmou-ppt-skill/releases/latest) and drag-and-drop into Claude, WorkBuddy, OpenClaw, Trae, or Qoder.
+- **Clone & Multi-Agent Sync**:
+  ```bash
+  git clone https://github.com/YuanMouJun/yuanmou-ppt-skill.git
+  cd yuanmou-ppt-skill
+  node scripts/install.mjs --target all
+  node skills/yuanmou-ppt/scripts/deck_cli.mjs check-env
+  ```
+- **Optional 260 DPI Visual Diff Renderer** (falls back cleanly to `code-gates-only` static OOXML gates when absent):
+  ```bash
+  # macOS
+  brew install --cask libreoffice && brew install poppler
+  # Ubuntu / Debian
+  sudo apt update && sudo apt install -y libreoffice poppler-utils
+  # Windows
+  winget install TheDocumentFoundation.LibreOffice
+  ```
+- **Incremental Self-Update (SHA-256 Verified)**:
+  ```bash
+  node <SKILL_DIR>/scripts/deck_cli.mjs update
+  ```
+
+</details>
 
 ---
 
-## 能力边界、安全与开源协议
+## Why Not HTML-to-PPT or Screenshot Slide Tools?
 
-- **诚实边界**：当前聚焦商业演示最高频的 95% 图表类型（柱形 / 条形 / 折线 / 面积 / 饼 / 环图 + 合并原生表）；极冷门的 3D 透视图、双轴组合图仍在持续补齐中。无 LibreOffice 的受限沙箱自动走静态门禁模式。
-- **本地优先 · 零遥测**：所有文档、文稿与 `.pptx` **100% 本地处理，绝不上传任何服务器**。全部只读外联端点与本地缓存路径已逐条公开于 **[`SECURITY.md`](./SECURITY.md)**。
-- **开源协议与体验库使用条款**：代码引擎与 Skill 定义采用 **[Apache License 2.0](./LICENSE)**，个人学习、企业汇报与商业项目均免费使用（二次分发请按协议保留 [`NOTICE`](./NOTICE) 署名）。云端公共体验库（`ppt-trial.resourcehub.dpdns.org`）中的版式索引与预览图受访问控制与**单 IP 每日 200 张交互选版限额**保护，仅限在正常制作 PPT 时按需交互选版，**严禁批量爬取、整库镜像、转售或通过脚本/代理绕过限流**。
+| Capability | Image / Screenshot AI PPT | HTML-to-PPTX Tools | Raw `python-pptx` | **`yuanmou-ppt-skill`** |
+| :--- | :--- | :--- | :--- | :--- |
+| **Native Editability** | Dead raster pixels | Fragile CSS export drift | Native editable | **100% native OOXML text, vectors, slots & tables** |
+| **Live Excel Charts** | Static PNG | Static PNG / Canvas | Manual CJK/locale setup | **Zero-dep embedded `.xlsx` (`en-US` & `zh-CN`)** |
+| **Cross-Lingual `ZH↔EN`** | Re-rolls random layout | Clips / overflows boxes | Manual coordinate math | **`extract-spec` + `0.85x` scale + `vert270` reflow** |
+| **1:1 Screenshot / PDF** | Loose style imitation | Web-DOM limited | Lacks alpha/brush masks | **2-Stage Compiler + `<a:alpha>` + side-by-side QA PDF (optional `--xray` overlay)** |
+| **Legacy `.pptx` Surgery** | Not supported | Not supported | Breaks complex masks | **Lossless in-place slot fill + 97% media slimming** |
+| **Footprint & QA** | External image APIs | Heavy headless browser | 50–400 MB dependencies | **0 npm deps (`~1.2 MB`) + 6-group / 15-gate QA** |
+
+---
+
+## 🎯 Challenge the Engine (1:1 Slide Replica & Cross-Lingual Test)
+
+Agency and brand teams work under strict client NDAs—so instead of asking you to share confidential client decks, we run an open **Public Slide Challenge**:
+
+- Have a **gnarly public slide screenshot** (Behance, Keynote, public industry report, creator seeding matrix) or a **tricky `ZH ↔ EN` brand slide** that breaks HTML-to-PPTX tools?
+- 👉 [**Submit a 1:1 Slide Replica / `ZH↔EN` Challenge**](https://github.com/YuanMouJun/yuanmou-ppt-skill/issues/new?template=slide-challenge.yml) ([template](./.github/ISSUE_TEMPLATE/slide-challenge.yml)) or [**Request a Marketing / Pitch Archetype**](https://github.com/YuanMouJun/yuanmou-ppt-skill/issues/new?template=archetype-request.yml) ([template](./.github/ISSUE_TEMPLATE/archetype-request.yml)). Solved challenges are compiled into verifiable `.pptx` files and posted back in the thread.
+
+---
+
+## Scope, Security & License
+
+- **Honest Scope**: Covers the 95% highest-frequency commercial charts (column, bar, line, area, pie, doughnut + row/column-merged native tables); 3D perspective charts and dual-axis combos are on the roadmap.
+- **Local-First & Zero Telemetry**: Your briefs, images, PDFs, and `.pptx` files **100% stay on your machine** and are never uploaded to any server. All optional read-only endpoints and local cache paths are documented in **[`SECURITY.md`](./SECURITY.md)**.
+- **License & Public Trial Library Terms**: Code engine and skill definitions are licensed under **[Apache License 2.0](./LICENSE)** (retain [`NOTICE`](./NOTICE) on redistribution). The zero-login public layout trial index (`ppt-trial.resourcehub.dpdns.org`) is rate-limited to **200 interactive slide previews per IP per day** for normal deck creation—bulk scraping, full-index mirroring, reselling, or rate-limit circumvention is strictly prohibited.

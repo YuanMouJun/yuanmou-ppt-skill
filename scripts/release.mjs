@@ -31,6 +31,53 @@ function sha256Buffer(buf) {
   return createHash("sha256").update(buf).digest("hex");
 }
 
+function splitBilingualHighlights(rawHighlights) {
+  const trimmed = String(rawHighlights || "").trim();
+  if (!trimmed) {
+    return {
+      en: "Engine, layout fidelity, and cross-lingual workflow improvements.",
+      zh: "引擎能力、版式还原精度与跨语言工作流升级。",
+    };
+  }
+  if (trimmed.includes(" | ")) {
+    const [enPart, ...zhRest] = trimmed.split(" | ");
+    return {
+      en: enPart.trim() || trimmed,
+      zh: zhRest.join(" | ").trim() || enPart.trim(),
+    };
+  }
+  return { en: trimmed, zh: trimmed };
+}
+
+function buildReleaseTitle(tag, rawHighlights) {
+  const { en } = splitBilingualHighlights(rawHighlights);
+  const headline = en.length > 96 ? `${en.slice(0, 93).trimEnd()}...` : en;
+  return `${tag} — ${headline}`;
+}
+
+function buildReleaseNotes(targetVersion, rawHighlights) {
+  const { en, zh } = splitBilingualHighlights(rawHighlights);
+  return [
+    `## What's New in v${targetVersion}`,
+    "",
+    `- ${en}`,
+    "",
+    "### Quick Install & Bundle Assets",
+    "- **CLI (Claude Code / Cursor / Codex / Antigravity / OpenClaw)**: `npx skills add YuanMouJun/yuanmou-ppt-skill`",
+    "- **`yuanmou-ppt-skill.zip`**: Self-contained universal skill bundle (drag-and-drop install + SHA-256 verified incremental self-update).",
+    "",
+    "---",
+    "",
+    `## v${targetVersion} 更新内容（简体中文）`,
+    "",
+    `- ${zh}`,
+    "",
+    "### 安装与附件说明",
+    "- **命令行一键安装**：`npx skills add YuanMouJun/yuanmou-ppt-skill`",
+    "- **`yuanmou-ppt-skill.zip`**：全端自包含技能包（支持 WorkBuddy / Trae / Qoder / Claude 本地拖入安装与国内直连 SHA-256 增量更新）。",
+  ].join("\n");
+}
+
 function runChecked(cmd, args, opts = {}) {
   const res = spawnSync(cmd, args, {
     cwd: REPO_ROOT,
@@ -343,9 +390,7 @@ async function main() {
     }
     runChecked("git", ["push", "origin", "main"], { env: { ...process.env, YUANMOU_SKIP_PREPUSH: "1" } });
 
-    const releaseNotes =
-      values.notes ||
-      `## v${targetVersion} 更新内容\n\n- ${pkg.latestHighlights || "常规功能与稳定性升级"}\n\n### 附件说明\n- \`yuanmou-ppt-skill.zip\`：全端自包含技能包（支持拖入安装与国内直连增量更新）`;
+    const releaseNotes = values.notes || buildReleaseNotes(targetVersion, pkg.latestHighlights);
 
     const existingRel = spawnSync("gh", ["release", "view", tag, "--repo", "YuanMouJun/yuanmou-ppt-skill"], {
       cwd: REPO_ROOT,
@@ -372,7 +417,7 @@ async function main() {
         "--target",
         "main",
         "--title",
-        `${tag} — ${pkg.latestHighlights || "Release"}`,
+        buildReleaseTitle(tag, pkg.latestHighlights),
         "--notes",
         releaseNotes,
         "--latest",

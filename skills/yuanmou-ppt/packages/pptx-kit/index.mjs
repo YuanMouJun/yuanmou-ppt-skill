@@ -19,12 +19,13 @@ export {
   h,
 } from "./src/compose.mjs";
 export { fr, fixed, TableElement } from "./src/tables.mjs";
-export { ChartElement, buildChartWorkbookBuffer } from "./src/charts.mjs";
+export { ChartElement, buildChartWorkbookBuffer, resolveChartLocale } from "./src/charts.mjs";
 export {
   ImportedPresentation,
   ImportedSlide,
   PLACEHOLDER_TEXT_PATTERNS,
   isPlaceholderText,
+  patchRPrDualScriptFonts,
   inspectTemplateDeck,
   validateTemplatePlan,
   prepareStarterDeck,
@@ -32,10 +33,17 @@ export {
   assembleDeck,
   auditMasterSlotIntegrity,
 } from "./src/deck-surgery.mjs";
+export { extractDesignSpec } from "./src/spec-extractor.mjs";
 export {
   makeBulletList,
   makeNativeBulletParagraphs,
   DEFAULT_FONT_FAMILY,
+  DEFAULT_LATIN_FONT,
+  DEFAULT_EA_FONT,
+  isLatinOnlyFont,
+  resolveFontPair,
+  normalizeLangTag,
+  resolveProofingLang,
 } from "./src/richtext.mjs";
 export {
   pxToEmu,

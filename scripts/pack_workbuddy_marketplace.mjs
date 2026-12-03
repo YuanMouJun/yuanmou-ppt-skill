@@ -18,108 +18,104 @@ const REPO_ROOT = path.resolve(__dirname, "..");
 
 const WORKBUDDY_SKILL_MD = `---
 name: yuanmou-ppt
-display_name: 渊眸商业PPT
-display_name_en: Yuanmou Business PPT
-description: 告别熬夜排版！一句话生成可编辑商业PPT，内置1.5万+免登录免费4-5星商业版式参考库（支持可视化选版与断网离线降级）、截图/PDF两阶段1:1矢量复刻、既有PPTX无损改版与内嵌.xlsx真图表
-description_zh: 告别熬夜排版！一句话生成可编辑商业PPT，内置15,000+页免登录免费4-5星商业版式预览参考库（只读下载公开版式索引与缩略图、零上传用户文件，断网或受限沙箱自动降级纯离线高定语法卡）；支持咨询级大纲策划与可视化选版看板、截图或PDF两阶段硬解耦1:1矢量复刻、既有.pptx母本无损改版、演讲者备注原生写入，以及双击可改数的内嵌.xlsx电子表格真图表与6大门禁组全链路自动质检。
-description_en: Say goodbye to late-night formatting! Generate editable business PPTX decks from a single sentence with a built-in zero-login free 15,000+ 4-5 star commercial layout reference library (read-only public thumbnails, zero user data upload, automatic offline fallback), two-stage 1:1 vector redraw from screenshots or PDFs, lossless .pptx template editing, and .xlsx-backed editable charts with 6 full-pipeline static gate groups.
+display_name: 渊眸商业与营销提案PPT
+display_name_en: Yuanmou Marketing & Business PPT
+description: 面向广告营销策划、品牌传播、新品发布与商业汇报的全能可编辑PPT技能！内置1.3万+免登录免费4-5星商业与营销版式参考库（可视化选版与离线降级）、中英跨语言同风格重构（ZH↔EN）、截图/PDF两阶段1:1矢量复刻、既有PPTX无损改版与内嵌.xlsx真图表
+description_zh: 专为广告营销策划（IMC整合营销/品牌策略/新品发布/种草投流/Agency比稿提案）与职场商业汇报打造！内置13,000+页免登录免费4-5星商业与营销版式参考库（只读下载公开版式索引与缩略图、零上传用户文件，断网自动降级纯离线高定语法卡）；支持一句话策划大纲与可视化选版看板、提取中文PPT设计规范生成风格一致的英文PPT（ZH↔EN跨语言重构）、截图或PDF两阶段硬解耦1:1矢量复刻、既有.pptx母本无损合页改版、演讲者备注原生写入，以及双击可改数的内嵌.xlsx电子表格真图表与6大门禁组全链路自动质检。
+description_en: Editable PPTX generator, 1:1 screenshot/PDF layout compiler, and cross-lingual (ZH-EN) deck adaptation skill built for marketing campaigns, brand strategy, product launches, agency pitch decks, and business presentations. Includes a zero-login free 13,000+ 4-5 star commercial layout library (read-only public thumbnails, zero user data upload, offline fallback), two-stage 1:1 vector redraw, lossless .pptx editing, native speaker notes, and .xlsx-backed editable charts verified by 6 static QA gate groups.
 version: 0.1.2
 author: "渊眸策略"
 examples_zh:
-  - "帮我根据这份产品方案文稿，先从免费商业版式库选版，再策划并生成一套 6 页可编辑商业汇报 PPT，包含原生柱状图与对比表格"
+  - "帮我策划一套新品上市整合营销传播（IMC）比稿提案 PPT，先从免费商业版式库出选版看板，再生成含可编辑真图表的 .pptx"
+  - "提取这份中文品牌方案 template_zh.pptx 的配色、字阶与版式规范，填入英文内容生成一套风格一致的海外发布英文 .pptx"
   - "把我上传的这张参考排版截图 1:1 复刻成 PPTX 原生可编辑形状，并替换成我的季度复盘数据"
-  - "保留这份公司既有 .pptx 模板的母版样式与图片蒙版，把第 2 页和第 5 页原位更新成最新业务内容"
 examples_en:
-  - "Select layouts from the free commercial layout library and create a 6-slide editable business presentation (.pptx) from this brief with native .xlsx-backed bar charts and tables"
-  - "Redraw this reference slide screenshot into native editable PPTX shapes and replace the copy with my quarterly metrics"
-  - "Update slides 2 and 5 of this existing .pptx template in place while preserving master styles and image masks"
+  - "Plan a 6-slide product launch & IMC pitch deck (.pptx) using the 13,000+ commercial layout library with native .xlsx-backed charts and tables"
+  - "Extract design specs from this Chinese brand deck (.pptx) and generate a style-consistent English pitch deck without text overflow"
+  - "Redraw this reference slide screenshot 1:1 into native editable PPTX vectors and swap in my campaign metrics"
 ---
 
-# 渊眸可编辑 PPT 生成与复刻引擎（\`@yuanmou/pptx-kit\`）
+# 渊眸商业与营销提案可编辑 PPT 引擎（\`@yuanmou/pptx-kit\`）
 
-> 下文 \`<SKILL_DIR>\` 指本 \`SKILL.md\` 所在目录。一律通过 \`<SKILL_DIR>/scripts/{deck_cli,provider_cli,kit}.mjs\` 调用，**严禁修改技能目录本体脚本**。
->
-> **联网与数据安全边界声明**：本技能所有 PPT 构建、改版与质检均在本地零依赖原生 OOXML 引擎完成，**严禁且不会上传任何用户本地文件、文稿或对话内容**。仅在「从零生成整套 PPT」需要商业版式选版时，按需**只读**请求公开免费版式参考库 \`https://ppt-trial.resourcehub.dpdns.org\`（免登录、15,000+ 精选 4–5 星商业版式索引与预览缩略图，单 IP 200 张/24 小时防滥用限额）；若处于受限沙箱断网环境或设置 \`YUANMOU_OFFLINE=1\`，自动无损降级为纯本地离线高定语法卡模式。基础运行仅需 **Node.js \`>=22.5\`**，真机视觉渲染可选 **LibreOffice (\`soffice\`) + Poppler (\`pdftoppm\` 或 \`pypdfium2\`)**。
+> **核心工程契约**：
+> - **100% 原生可编辑 OOXML**：所有文字、矢量图形、蒙版图片、原生表格、演讲者备注（\`slide.setNotes()\`）与内嵌 \`.xlsx\` 工作簿真图表一律通过 \`<SKILL_DIR>/scripts/{deck_cli,provider_cli,kit}.mjs\` 原生生成（**严禁修改技能目录本体脚本**，严禁用 HTML 网页截图或整页扁平死图冒充可编辑幻灯片）。
+> - **分路由视觉与中英零串语防线**：模板改版、参考图复刻与跨语言重构严格 **1:1 保留 \`L3\` 结构几何与有效 \`decor:*\` 装饰层**（彻底清除 \`L1\` 异源水印/旧 Logo）；从零策划时，营销比稿/品牌发布匹配高表现力主视觉与传播矩阵，严肃经营/科研汇报启用 \`crossDomain: true\` 通用分析骨架（绝不无故强加未要求的水墨笔刷/印章）。输出文案、备注与阶段一中性占位符严格匹配用户目标语种，并配置中西文双字体槽（\`{ latinFont: "Calibri", eaFont: "Microsoft YaHei" }\`）。
+> - **联网与数据安全边界声明**：所有 PPT 构建、改版、规范提取与质检 **100% 在本地零依赖完成，严禁且不会上传任何用户本地文件、文稿或对话内容**。仅在需要商业版式选版时按需**只读**请求公开免费版式参考库 \`https://ppt-trial.resourcehub.dpdns.org\`（免登录、13,000+ 精选 4–5 星商业与营销版式索引与缩略图，单 IP 200 张/24 小时防滥用限额）；断网或设置 \`YUANMOU_OFFLINE=1\` 时自动无损降级纯离线高定语法卡（\`@references/offline-layout-patterns.md\`）。基础运行仅需 **Node.js \`>=22.5\`**。
 
 ## 0. 任务分流路由（先定路线再动手）
 
 | 用户需求 | 唯一正确路线 |
 | :--- | :--- |
-| **只要 Markdown（\`.md\`）/ 纯文本逐页大纲与要点**（未要求生成 \`.pptx\`） | 直接按咨询结构（MECE / 结论前置）与第 4 节去 AI 腔规范写出最终 \`.md\` 到用户目标目录（如 \`./output/\`），**不启动 \`.pptx\` 构建与渲染** |
-| **既有 \`.pptx\` 母本原位改版** | 走 **通道 A**（\`inspectTemplateDeck → prepareStarterDeck → 原位换字换图 → auditTemplateFidelity\`），严禁新建空白页重画 |
-| **已给参考图 / 截图 / PDF 1:1 复刻** | 直接走 **通道 B（原生矢量与水墨蒙版复刻）** |
-| **一句话主题 / 纯文稿生成整套 \`.pptx\`**（若同时要 \`.md\` 则先落盘 \`.md\`） | **默认走第 2 节策划 → 调用内置 15,000+ 免登录免费版式库跑 \`batch-search --out ./work/selection_board.html\` 出选版看板确认（明确要求跳过选版直出时用 \`--auto-pick\`）→ 通道 B 复刻重绘**；仅在 \`YUANMOU_OFFLINE=1\`、受限沙箱断网或用户显式要求纯离线盲画时，降级使用离线高定语法卡（\`@references/offline-layout-patterns.md\`） |
+| **只要 Markdown（\`.md\`）/ 纯文本逐页大纲与要点**（未要求生成 \`.pptx\`） | 直接按咨询与营销提案逻辑（MECE / 结论前置）与第 4 节去 AI 腔规范写出最终 \`.md\` 到目标目录（如 \`./output/\`），**不启动 \`.pptx\` 构建与渲染** |
+| **既有 \`.pptx\` 母本原位改版（或局部保留原页 + 其余页重排）** | 全套原位改版走 **通道 A**（\`inspectTemplateDeck → prepareStarterDeck → 原位换字换图 → auditTemplateFidelity\`）；**局部保留原页（如保留原封面/封底，重排中间页）必须用 \`assembleDeck()\` 无损合页**，严禁凭记忆重画原页 |
+| **跨语言 PPT 规范提取与同风格重构（\`ZH ↔ EN\`）** | 走 **通道 C**：先跑 \`deck_cli.mjs extract-spec --source ./zh.pptx --target-lang en --out ./work/design_spec.json\` 提取色板、字阶、每槽词数上限与图片审计；同版中译英在阶段一调用 \`prepareStarterDeck(..., { targetLang: "en", latinFont: "Calibri" })\`（或 \`pdf-to-master --target-lang en\`）前置完成字阶微缩与 \`eaVert → vert270\` 侧脊重流后再填词；新主题跨语言迁移则复用 \`design_spec.json\` + \`assembleDeck()\` 生成同风格英文提案 |
+| **复用整套成熟模板**（如“找一套完整发布会/提案模板直接套用”） | 先跑 **\`search-decks\`** 毫秒级查整套目录 → **\`deck-outline --fetch-previews\`** 按页看图确认；若公开脱敏库返回 \`supported: false\` 或无匹配整套，如实说明并转单页同构 \`batch-search\`，严禁偷换品类硬塞 |
+| **已给参考图 / 截图 / PDF 1:1 复刻** | 跳过选版海选，严格走 **通道 B · 两阶段硬解耦流水线（Phase 1 纯骨架母版 + 左右对照验收 → Phase 2 锁死母版原位填槽）** |
+| **一句话主题 / 纯文稿生成整套 \`.pptx\`**（若同时要 \`.md\` 则先落盘 \`.md\`） | **默认走第 2 节策划 → 调用内置 13,000+ 免登录免费版式库跑 \`batch-search --out ./work/selection_board.html\` 出选版看板（带左侧原文/原图对照）确认 → 缺图先问图源 → 通道 B 重绘**；仅用户显式要求跳过选版时用 \`--auto-pick\`；仅断网 / \`YUANMOU_OFFLINE=1\` / 用户不用模板时降级 \`@references/offline-layout-patterns.md\` |
 
 ## 1. 核心工程铁律
 
-1. **纯原生 OOXML（禁止简化或贴图）**：所有 \`.pptx\` 构建、改版、表格与图表均调用 \`<SKILL_DIR>/scripts/kit.mjs\`；严禁 \`python-pptx\`，严禁简化省略结构，严禁用整页贴图冒充表格、流程图或可编辑重绘。图表必须内嵌 \`.xlsx\` 工作簿支持双击改数。
-2. **小节点单框合一 vs 大装饰框内独立定位**：按钮、标签或单段卡片必须在同一 \`<p:sp>\` 上直设 \`fill / line / text / textStyle\`（富文本 \`runs\` 支持 \`{ text, bold, fontSize, color }\` 平层写法）；**跨区域的 \`fill: "none"\` 大尺寸装饰外框或多分区底板，内部不同方位的元素（如左上引子与正中巨幅标题）应按真实坐标独立放置**，勿强塞同一文本框导致上半截空洞；表格文字直写单元格；项目符号用 \`makeBulletList()\`；禁 Emoji/方括号冒充图标与表单 UI；禁 4+ 连续空格定位；窄标签留足 5% 宽度余量。
-3. **只读保护、重做隔离与「先落盘、再精修」**：要求源文件不动时严格只读（可用 \`verify --readonly-source\` 校验 SHA-256）；重做或换风格时严禁跨旧目录偷拿废弃配图；构建脚本用 \`await deck.save("./work/candidate.pptx")\` 写出候选包并由 \`deck_cli.mjs verify --final ./output/final.pptx\` 单次完成门禁与发布，再做 1～2 轮视觉微调覆盖更新。
-4. **真机渲染自检与无依赖优雅降级**：所有 \`.pptx\` 成稿必须跑 \`deck_cli.mjs verify\`。本机具备 LibreOffice + Poppler（或 \`pypdfium2\`）时强制真机渲染并看图精修；**若缺渲染依赖，严禁私自上网下载安装包/字体，严禁修改技能脚本，严禁用自绘近似图冒充真机渲染**——\`verify\` 自动完成 **6 大门禁组 · 全链路自动代码校验**并原子发布 \`--final\`（返回 \`verificationMode: "code-gates-only"\` 与 \`visualVerified: false\`），桌面端提示安装复验，受限沙箱在交付说明首行如实注明未执行真机渲染。
+1. **纯原生 OOXML（禁止简化或贴图）**：所有 \`.pptx\` 构建、改版、表格、演讲者备注（\`Presentation\` 与 \`ImportedSlide\` 均原生支持 \`slide.setNotes()\`）与图表均调用 \`<SKILL_DIR>/scripts/kit.mjs\`；图表必须内嵌 \`.xlsx\` 工作簿支持双击改数（英文稿自动生成 \`Category / Series\` 表头）。
+2. **小节点单框合一 vs 大装饰框内独立定位**：按钮、标签或单段卡片必须在同一 \`<p:sp>\` 上直设 \`fill / line / text / textStyle\`（\`runs\` 支持 \`{ text, bold, fontSize, color }\` 平层写法）；图文绘制顺序遵守「底卡 → 图片 → 前景字/页眉页脚」防遮挡；**大尺寸 \`fill: "none"\` 装饰外框内不同方位元素按真实坐标独立放置**；表格文字直写单元格；列表用 \`makeBulletList()\`（直接返回段落数组 \`[...]\`）；禁 Emoji/方括号冒充图标与表单 UI；窄图形（菱形/圆形/胶囊）短词防断词腰斩（\`narrow_shape_orphan_wrap\` / \`narrow_shape_word_clip\`）。
+3. **只读保护、中间产物隔离与历史版本自动归档**：要求原稿不动时严格只读（\`verify --readonly-source\`）；中间脚本与候选包一律放 \`./work/\`，由 \`deck_cli.mjs verify --final ./output/final.pptx --pdf ./output/compare.pdf\` 原子落盘并自动将旧版归档至 \`<输出目录>/history/\`。
+4. **真机渲染自检与无依赖优雅降级**：所有成稿必跑 \`deck_cli.mjs verify\`。本机具备渲染工具时强制看 \`compare_batch_*.jpg\` 返工精修；缺渲染依赖时自动完成 **6 大门禁组 · 全链路静态校验**并返回 \`verificationMode: "code-gates-only"\`（交付首行如实说明验证范围，严禁私自下软件或伪造预览图）。
 
-## 2. 内容策划与免登录 15,000+ 版式选版
+## 2. 营销/商业策划与免登录 13,000+ 版式选版
 
-1. **一句话主题从零策划**：无现成文稿时，按 MECE 与金字塔原理拆出结论前置的逐页大纲、核心论点、正文文案、配图与图表建议（严禁编造真实客户战绩，示意数据明确标注口径）。
-2. **默认调用内置免费版式库选版（严禁擅自跳过）**：查阅 \`@references/selection-rules.md\`，默认跑 \`node <SKILL_DIR>/scripts/provider_cli.mjs batch-search --plan ./pages.json --out ./work/selection_board.html\` 从内置 15,000+ 免登录 4–5 星商业版式库中按主题、结构同构与图表意图精准选版并生成可视化选版看板（仅给大纲且不确定图数时省略 \`targetImages\` 放飞选版；用户明确要求跳过选版直出时才用 \`--auto-pick\`）；若本机配置自有本地模板目录（\`YUANMOU_LOCAL_DIR\`），则自动优先检索本地库。
-3. **先定文案策略与离线兜底**：区分 \`distill\`（提案/发布/述职：版式优先随版精炼）与 \`preserve\`（执行手册/消融表/标书：硬信息保真，超载拆页）；**仅当 \`YUANMOU_OFFLINE=1\`、沙箱断网或用户要求纯离线盲画时**，才改按 \`@references/offline-layout-patterns.md\` 8 大高定排版语法卡弹性构图。
+1. **策略定调与正交枚举检索**：无现成文稿时按 MECE 与结论前置拆出逐页大纲。先定 \`deliveryMode\`、解耦 \`coverTone\` 与 \`bodyTone\`、区分 \`copyPolicy\`（\`distill\` 提案随版精炼 vs \`preserve\` 执行表/消融表保真拆页）。优先传英文 \`ortho_v3\` 标准结构枚举（\`archetype\`、\`capacityTier\`、\`tone\`、\`hasChart\`、\`hasTable\`，详查 \`@references/selection-rules.md\`，同时兼容中英文 \`--purpose\` 与 \`--keywords\`）。营销种草/画册可设 \`crossDomain: false\` 或 \`allowSceneSpecific: true\`；B2B/高管/科研设 \`crossDomain: true\`。
+2. **交互选版看板（必传左侧原文/原图对照）**：跑 \`node "<SKILL_DIR>/scripts/provider_cli.mjs" batch-search --plan ./pages.json --out ./work/selection_board.html --limit 3\`（原稿为 PPT/PDF 必传 \`sourceImagePath\`，纯文档/大纲必传 \`sourceMarkdown\` 或 \`sourceMarkdownFile\`；大纲未定图数时省略 \`targetImages\` 放飞选版）。确认版式后若缺图，**必须先询问用户图源（本地实拍 / 明示示意的 AI 图 / 指定图库 / 留 \`makeNeutralPlaceholderPng()\` 显眼占位 \`<p:pic>\`）**，严禁盲爬或擅自偷换。
 
-## 3. 双制作通道
+## 3. 三大执行通道（原位改版 · 两阶段 1:1 复刻 · 跨语言重构）
 
-### 通道 A：既有 \`.pptx\` 母本原位无损改版
-\`inspectTemplateDeck\` 提取锚点 → 编写模板框位映射并过 \`validateTemplatePlan\` → \`prepareStarterDeck\` 无损抽页并清理冗余媒体 → \`.text.set()\` / \`.text.replace()\` 保样式换字、\`.replace({ path, fit: "cover" })\` 保蒙版换图、原生表图注入 → \`auditTemplateFidelity\` 保真稽查。
+- **通道 A（既有 \`.pptx\` 无损改版与 \`assembleDeck\` 跨包合页）**：\`inspectTemplateDeck\` → \`validateTemplatePlan\` → \`prepareStarterDeck\` → \`.text.set()\` / \`.replace({ path, fit: "cover" })\` / \`.recolor()\` / \`.setNotes()\` → \`auditTemplateFidelity\`。
+- **通道 B（两阶段硬解耦 1:1 复刻，严禁合并直出）**：
+  - **Phase 1 纯骨架母版与验收**：PDF 优先跑 \`deck_cli.mjs pdf-to-master --pdf ./template.pdf [--target-lang en|zh] --out ./work/phase1\`（位图 PDF 自动退回 \`inspect-ref\` 标尺测角路线）；可替换槽统一命名 \`slot:*\` 并填目标语种纯中性占位词，装饰层命名 \`decor:*\`，旋转子元素用 \`placeInRotatedFrame()\`（\`+deg\` 顺时针右倾 \`\\\`，\`-deg\` 逆时针左倾 \`/\`）；跑 \`deck_cli.mjs verify-master\` 签发 \`master_verified.json\` 并审阅左右二联图。
+  - **Phase 2 锁死母版原位填槽**：用 \`assembleDeck()\` 克隆已验收母版，仅通过 \`slide.getSlot("slot:...")\` 原位填字（按槽位容量双向精炼/补齐要点）、换图、换色与写备注；终检传 \`--master\` 强制核验 SHA-256 与 \`auditMasterSlotIntegrity\`。
+- **通道 C（\`ZH ↔ EN\` 跨语言规范提取与同风格生成）**：跑 \`deck_cli.mjs extract-spec --source ./zh.pptx --target-lang en --out ./work/design_spec.json\`；同版中译英在阶段一通过 \`prepareStarterDeck(..., { targetLang: "en", latinFont: "Calibri" })\` 自动完成字号 \`0.85x\` 微缩、行距收紧与中式竖排 \`eaVert → vert270\` 侧脊重流，按 \`slotContracts[].maxWordsEn\` 控词，并根据 \`imageAudit[]\` 提示用户处理含中文花字/国内界面截图的 \`<p:pic>\` 位图。
 
-### 通道 B：从零生成 / 参考图与 PDF 两阶段 1:1 复刻
-凡基于参考图、截图或 PDF 复刻版式，**必须拆分为两阶段执行（Phase 1 纯骨架母版 + 左右对照验收 → Phase 2 基于锁死母版原位填槽），严禁合并直出**：
-- **Phase 1 纯骨架母版与左右对照验收**：PDF 参考优先调用 \`deck_cli.mjs pdf-to-master\`，矢量/混合 PDF 直接编译带中性占位图与 \`slot:*\`/\`decor:*\` 的 \`masters.pptx\`，纯光栅 PDF 自动导出 \`master_refs/\` 退回位图路线（先跑 \`inspect-ref\` 实测 100px 网格与倾角，再精绘纯骨架母版）；随后跑 \`deck_cli.mjs verify-master\` 签发 \`master_verified.json\` 并审阅高清左右二联图（\`compare_batch_*.jpg\`）；
-- **Phase 2 锁死母版原位填槽**：用 \`assembleDeck()\` 克隆已验收母版（及需原 XML 保留的原始页），仅在 \`slot:*\` 槽位内执行 \`.text.set()\` / \`.replace({ path, fit: "cover" })\` / \`.recolor()\`；只要已选定参考版式即默认「随槽配文」（超载精简、过短且不编造数据时克制扩写补齐要点，严禁改坏母版），缺图时已有真图优先填主槽、余槽保留 \`makeNeutralPlaceholderPng()\` 显眼占位 \`<p:pic>\` 方便右键一键换图，终检传 \`--master\` 自动核验 SHA-256 签收与槽位几何不变性；
-- **视觉原语速查**：全出血底图配半透明暗罩（\`fill: { color: "#0B1120", opacity: 0.55 }\`）+ 顶层 \`fill: "none"\` 线框，禁 100% 实心块盖死底图；菱形/斜切/水墨蒙版调用 \`images.add({ geometry: "diamond" | svgPath, rotation })\`、\`applyAlphaMaskToImage\` 与 \`createBrushPng\`；旋转父框内子组件用 \`placeInRotatedFrame()\` 精算。
-- **特殊授权改版**：**仅调色**沿用原有几何/素材/文案，改白底时逐个映射渐变色标保层次；**横竖重排**保持文字正常阅读方向，禁整图旋转。
+## 4. 文案保真与中英双语去 AI 腔规范
 
-## 4. 文案保真与去 AI 腔规范
-
-- 严禁编造数据、严禁把策略建议/目标/示意数字写成已实现成果，保留原稿指标名称、数值与统计周期；缺量化成果时仅呈现已有执行产出与定性成果，**待补数据放交付说明，严禁把 \`[待补充]\` / \`TBD\` 写进页内**。
-- 禁用空洞套词（\`不是X而是Y\`、\`深度赋能\`、\`核心抓手\`、\`生态闭环\`、\`打出组合拳\`、\`底层逻辑重构\`、\`开启新篇章\`）、单段滥用 \`——\` 与行内假圆点 \`A • B • C\`。
-- 内容页主标题结论前置；**正文与表格 \`>=12pt\`**（\`<9pt\` 触发门禁 \`fail\`，\`9–11.9pt\` 触发 \`warn\`），挤不下先精简废话，不强缩字号。
+- 严禁编造数据或把目标写成实绩；**待补数据放交付说明，严禁把 \`[待补充]\` / \`TBD\` / \`Lorem ipsum\` 写进页内**。
+- 禁用空洞套词（中文：\`不是…而是…\`、\`深度赋能\`、\`全面赋能\`、\`双向赋能\`、\`生态闭环\`、\`闭环生态\`、\`核心抓手\`、\`打出组合拳\`、\`底层逻辑重构\`、\`开启新篇章\`、\`重塑新格局\`；英文：\`not just X, but also Y\` 等）、单段重复 \`——\` 与假圆点 \`A • B • C\`。正文与表格 \`>=12pt\`。
 
 ## 5. 一条龙终检与双模式验收
 
-交付前执行 1 条命令跑完 **6 大门禁组 · 全链路自动代码校验**（含 \`--master\` 阶段一签收与槽位几何不变性审计，异常项自动报出明确错误码）并原子发布 \`--final\`；有渲染依赖时自动执行真机渲染并输出高清 \`compare_batch_*.jpg\` 与多页对照 PDF（\`qa_compare.pdf\`），无渲染依赖时自动走 \`code-gates-only\` 离线降级：
-
 \`\`\`bash
-# 若构建脚本已直接 finalizeDeck 输出到 ./output/final.pptx，可直接校验该文件；若先写 ./work/candidate.pptx 则加 --final ./output/final.pptx
-node <SKILL_DIR>/scripts/deck_cli.mjs verify --pptx ./output/final.pptx \\
+node "<SKILL_DIR>/scripts/deck_cli.mjs" extract-spec --source ./zh_brand.pptx --target-lang en --out ./work/design_spec.json
+node "<SKILL_DIR>/scripts/deck_cli.mjs" verify --pptx ./work/candidate.pptx --final ./output/final.pptx \\
   --out ./work/qa --pdf ./output/qa_compare.pdf --anti-slop fail
 \`\`\`
 
-1. 当 \`visualVerified: true\` 时，分批审阅 \`compare_batch_*.jpg\`（每轮最多读 2 张 = 8 页，重点核对 \`lowestPages\` 的标题占框比、对角构图重心、时间轴垂直刻度线、印章虚实与气泡倾角），结构失真必返工并覆盖更新 \`./output/final.pptx\`；
-2. 当 \`visualVerified: false\`（\`verificationMode: "code-gates-only"\`）时，直接交付已过 6 大门禁组全链路静态校验的 \`.pptx\`，并在交付说明首行如实标注验证范围与缺失依赖，严禁谎称已真机渲染或谎称 12pt 全部合规（须核对 \`warnings\`）。
+1. \`visualVerified: true\` 时分批审阅 \`compare_batch_*.jpg\`（每轮最多读 2 张 = 8 页，核对倾角、Z 序遮挡、前后数字一致性与窄框断词），失真项返工重验（旧版自动归档 \`history/\`）；
+2. \`visualVerified: false\`（\`code-gates-only\`）时在交付首行如实标注验证范围与 \`warnings\`。
 
-## 6. \`@yuanmou/pptx-kit\` API 速查（坐标 \`px\` 1280×720 · \`fontSize\` 数值默认 \`pt\`）
-
-> 单位约定：\`position / width / height / borderRadius / insets\` 用 \`px\`；**\`fontSize\` 数值默认 \`pt\`**（\`fontSize: 14\` 即 \`14pt\`，显式 \`"24px"\` 才折算 \`18pt\`）。Windows/macOS/Linux 通用跨平台导入请使用 \`pathToFileURL\`：
+## 6. \`@yuanmou/pptx-kit\` API 速查（坐标 \`px\` 1280×720 · \`fontSize\` 默认 \`pt\`）
 
 \`\`\`js
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 const {
-  Presentation, finalizeDeck, makeBulletList, makeNeutralPlaceholderPng, fr, fixed,
-  buildRoundedTrapezoidPath, buildPolylineStrokeCommands,
+  Presentation, assembleDeck, extractDesignSpec, prepareStarterDeck,
+  finalizeDeck, makeBulletList, makeNeutralPlaceholderPng, fr, fixed,
+  placeInRotatedFrame, buildRoundedTrapezoidPath, buildPolylineStrokeCommands,
   createBrushPng, applyAlphaMaskToImage,
 } = await import(pathToFileURL(path.resolve("<SKILL_DIR>/scripts/kit.mjs")).href);
 
-const deck = Presentation.create({ title: "方案标题", defaultFont: "Microsoft YaHei" });
+const deck = Presentation.create({ title: "新品整合营销提案", latinFont: "Calibri", eaFont: "Microsoft YaHei", lang: "zh-CN" });
 const s = deck.slides.add({ background: "#FFFFFF" });
 s.shapes.add({
-  name: "卡片标题", geometry: "roundRect", borderRadius: 8,
-  position: { left: 64, top: 120, width: 320, height: 56 },
+  name: "slot:card_title", geometry: "roundRect", borderRadius: 8,
+  position: { left: 64, top: 120, width: 360, height: 56 },
   fill: "#0F3A7D", line: { fill: "#0F3A7D", width: 1 },
-  text: [{ runs: [{ text: "结论前置：", bold: true, fontSize: 16, color: "#FDE68A" }, { text: "主标题", fontSize: 16, color: "#FFFFFF" }] }],
+  text: [{ runs: [{ text: "核心结论：", bold: true, fontSize: 16, color: "#FDE68A" }, { text: "Q3 全域曝光提升 68%", fontSize: 16, color: "#FFFFFF" }] }],
   textStyle: { alignment: "center", verticalAlignment: "middle", insets: { left: 10, right: 10, top: 6, bottom: 6 } },
 });
-s.images.add({ path: "./shot.png", position: { left: 64, top: 200, width: 420, height: 280 }, fit: "cover", borderRadius: 8 });
-s.tables.add({ position: { left: 520, top: 200, width: 696, height: 280 }, columnTracks: [fixed(120), fr(1), fr(1)], values: [["维度","现状","目标"], ["转化率","2.1%","3.8%"]], totalRow: false });
+// 注意：createBrushPng / applyAlphaMaskToImage 仅用于参考图有机蒙版复刻或明确要求的创意主视觉，常规科技/商务页勿强加笔刷印章
+s.images.add({ name: "slot:hero_img", path: "./shot.png", position: { left: 64, top: 200, width: 420, height: 280 }, fit: "cover", borderRadius: 8 });
+s.tables.add({ position: { left: 520, top: 200, width: 696, height: 280 }, columnTracks: [fixed(120), fr(1), fr(1)], values: [["渠道","现状","目标"], ["达人种草","2.1%","3.8%"]], totalRow: false });
 s.charts.add("bar", { position: { left: 64, top: 200, width: 560, height: 340 }, title: "季度对比", categories: ["Q1","Q2","Q3"], series: [{ name: "曝光", values: [120, 185, 240], fill: "#0F3A7D" }] });
-await finalizeDeck({ deck, outputPath: "./output/final.pptx", antiSlop: "fail" }); // 也可 deck.toPptxBuffer() 或 await deck.save("./work/candidate.pptx")
+s.setNotes("【提案讲稿】先抛出全域 ROI 核心结论，再展开各波段投放配比。");
+await deck.save("./work/candidate.pptx"); // 配合 deck_cli.mjs verify --final ./output/final.pptx 完成终检与自动归档
 \`\`\`
 `;
 
@@ -223,8 +219,8 @@ async function main() {
           `}`
       )
       .replace(
-        '"Local & Zero-Login Public Trial Library (16,000+ Slides)"',
-        '"Local & Zero-Login Free Public Layout Library (15,000+ 4-5★ Slides)"'
+        /"Local & Zero-Login Public Trial Library \([0-9,]+\+ Slides\)"/,
+        '"Local & Zero-Login Free Public Layout Library (13,000+ 4-5★ Slides)"'
       );
     await fs.writeFile(lpPath, lpSrc, "utf8");
 

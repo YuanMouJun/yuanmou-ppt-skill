@@ -14,9 +14,202 @@ import {
   renderFillXml,
   renderLineXml,
 } from "./tokens.mjs";
-import { attrs, escapeXmlText } from "./xml.mjs";
+import { attrs, escapeXmlAttr, escapeXmlText } from "./xml.mjs";
 
 export const DEFAULT_FONT_FAMILY = "Microsoft YaHei";
+export const DEFAULT_LATIN_FONT = "Calibri";
+export const DEFAULT_EA_FONT = "Microsoft YaHei";
+
+const CJK_CHAR_RE = /[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]/;
+const LATIN_LETTER_RE = /[A-Za-z]/;
+
+const CJK_FONT_HINT_RE =
+  /[\u3400-\u9fff]|yahei|pingfang|heiti|songti|kaiti|fangsong|simhei|simsun|nsimsun|dengxian|harmonyos|alibaba|source\s*han|noto\s*(?:sans|serif)\s*(?:cjk|sc|tc|hk|jp|kr)|hiragino|meiryo|yu\s*gothic|malgun/i;
+
+const LATIN_ONLY_FONT_FAMILIES = new Set([
+  "calibri",
+  "calibri light",
+  "arial",
+  "arial narrow",
+  "arial black",
+  "aptos",
+  "aptos display",
+  "aptos narrow",
+  "segoe ui",
+  "segoe ui light",
+  "segoe ui semibold",
+  "inter",
+  "helvetica",
+  "helvetica neue",
+  "georgia",
+  "times new roman",
+  "times",
+  "verdana",
+  "tahoma",
+  "trebuchet ms",
+  "garamond",
+  "cambria",
+  "candara",
+  "corbel",
+  "franklin gothic",
+  "franklin gothic medium",
+  "century gothic",
+  "futura",
+  "gill sans",
+  "optima",
+  "palatino",
+  "palatino linotype",
+  "roboto",
+  "open sans",
+  "lato",
+  "montserrat",
+  "poppins",
+  "dm sans",
+  "plus jakarta sans",
+  "manrope",
+  "outfit",
+  "work sans",
+  "ibm plex sans",
+  "source sans pro",
+  "source sans 3",
+  "avenir",
+  "avenir next",
+  "sf pro",
+  "sf pro display",
+  "sf pro text",
+  "din",
+  "bahnschrift",
+  "consolas",
+  "courier new",
+  "menlo",
+  "monaco",
+  "sf mono",
+  "fira code",
+  "jetbrains mono",
+]);
+
+/**
+ * Returns true when `fontName` is a known Western/Latin-only typeface lacking full CJK glyph coverage.
+ */
+export function isLatinOnlyFont(fontName) {
+  if (!fontName || typeof fontName !== "string") return false;
+  const clean = fontName.trim();
+  if (!clean || clean.startsWith("+") || CJK_FONT_HINT_RE.test(clean)) return false;
+  const low = clean.toLowerCase().replace(/\s+/g, " ");
+  if (LATIN_ONLY_FONT_FAMILIES.has(low)) return true;
+  const base = low.replace(/\s+(?:light|thin|regular|medium|semibold|bold|black|heavy|italic|narrow|condensed|display|text)$/i, "");
+  return LATIN_ONLY_FONT_FAMILIES.has(base);
+}
+
+/**
+ * Resolves dual-script `<a:latin>`, `<a:ea>`, and `<a:cs>` typefaces with 100% backward compatibility:
+ * - Honors explicit `latinFont` / `eaFont` independently when supplied at run/shape/slide/presentation level.
+ * - When only a single `fontFamily` / `defaultFont` is supplied and it is a Latin-only font (e.g. `Calibri`, `Aptos`, `Inter`),
+ *   binds `<a:latin>` to that font and falls back `<a:ea>` to `Microsoft YaHei` (never letting CJK degrade to `SimSun`).
+ * - When the single font is CJK (`Microsoft YaHei`, `PingFang SC`, etc.), honors `defaultLatinFont` if provided at
+ *   theme/slide/deck level; otherwise preserves identical `<a:latin>` & `<a:ea>` bindings.
+ */
+export function resolveFontPair({
+  typeface,
+  fontFamily,
+  latinFont,
+  eaFont,
+  csFont,
+  defaultFont = DEFAULT_FONT_FAMILY,
+  defaultLatinFont,
+  defaultEaFont,
+} = {}) {
+  const safeDefault =
+    typeof defaultFont === "string" && defaultFont.trim() ? defaultFont.trim() : DEFAULT_FONT_FAMILY;
+  const explicitSingleRaw = typeface || fontFamily || "";
+  const explicitSingle =
+    typeof explicitSingleRaw === "string" ? explicitSingleRaw.trim() : "";
+  const hasPerItemSingle = Boolean(explicitSingle && explicitSingle !== safeDefault);
+
+  let latin;
+  let ea;
+
+  if (hasPerItemSingle) {
+    if (isLatinOnlyFont(explicitSingle)) {
+      latin = latinFont || explicitSingle;
+      ea = eaFont || defaultEaFont || (isLatinOnlyFont(safeDefault) ? DEFAULT_EA_FONT : safeDefault);
+    } else {
+      latin = latinFont || defaultLatinFont || explicitSingle;
+      ea = eaFont || explicitSingle;
+    }
+  } else if (isLatinOnlyFont(safeDefault)) {
+    latin = latinFont || defaultLatinFont || safeDefault;
+    ea = eaFont || defaultEaFont || DEFAULT_EA_FONT;
+  } else {
+    latin = latinFont || defaultLatinFont || safeDefault;
+    ea = eaFont || defaultEaFont || safeDefault;
+  }
+
+  const cs = csFont || latin;
+  return { latin, ea, cs };
+}
+
+/**
+ * Normalizes BCP-47 proofing tags used by OOXML (`en` -> `en-US`, `zh` -> `zh-CN`).
+ */
+export function normalizeLangTag(lang) {
+  if (!lang || typeof lang !== "string") return "";
+  const clean = lang.trim();
+  if (!clean) return "";
+  const low = clean.toLowerCase();
+  if (low === "en" || low === "en-us" || low === "en_us") return "en-US";
+  if (low === "en-gb" || low === "en_gb") return "en-GB";
+  if (low === "zh" || low === "zh-cn" || low === "zh_cn" || low === "zh-hans") return "zh-CN";
+  if (low === "zh-tw" || low === "zh_tw" || low === "zh-hant") return "zh-TW";
+  if (low === "zh-hk" || low === "zh_hk") return "zh-HK";
+  return clean;
+}
+
+/**
+ * Resolves OOXML proofing `lang` and `altLang`:
+ * 1) Explicit `explicitLang` on run/paragraph/shape wins.
+ * 2) Explicit presentation/slide `deckLang` wins next.
+ * 3) Otherwise infers `"en-US"` when text contains `[A-Za-z]` and zero CJK characters, else `"zh-CN"`.
+ */
+export function resolveProofingLang({
+  explicitLang,
+  deckLang,
+  runText = "",
+  contextText = "",
+} = {}) {
+  const normExplicit = normalizeLangTag(explicitLang);
+  if (normExplicit) {
+    return {
+      lang: normExplicit,
+      altLang: normExplicit.toLowerCase().startsWith("en") ? "zh-CN" : "en-US",
+    };
+  }
+  const normDeck = normalizeLangTag(deckLang);
+  if (normDeck) {
+    return {
+      lang: normDeck,
+      altLang: normDeck.toLowerCase().startsWith("en") ? "zh-CN" : "en-US",
+    };
+  }
+
+  const rStr = String(runText || "");
+  let resolved = "";
+  if (CJK_CHAR_RE.test(rStr)) {
+    resolved = "zh-CN";
+  } else if (LATIN_LETTER_RE.test(rStr)) {
+    resolved = "en-US";
+  } else {
+    const cStr = String(contextText || "");
+    if (CJK_CHAR_RE.test(cStr)) resolved = "zh-CN";
+    else if (LATIN_LETTER_RE.test(cStr)) resolved = "en-US";
+    else resolved = "zh-CN";
+  }
+
+  return {
+    lang: resolved,
+    altLang: resolved === "en-US" ? "zh-CN" : "en-US",
+  };
+}
 
 const ALIGN_MAP = Object.freeze({
   left: "l",
@@ -54,6 +247,9 @@ export function makeBulletList(items, options = {}) {
     bulletCharacter = options.bulletChar || "•",
     bulletColor,
     fontFamily,
+    latinFont,
+    eaFont,
+    lang,
     fontSize,
     color,
     bold,
@@ -62,6 +258,9 @@ export function makeBulletList(items, options = {}) {
 
   const paraStyle = {};
   if (fontFamily !== undefined) paraStyle.fontFamily = fontFamily;
+  if (latinFont !== undefined) paraStyle.latinFont = latinFont;
+  if (eaFont !== undefined) paraStyle.eaFont = eaFont;
+  if (lang !== undefined) paraStyle.lang = lang;
   if (fontSize !== undefined) paraStyle.fontSize = fontSize;
   if (color !== undefined) paraStyle.color = color;
   if (bold !== undefined) paraStyle.bold = bold;
@@ -93,6 +292,10 @@ const FLAT_RUN_STYLE_KEYS = [
   "fontSize",
   "fontFamily",
   "typeface",
+  "latinFont",
+  "eaFont",
+  "csFont",
+  "lang",
   "color",
   "bold",
   "italic",
@@ -338,6 +541,9 @@ export function renderTxBodyXml({
   paragraphs,
   baseStyle = {},
   defaultFont = DEFAULT_FONT_FAMILY,
+  latinFont,
+  eaFont,
+  lang,
   isTextbox = false,
   registerHyperlink,
 }) {
@@ -358,6 +564,7 @@ export function renderTxBodyXml({
   }
 
   const bodyPrXml = `<a:bodyPr${attrs({
+    vert: baseStyle.vert || baseStyle.verticalText || undefined,
     wrap,
     lIns: pxToEmu(insets.left),
     tIns: pxToEmu(insets.top),
@@ -368,6 +575,12 @@ export function renderTxBodyXml({
   })}>${autoFitXml}</a:bodyPr>`;
 
   const effectiveParas = normParas.length > 0 ? normParas : [{ runs: [{ run: "" }] }];
+  const shapeContextText = effectiveParas
+    .map((p) => (p.runs || []).map((r) => r.run || "").join(""))
+    .join("\n");
+  const deckDefaultLatin = latinFont ?? baseStyle.latinFont;
+  const deckDefaultEa = eaFont ?? baseStyle.eaFont;
+  const deckDefaultLang = lang;
 
   const parasXml = effectiveParas
     .map((para) => {
@@ -402,8 +615,16 @@ export function renderTxBodyXml({
         if (para.bulletColor) {
           pPrChildren.push(`<a:buClr>${renderColorXml(para.bulletColor)}</a:buClr>`);
         }
-        const buFont = pStyle.typeface || pStyle.fontFamily || defaultFont;
-        pPrChildren.push(`<a:buFont typeface="${buFont}"/>`);
+        const buPair = resolveFontPair({
+          typeface: pStyle.typeface,
+          fontFamily: pStyle.fontFamily,
+          latinFont: pStyle.latinFont,
+          eaFont: pStyle.eaFont,
+          defaultFont,
+          defaultLatinFont: deckDefaultLatin,
+          defaultEaFont: deckDefaultEa,
+        });
+        pPrChildren.push(`<a:buFont typeface="${escapeXmlAttr(buPair.latin)}"/>`);
         pPrChildren.push(`<a:buChar char="${para.bulletCharacter}"/>`);
       } else if (para.autoNumber) {
         const numType = typeof para.autoNumber === "string" ? para.autoNumber : "arabicPeriod";
@@ -415,17 +636,40 @@ export function renderTxBodyXml({
       const pPrXml = `<a:pPr${attrs(pPrAttrs)}>${pPrChildren.join("")}</a:pPr>`;
 
       const runs = para.runs && para.runs.length > 0 ? para.runs : [{ run: "" }];
+      const paraPlainText = runs.map((r) => r.run || "").join("");
+      const paraProofing = resolveProofingLang({
+        explicitLang: para.lang ?? pStyle.lang,
+        deckLang: deckDefaultLang,
+        runText: paraPlainText,
+        contextText: shapeContextText,
+      });
+
       const runsXml = runs
         .map((r) => {
           const rStyle = mergeTextStyle(pStyle, r.style);
-          const typeface = rStyle.typeface || rStyle.fontFamily || defaultFont;
+          const fontPair = resolveFontPair({
+            typeface: rStyle.typeface,
+            fontFamily: rStyle.fontFamily,
+            latinFont: rStyle.latinFont,
+            eaFont: rStyle.eaFont,
+            csFont: rStyle.csFont,
+            defaultFont,
+            defaultLatinFont: deckDefaultLatin,
+            defaultEaFont: deckDefaultEa,
+          });
+          const runProofing = resolveProofingLang({
+            explicitLang: rStyle.lang ?? para.lang ?? pStyle.lang,
+            deckLang: deckDefaultLang,
+            runText: r.run,
+            contextText: paraPlainText || shapeContextText,
+          });
           const sz = parseFontSizeToHundredthsPt(rStyle.fontSize, 14);
           const letterSpc =
             typeof rStyle.letterSpacing === "number" ? Math.round(rStyle.letterSpacing * 100) : undefined;
 
           const rPrAttrs = {
-            lang: "zh-CN",
-            altLang: "en-US",
+            lang: runProofing.lang,
+            altLang: runProofing.altLang,
             sz,
             b: rStyle.bold ? "1" : undefined,
             i: rStyle.italic ? "1" : undefined,
@@ -440,9 +684,9 @@ export function renderTxBodyXml({
           }
           const textFill = rStyle.color ?? (r.link ? "hlink" : "#0F172A");
           rPrChildren.push(renderFillXml(textFill));
-          rPrChildren.push(`<a:latin typeface="${typeface}"/>`);
-          rPrChildren.push(`<a:ea typeface="${typeface}"/>`);
-          rPrChildren.push(`<a:cs typeface="${typeface}"/>`);
+          rPrChildren.push(`<a:latin typeface="${escapeXmlAttr(fontPair.latin)}"/>`);
+          rPrChildren.push(`<a:ea typeface="${escapeXmlAttr(fontPair.ea)}"/>`);
+          rPrChildren.push(`<a:cs typeface="${escapeXmlAttr(fontPair.cs)}"/>`);
 
           if (r.link?.uri && typeof registerHyperlink === "function") {
             const rId = registerHyperlink(r.link.uri);
@@ -457,7 +701,9 @@ export function renderTxBodyXml({
         .join("");
 
       const hasEndPara = runs.length === 1 && runs[0].run === "";
-      const tailEndPara = hasEndPara ? "" : `<a:endParaRPr lang="zh-CN" altLang="en-US" dirty="0"/>`;
+      const tailEndPara = hasEndPara
+        ? ""
+        : `<a:endParaRPr lang="${escapeXmlAttr(paraProofing.lang)}" altLang="${escapeXmlAttr(paraProofing.altLang)}" dirty="0"/>`;
       return `<a:p>${pPrXml}${runsXml}${tailEndPara}</a:p>`;
     })
     .join("");

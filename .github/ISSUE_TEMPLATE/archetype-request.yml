@@ -1,0 +1,36 @@
+name: "📐 Request a Marketing / Pitch Slide Archetype"
+description: "Request a new IMC campaign, brand strategy, GTM launch, creator seeding, or pitch deck layout archetype."
+title: "[Archetype]: "
+labels: ["enhancement", "layout-archetype"]
+body:
+  - type: dropdown
+    id: domain
+    attributes:
+      label: Deck & Strategy Category
+      options:
+        - "IMC / Omni-Channel Campaign Strategy"
+        - "Creator / Influencer Seeding Matrix & Social Mockups"
+        - "Product Launch (GTM) Timeline / Phased Rollout"
+        - "Paid Media Attribution / Funnel / ROAS Dashboard (.xlsx)"
+        - "Brand Positioning / Consumer Insight / Persona"
+        - "Agency Credentials / Case Study / Pitch Closing"
+        - "Executive B2B / Consulting Strategy Framework"
+    validations:
+      required: true
+
+  - type: textarea
+    id: structure
+    attributes:
+      label: Desired Slide Structure & Slot Fingerprint
+      description: What information hierarchy, card count, mockup slots, or embedded `.xlsx` chart combination does this slide need?
+      placeholder: "e.g., Left 1/3 consumer pain-point callout + Right 2/3 3-tier creator seeding funnel with KPI conversion pills..."
+    validations:
+      required: true
+
+  - type: textarea
+    id: reference
+    attributes:
+      label: Optional Public Reference or Sketch
+      description: Drop a public layout reference or rough wireframe if you have one in mind.
+    validations:
+      required: false

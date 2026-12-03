@@ -84,7 +84,7 @@ async function installToTarget(name, destDir, mode = "symlink") {
       name: "yuanmou-ppt",
       displayName: "渊眸 PPT 全能生成与复刻",
       description:
-        "一句话从零策划生成整套商业 PPT / 16,200+ 免登录商业版式库同构选版 / 图片、截图与 PDF 1:1 复刻（含水墨笔刷与无孔洞蒙版） / 既有 PPTX 母本无损改版（6 组 15 项门禁）。",
+        "一句话从零策划生成整套商业 PPT / 13,000+ 免登录商业版式库同构选版 / 图片、截图与 PDF 1:1 复刻（含水墨笔刷与无孔洞蒙版） / 既有 PPTX 母本无损改版（6 组 15 项门禁）。",
       version: KIT_VERSION,
       author: "渊眸策略 (Yuanmou Strategy)",
       suggestedPrompts: [

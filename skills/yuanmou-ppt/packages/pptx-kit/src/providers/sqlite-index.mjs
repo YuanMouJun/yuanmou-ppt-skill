@@ -161,6 +161,7 @@ export function normalizeArchetype(input) {
 }
 
 const PURPOSE_ALIAS_MAP = new Map([
+  // Chinese colloquial & cross-scenario purpose aliases
   ["活动策划", ["执行策略", "资源介绍"]],
   ["线下活动", ["执行策略", "资源介绍"]],
   ["活动方案", ["执行策略", "资源介绍"]],
@@ -181,20 +182,158 @@ const PURPOSE_ALIAS_MAP = new Map([
   ["投标", ["执行策略", "公司介绍"]],
   ["培训", ["方法论", "内容示例"]],
   ["课件", ["方法论", "内容示例"]],
+  // English marketing / agency / business purpose aliases
+  ["campaign", ["执行策略"]],
+  ["execution", ["执行策略"]],
+  ["strategy", ["执行策略"]],
+  ["gtm", ["执行策略"]],
+  ["go-to-market", ["执行策略"]],
+  ["go to market", ["执行策略"]],
+  ["launch", ["执行策略"]],
+  ["product launch", ["执行策略"]],
+  ["activation", ["执行策略"]],
+  ["insight", ["洞察分析"]],
+  ["insights", ["洞察分析"]],
+  ["research", ["洞察分析"]],
+  ["audience", ["洞察分析"]],
+  ["market", ["洞察分析"]],
+  ["market research", ["洞察分析"]],
+  ["pain point", ["洞察分析"]],
+  ["pain points", ["洞察分析"]],
+  ["case study", ["案例展示"]],
+  ["case studies", ["案例展示"]],
+  ["case", ["案例展示"]],
+  ["showcase", ["案例展示"]],
+  ["portfolio", ["案例展示"]],
+  ["social proof", ["案例展示"]],
+  ["methodology", ["方法论"]],
+  ["framework", ["方法论"]],
+  ["model", ["方法论"]],
+  ["funnel", ["方法论"]],
+  ["agency", ["公司介绍"]],
+  ["about", ["公司介绍"]],
+  ["about us", ["公司介绍"]],
+  ["company", ["公司介绍"]],
+  ["credentials", ["公司介绍"]],
+  ["team", ["公司介绍"]],
+  ["kol", ["资源介绍"]],
+  ["koc", ["资源介绍"]],
+  ["creator", ["资源介绍"]],
+  ["creators", ["资源介绍"]],
+  ["influencer", ["资源介绍"]],
+  ["influencers", ["资源介绍"]],
+  ["media", ["资源介绍"]],
+  ["channel", ["资源介绍"]],
+  ["channels", ["资源介绍"]],
+  ["seeding", ["资源介绍"]],
+  ["content", ["内容示例"]],
+  ["mockup", ["内容示例"]],
+  ["mockups", ["内容示例"]],
+  ["creative", ["内容示例"]],
+  ["creatives", ["内容示例"]],
+  ["kv", ["内容示例"]],
+  ["key visual", ["内容示例"]],
+  ["review", ["结案复盘"]],
+  ["recap", ["结案复盘"]],
+  ["post-mortem", ["结案复盘"]],
+  ["post mortem", ["结案复盘"]],
+  ["postmortem", ["结案复盘"]],
+  ["roi", ["结案复盘"]],
+  ["results", ["结案复盘"]],
 ]);
+
+const EN_PURPOSE_PHRASES = [
+  "case study",
+  "case studies",
+  "pain point",
+  "pain points",
+  "social proof",
+  "post-mortem",
+  "post mortem",
+  "go-to-market",
+  "go to market",
+  "product launch",
+  "market research",
+  "key visual",
+  "about us",
+];
+
+const EN_KEYWORD_EXPANSION_MAP = new Map([
+  ["brand", ["品牌"]],
+  ["branding", ["品牌"]],
+  ["campaign", ["整合营销", "传播"]],
+  ["campaigns", ["整合营销", "传播"]],
+  ["imc", ["整合营销", "传播"]],
+  ["launch", ["新品发布", "发布"]],
+  ["gtm", ["新品发布", "上市"]],
+  ["seeding", ["种草", "达人"]],
+  ["influencer", ["种草", "达人"]],
+  ["influencers", ["种草", "达人"]],
+  ["creator", ["种草", "达人"]],
+  ["creators", ["种草", "达人"]],
+  ["kol", ["种草", "达人"]],
+  ["koc", ["种草", "达人"]],
+  ["social", ["社媒", "种草"]],
+  ["tiktok", ["社媒", "种草", "短视频"]],
+  ["instagram", ["社媒", "种草"]],
+  ["paid", ["投流", "投放"]],
+  ["ads", ["投流", "广告"]],
+  ["roi", ["投流", "转化", "复盘"]],
+  ["roas", ["投流", "转化"]],
+  ["ev", ["汽车营销", "新能源"]],
+  ["auto", ["汽车营销", "汽车"]],
+  ["automotive", ["汽车营销", "汽车"]],
+  ["pr", ["公关传播", "公关"]],
+  ["event", ["活动策划", "线下活动"]],
+  ["events", ["活动策划", "线下活动"]],
+  ["pitch", ["公司介绍", "案例展示"]],
+]);
+
+function expandKeywordTokenGroups(kwTokensLower = []) {
+  return kwTokensLower.map((tok) => {
+    const clean = tok.replace(/^[^a-z0-9\u4e00-\u9fff]+|[^a-z0-9\u4e00-\u9fff]+$/gi, "") || tok;
+    const isCjk = /[\u4e00-\u9fff]/.test(clean);
+    const expanded = EN_KEYWORD_EXPANSION_MAP.get(clean) || [];
+    const variants = [tok];
+    if (clean !== tok) variants.push(clean);
+    for (const zh of expanded) {
+      if (!variants.includes(zh)) variants.push(zh);
+    }
+    return { raw: clean, isCjk, isMappedEn: expanded.length > 0, variants };
+  });
+}
 
 export function normalizePurposeTerms(input) {
   const rawTerms = splitTerms(input === "any" ? "" : input);
   const out = [];
+  const pushUnique = (val) => {
+    if (val && !out.includes(val)) out.push(val);
+  };
   for (const term of rawTerms) {
-    const low = term.toLowerCase();
+    const low = term.toLowerCase().replace(/\s+/g, " ").trim();
     const mapped = PURPOSE_ALIAS_MAP.get(low);
     if (mapped) {
-      for (const m of mapped) {
-        if (!out.includes(m)) out.push(m);
+      mapped.forEach(pushUnique);
+      continue;
+    }
+    if (!/[\u4e00-\u9fff]/.test(low) && /[a-z]/.test(low)) {
+      let matchedSub = false;
+      for (const phrase of EN_PURPOSE_PHRASES) {
+        if (low.includes(phrase)) {
+          (PURPOSE_ALIAS_MAP.get(phrase) || []).forEach(pushUnique);
+          matchedSub = true;
+        }
       }
-    } else if (!out.includes(term)) {
-      out.push(term);
+      for (const subTok of low.split(/[\s_+&-]+/)) {
+        const subMapped = PURPOSE_ALIAS_MAP.get(subTok);
+        if (subMapped) {
+          subMapped.forEach(pushUnique);
+          matchedSub = true;
+        }
+      }
+      if (!matchedSub) pushUnique(term);
+    } else {
+      pushUnique(term);
     }
   }
   return out;
@@ -247,11 +386,46 @@ const STAT_CHART_RE =
   /柱状图|柱图|双柱|分组柱|堆叠柱|条形图|折线图|折线|饼图|环图|环形图|圆环图|面积图|雷达图|散点图|仪表盘|数据图|趋势图|组合图|统计图|数据图表|柱折/;
 
 const CHART_SUBTYPE_PATTERNS = [
-  { key: "bar", queryRe: /柱状图|柱图|条形图|分组柱|堆叠柱/, slideRe: /柱状图|柱图|双柱|分组柱|堆叠柱|条形图|柱折/ },
-  { key: "line", queryRe: /折线图|折线|趋势图|走势图/, slideRe: /折线图|折线|趋势图|柱折|面积图/ },
-  { key: "pie", queryRe: /饼图|环图|环形图|圆环图|占比图/, slideRe: /饼图|环图|环形图|圆环图|双环/ },
-  { key: "radar", queryRe: /雷达图/, slideRe: /雷达图/ },
-  { key: "scatter", queryRe: /散点图|气泡图/, slideRe: /散点图|气泡图/ },
+  {
+    key: "bar",
+    queryRe: /柱状图|柱图|条形图|分组柱|堆叠柱|\b(?:bar|column|histogram)\b/i,
+    slideRe: /柱状图|柱图|双柱|分组柱|堆叠柱|条形图|柱折|\b(?:bar|column|histogram)\b/i,
+  },
+  {
+    key: "line",
+    queryRe: /折线图|折线|趋势图|走势图|面积图|\b(?:line|trend|area)\b/i,
+    slideRe: /折线图|折线|趋势图|柱折|面积图|\b(?:line|trend|area)\b/i,
+  },
+  {
+    key: "pie",
+    queryRe: /饼图|环图|环形图|圆环图|占比图|\b(?:pie|donut|doughnut|ring)\b/i,
+    slideRe: /饼图|环图|环形图|圆环图|双环|\b(?:pie|donut|doughnut|ring)\b/i,
+  },
+  {
+    key: "radar",
+    queryRe: /雷达图|\b(?:radar|spider)\b/i,
+    slideRe: /雷达图|\b(?:radar|spider)\b/i,
+  },
+  {
+    key: "funnel",
+    queryRe: /漏斗图|\b(?:funnel|conversion)\b/i,
+    slideRe: /漏斗|转化漏斗|\b(?:funnel|conversion)\b/i,
+  },
+  {
+    key: "scatter",
+    queryRe: /散点图|气泡图|\b(?:scatter|bubble|matrix)\b/i,
+    slideRe: /散点图|气泡图|象限|矩阵|\b(?:scatter|bubble|matrix)\b/i,
+  },
+  {
+    key: "waterfall",
+    queryRe: /瀑布图|桥接图|\b(?:waterfall|bridge)\b/i,
+    slideRe: /瀑布图|桥接图|增减柱|阶梯柱|柱状图|\b(?:waterfall|bridge)\b/i,
+  },
+  {
+    key: "combo",
+    queryRe: /组合图|柱折|双轴|\b(?:combo|dual[- ]axis)\b/i,
+    slideRe: /组合图|柱折|双轴|\b(?:combo|dual[- ]axis)\b/i,
+  },
 ];
 
 function extractChartSubtypes(text, useQueryRe = false) {
@@ -834,7 +1008,7 @@ function scoreSnapshotEntry(e, opts) {
       const primaryHit = matchedP.some((t) => e.purpose.startsWith(t) || e.purpose === t);
       coreScore += primaryHit ? 22 : 15;
       reasons.push(`用途(${e.purpose || e.pageType})`);
-    } else {
+    } else if (opts.purposeTerms.some((t) => /[\u4e00-\u9fff]/.test(t))) {
       coreScore -= opts.crossDomain ? 4 : 12;
     }
     if (wantsCase) {
@@ -938,14 +1112,18 @@ function scoreSnapshotEntry(e, opts) {
       reasons.push(`主题(${hitT.slice(0, 2).join(",")})`);
     }
   }
-  if (opts.kwTokensLower.length > 0) {
-    const hits = opts.kwTokensLower.filter((tok) => e.searchBlob.includes(tok)).length;
-    if (hits === opts.kwTokensLower.length) {
+  if (opts.kwGroups.length > 0) {
+    const hits = opts.kwGroups.filter((g) => g.variants.some((v) => e.searchBlob.includes(v))).length;
+    if (hits === opts.kwGroups.length) {
       coreScore += 16;
-      reasons.push(`关键词全命中(${hits}/${opts.kwTokensLower.length})`);
+      reasons.push(`关键词全命中(${hits}/${opts.kwGroups.length})`);
     } else if (hits > 0) {
-      coreScore += 8 * (hits / opts.kwTokensLower.length);
-    } else {
+      const effectiveDenom = Math.max(
+        hits,
+        opts.kwGroups.filter((g) => g.isCjk || g.isMappedEn).length || opts.kwGroups.length
+      );
+      coreScore += 8 * (hits / effectiveDenom);
+    } else if (opts.hasCjkKeywords) {
       coreScore -= 14;
     }
   }
@@ -1151,13 +1329,25 @@ async function queryPagesSchema(dbPath, filter = {}, providerId = "feishu") {
   const normPurposeTerms = normalizePurposeTerms(purpose);
   const layoutTerms = splitTerms(layout);
   const logicTerms = splitTerms(logic);
-  const topicTerms = splitTerms(topic);
+  const rawTopicTerms = splitTerms(topic);
+  const topicTerms = [];
+  for (const t of rawTopicTerms) {
+    if (!topicTerms.includes(t)) topicTerms.push(t);
+    const expanded = EN_KEYWORD_EXPANSION_MAP.get(t.toLowerCase());
+    if (expanded) {
+      for (const zh of expanded) {
+        if (!topicTerms.includes(zh)) topicTerms.push(zh);
+      }
+    }
+  }
   const kwTokens = Array.isArray(keywords)
-    ? keywords.map((k) => String(k).trim()).filter(Boolean)
+    ? keywords.flatMap((k) => String(k).trim().split(/[\s,，]+/)).filter(Boolean)
     : typeof keywords === "string" && keywords.trim()
-      ? keywords.trim().split(/\s+/).filter(Boolean)
+      ? keywords.trim().split(/[\s,，]+/).filter(Boolean)
       : [];
   const kwTokensLower = kwTokens.map((k) => k.toLowerCase());
+  const kwGroups = expandKeywordTokenGroups(kwTokensLower);
+  const hasCjkKeywords = kwGroups.some((g) => g.isCjk);
   const excludeKwLower = [
     ...splitTerms(excludeKeywords),
     ...splitTerms(excludeTopics),
@@ -1179,7 +1369,11 @@ async function queryPagesSchema(dbPath, filter = {}, providerId = "feishu") {
   const wantsSocialOrEvidence =
     normArchetype === "evidence_showcase" ||
     normPurposeTerms.some((t) => t.includes("作品") || t.includes("内容示例")) ||
-    [...topicTerms, ...kwTokens].some((t) => /小红书|笔记|达人|kol|抖音|微博|截图|实证|作品墙/i.test(t));
+    [...topicTerms, ...kwTokens].some((t) =>
+      /小红书|笔记|达人|kol|koc|抖音|微博|截图|实证|作品墙|\b(?:seeding|influencer|influencers|creator|creators|tiktok|instagram|social\s*proof|mockup|mockups)\b/i.test(
+        t
+      )
+    );
 
   const avoidLayoutSigs = new Set(
     Array.isArray(avoidLayouts) ? avoidLayouts : avoidLayouts ? [String(avoidLayouts)] : []
@@ -1190,8 +1384,17 @@ async function queryPagesSchema(dbPath, filter = {}, providerId = "feishu") {
 
   const chartHintText = [pageTitle, topic, ...kwTokens].filter(Boolean).join(" ");
   const requestedChartSubtypes = extractChartSubtypes(chartHintText, true);
+  const statChartSubtypes = requestedChartSubtypes.filter(
+    (k) =>
+      !(normArchetype === "funnel_flow" && k === "funnel") &&
+      !(
+        normArchetype === "matrix_grid" &&
+        k === "scatter" &&
+        !/散点图|气泡图|\b(?:scatter|bubble)\b/i.test(chartHintText)
+      )
+  );
   const inferredWantsChart =
-    requestedChartSubtypes.length > 0 || /数据图表|统计图|双图|图表/.test(chartHintText);
+    statChartSubtypes.length > 0 || /数据图表|统计图|双图|图表|\bcharts?\b/i.test(chartHintText);
 
   let chartPolicy = "mild_avoid";
   if (hasChart === false) {
@@ -1222,6 +1425,8 @@ async function queryPagesSchema(dbPath, filter = {}, providerId = "feishu") {
     logicTerms,
     topicTerms,
     kwTokensLower,
+    kwGroups,
+    hasCjkKeywords,
     excludeKwLower,
     diagramFamily: diagramFamily && diagramFamily !== "any" ? String(diagramFamily) : "",
     hasTable: hasTable === true,

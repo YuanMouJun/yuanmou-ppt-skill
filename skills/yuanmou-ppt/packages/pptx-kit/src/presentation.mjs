@@ -51,12 +51,37 @@ export class ExportedPptxArtifact {
 export class Presentation {
   constructor(options = {}) {
     this.id = `pr/${randomUUID().replace(/-/g, "").slice(0, 8)}`;
+    this._explicitTitle = typeof options.title === "string" ? options.title : "";
     this.title = options.title || "Yuanmou Presentation";
     this.slideSize = {
       width: options.slideSize?.width ?? 1280,
       height: options.slideSize?.height ?? 720,
     };
-    this.defaultFont = options.defaultFont || DEFAULT_FONT_FAMILY;
+    const fontObj =
+      options.defaultFont && typeof options.defaultFont === "object"
+        ? options.defaultFont
+        : null;
+    this.defaultFont =
+      (typeof options.defaultFont === "string" && options.defaultFont) ||
+      fontObj?.defaultFont ||
+      DEFAULT_FONT_FAMILY;
+    this.latinFont =
+      options.latinFont ||
+      fontObj?.latinFont ||
+      fontObj?.latin ||
+      options.theme?.latinFont ||
+      undefined;
+    this.eaFont =
+      options.eaFont ||
+      fontObj?.eaFont ||
+      fontObj?.ea ||
+      options.theme?.eaFont ||
+      undefined;
+    this.lang =
+      options.lang ||
+      fontObj?.lang ||
+      options.theme?.lang ||
+      undefined;
     this.theme = { ...DEFAULT_THEME_PALETTE, ...(options.theme || {}) };
     this._slides = [];
     this._ooxmlSeq = 10;
@@ -77,6 +102,9 @@ export class Presentation {
         if (slideConfig.background) {
           sl.background.fill = slideConfig.background;
         }
+        if (slideConfig.latinFont !== undefined) sl.latinFont = slideConfig.latinFont;
+        if (slideConfig.eaFont !== undefined) sl.eaFont = slideConfig.eaFont;
+        if (slideConfig.lang !== undefined) sl.lang = slideConfig.lang;
         self._slides.push(sl);
         return sl;
       },

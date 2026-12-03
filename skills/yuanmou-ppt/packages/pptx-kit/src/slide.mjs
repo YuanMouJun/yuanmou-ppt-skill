@@ -185,6 +185,9 @@ export class ShapeElement extends BaseSlideElement {
     if (config.insets !== undefined || config.padding !== undefined) {
       initTextStyle.insets = config.insets ?? config.padding;
     }
+    for (const topStyleKey of ["fontFamily", "latinFont", "eaFont", "csFont", "lang", "vert"]) {
+      if (config[topStyleKey] !== undefined) initTextStyle[topStyleKey] = config[topStyleKey];
+    }
     if (config.textStyle) {
       initTextStyle = mergeTextStyle(initTextStyle, config.textStyle);
     }
@@ -201,6 +204,11 @@ export class ShapeElement extends BaseSlideElement {
           "fontSize",
           "fontFamily",
           "typeface",
+          "latinFont",
+          "eaFont",
+          "csFont",
+          "lang",
+          "vert",
           "color",
           "bold",
           "italic",
@@ -277,11 +285,15 @@ export class ShapeElement extends BaseSlideElement {
 
     const spPr = `<p:spPr>${xfrmXml}${geomXml}${fillXml}${lineXml}${effectsXml}</p:spPr>`;
 
+    const pres = this.slide.presentation;
     const txBody = this._textFacade.hasContent
       ? renderTxBodyXml({
           paragraphs: this._textFacade.paragraphs,
           baseStyle: this._textFacade.style,
-          defaultFont: this.slide.presentation.defaultFont,
+          defaultFont: pres.defaultFont,
+          latinFont: this.slide.latinFont ?? pres.latinFont ?? pres.theme?.latinFont,
+          eaFont: this.slide.eaFont ?? pres.eaFont ?? pres.theme?.eaFont,
+          lang: this.slide.lang ?? pres.lang ?? pres.theme?.lang,
           isTextbox,
           registerHyperlink: ctx.registerHyperlink,
         })

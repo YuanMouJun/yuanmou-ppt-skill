@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: 🌐 Live Gallery & Downloadable .pptx Samples
+    url: https://ppt.resourcehub.dpdns.org
+    about: Inspect full rendered decks and download native .pptx source files with live .xlsx charts.
+  - name: 🔒 Security & Local-First Architecture
+    url: https://github.com/YuanMouJun/yuanmou-ppt-skill/blob/main/SECURITY.md
+    about: Audit local-only execution, read-only endpoints, and zero-telemetry guarantees.

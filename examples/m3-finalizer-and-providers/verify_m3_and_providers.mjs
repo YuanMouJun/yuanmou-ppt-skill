@@ -42,6 +42,9 @@ import {
   queryDecksByFilename,
   queryDeckOutline,
   assembleDeck,
+  prepareStarterDeck,
+  extractDesignSpec,
+  makeBulletList,
   auditMasterSlotIntegrity,
   parsePageSelectionSpec,
   toNeutralPlaceholderText,
@@ -2833,6 +2836,414 @@ async function testImportedNotesUnchangedSlotAndNarrowOrphan() {
   }
 }
 
+async function testCrossLingualI18nAndSpecExtractor() {
+  console.log("\n=== [11/11] Testing Cross-Lingual i18n, Dual-Script Fonts, Chart Locale, English SQLite & extractDesignSpec ===");
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "ym-i18n-v067-"));
+  try {
+    // 1) Dual-script font pairing, safe Western fonts (Aptos/Inter/Segoe UI), English chart `.xlsx` ("Category"/"Series 1"), & notes lang
+    const enDeck = Presentation.create({
+      title: "Q3 Global Launch & IMC Pitch",
+      latinFont: "Aptos",
+      eaFont: "PingFang SC",
+      lang: "en-US",
+    });
+    const es1 = enDeck.slides.add({ background: "#FFFFFF" });
+    es1.shapes.add({
+      name: "slot:title",
+      geometry: "textbox",
+      position: { left: 64, top: 44, width: 1120, height: 56 },
+      text: "Creator Seeding Lifted Q3 Paid ROAS by 42% Across North America",
+      textStyle: { fontSize: 24, bold: true, color: "#0F172A" },
+    });
+    es1.shapes.add({
+      name: "slot:bullets",
+      geometry: "textbox",
+      position: { left: 64, top: 132, width: 520, height: 220 },
+      text: makeBulletList(
+        ["Tier-1 creator whitelisting cut CPA by 28%", "Localized landing pages raised CVR to 4.6%"],
+        { fontSize: 14, color: "#334155", lang: "en-US", latinFont: "Inter", eaFont: "PingFang SC" }
+      ),
+    });
+    es1.tables.add({
+      position: { left: 64, top: 380, width: 520, height: 220 },
+      columnTracks: [fixed(160), fr(1), fr(1)],
+      values: [
+        ["Channel", "Q2 Baseline", "Q3 Actual"],
+        ["Creator Seeding", "2.1x", "3.4x"],
+        ["Paid Social", "1.8x", "2.5x"],
+      ],
+      totalRow: false,
+    });
+    es1.charts.add("bar", {
+      position: { left: 620, top: 140, width: 596, height: 460 },
+      title: "Quarterly Reach (M)",
+      lang: "en-US",
+      categories: ["Q1", "Q2", "Q3"],
+      series: [{ values: [120, 185, 240], fill: "#0F3A7D" }],
+    });
+    es1.notes.text = "Speaker Cues:\n1. Highlight Q3 North America creator whitelisting ROAS.";
+
+    const enBuf = enDeck.toPptxBuffer();
+    const enZip = readZipBuffer(enBuf);
+    const notes1Xml = enZip.get("ppt/notesSlides/notesSlide1.xml")?.toString("utf8") || "";
+    assert.ok(notes1Xml.includes('lang="en-US"'), "English notesSlide1.xml must carry lang=en-US");
+    const themeXml = enZip.get("ppt/theme/theme1.xml").toString("utf8");
+    assert.ok(themeXml.includes('typeface="Aptos"') && themeXml.includes('typeface="PingFang SC"'), "Theme XML must bind Aptos + PingFang SC");
+    const slide1Xml = enZip.get("ppt/slides/slide1.xml").toString("utf8");
+    assert.ok(slide1Xml.includes('lang="en-US"'), "English slide runs must carry lang=en-US");
+    assert.ok(
+      /<a:latin typeface="(?:Aptos|Inter)"\/><a:ea typeface="PingFang SC"\/>/.test(slide1Xml),
+      "Slide runs must emit paired <a:latin> + <a:ea> in ECMA-376 order"
+    );
+    const chart1Xml = enZip.get("ppt/charts/chart1.xml").toString("utf8");
+    assert.ok(chart1Xml.includes('<c:lang val="en-US"/>'), "English chart XML must emit <c:lang val='en-US'/>");
+
+    const wbEntry = [...enZip.keys()].find((k) => k.startsWith("ppt/embeddings/") && k.endsWith(".xlsx"));
+    assert.ok(wbEntry, "Embedded .xlsx workbook must exist");
+    const wbZip = readZipBuffer(enZip.get(wbEntry));
+    const wbXmlBlob = [...wbZip.entries()]
+      .filter(([k]) => k.endsWith(".xml"))
+      .map(([, v]) => v.toString("utf8"))
+      .join("\n");
+    assert.ok(wbXmlBlob.includes("Category") && wbXmlBlob.includes("Series 1"), "English .xlsx must write 'Category' and 'Series 1'");
+    assert.ok(!wbXmlBlob.includes("类别") && !wbXmlBlob.includes("系列 1"), "English .xlsx must not leak Chinese '类别'/'系列 1'");
+
+    const enVal = await validateDeckBuffer(enBuf, { fontPolicy: "fail", antiSlop: "fail" });
+    assert.equal(enVal.passed, true, `English deck with Aptos/Inter must pass all gates cleanly: ${JSON.stringify(enVal.issues)}`);
+
+    // 2) English SQLite aliases, zero -14 Latin keyword miss penalty, & bilingual selection_board.html
+    assert.ok(normalizePurposeTerms("campaign strategy").includes("执行策略"), "campaign strategy -> 执行策略");
+    assert.ok(normalizePurposeTerms("case study").includes("案例展示"), "case study -> 案例展示");
+    assert.ok(normalizePurposeTerms("influencer seeding").includes("资源介绍"), "influencer seeding -> 资源介绍");
+
+    const i18nDbPath = path.join(tmpDir, "i18n_index.db");
+    const idb = new DatabaseSync(i18nDbPath);
+    idb.exec(`
+      CREATE TABLE pages (
+        content_page_id TEXT PRIMARY KEY,
+        file_name TEXT,
+        page_status TEXT,
+        business_purpose TEXT,
+        business_topic TEXT,
+        page_type TEXT,
+        layout TEXT,
+        logic TEXT,
+        local_graphics TEXT,
+        visual_traits TEXT,
+        background TEXT,
+        text_slots INTEGER,
+        image_slots INTEGER,
+        result_slots INTEGER,
+        white_background INTEGER,
+        raw_title TEXT,
+        raw_layout TEXT,
+        raw_visual TEXT,
+        preview_sha256 TEXT,
+        archetype TEXT,
+        transferability TEXT,
+        capacity_tier TEXT,
+        aesthetic_tier INTEGER,
+        tone_chrome TEXT
+      );
+    `);
+    const ins = idb.prepare(`
+      INSERT INTO pages (
+        content_page_id, file_name, page_status, business_purpose, business_topic, page_type,
+        layout, logic, local_graphics, visual_traits, background,
+        text_slots, image_slots, result_slots, white_background,
+        raw_title, raw_layout, raw_visual, preview_sha256,
+        archetype, transferability, capacity_tier, aesthetic_tier, tone_chrome
+      ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+    `);
+    ins.run("CP_en_donut", "brand_imc.pptx", "可核", "洞察分析", "品牌传播", "正文页", "双图洞察", "对比", "环形图与占比", "白底现代", "浅色", 4, 0, 0, 1, "渠道占比环形图", "左侧环形图展示占比，右侧结论", "白底高级", "sha_en_1", "dual_chart_insight", "universal", "compact", 5, "light:frameless");
+    ins.run("CP_en_strat", "launch_gtm.pptx", "可核", "执行策略", "新品发布", "正文页", "三栏卡片", "并列", "三大策略卡片", "白底极简", "浅色", 4, 0, 0, 1, "新品发布整合营销种草策略", "顶部标题下三大策略卡片", "白底留白", "sha_en_2", "message_house", "universal", "compact", 5, "light:frameless");
+    idb.close();
+
+    clearSlideIndexCache();
+    const donutHits = await querySlideIndexDb(
+      i18nDbPath,
+      { archetype: "dual_chart_insight", purpose: "insight", pageTitle: "Channel Mix Donut Breakdown", limit: 4 },
+      "local"
+    );
+    assert.equal(donutHits[0].contentPageId, "CP_en_donut", "English 'donut' + 'insight' must rank CP_en_donut #1");
+
+    const baseNoKw = await querySlideIndexDb(i18nDbPath, { archetype: "message_house", purpose: "strategy", limit: 2 }, "local");
+    const missLatinKw = await querySlideIndexDb(
+      i18nDbPath,
+      { archetype: "message_house", purpose: "strategy", keywords: "unmatchedwesternterm", limit: 2 },
+      "local"
+    );
+    assert.equal(
+      missLatinKw[0].matchScore,
+      baseNoKw[0].matchScore,
+      "Pure-Latin keywords missing CJK searchBlob must NOT incur the -14 miss penalty"
+    );
+    const expandedKw = await querySlideIndexDb(
+      i18nDbPath,
+      { archetype: "message_house", purpose: "launch", keywords: "imc seeding", limit: 2 },
+      "local"
+    );
+    assert.ok(
+      expandedKw[0].matchScore > baseNoKw[0].matchScore,
+      "EN_KEYWORD_EXPANSION_MAP ('imc seeding' -> 整合营销/种草) must boost matching Chinese layouts"
+    );
+
+    // Bilingual selection_board.html check via provider_cli.mjs
+    const providerCliPath = path.join(REPO_ROOT, "skills/yuanmou-ppt/scripts/provider_cli.mjs");
+    const enPlanPath = path.join(tmpDir, "pages_en.json");
+    const zhPlanPath = path.join(tmpDir, "pages_zh.json");
+    const enBoardPath = path.join(tmpDir, "board_en.html");
+    const zhBoardPath = path.join(tmpDir, "board_zh.html");
+    await fs.writeFile(
+      enPlanPath,
+      JSON.stringify({
+        deckTitle: "Q3 Global Product Launch",
+        pages: [{ page: 1, pageTitle: "Omnichannel GTM Strategy", archetype: "message_house", purpose: "strategy", capacity: "compact" }],
+      }),
+      "utf8"
+    );
+    await fs.writeFile(
+      zhPlanPath,
+      JSON.stringify({
+        deckTitle: "年度新品整合营销方案",
+        pages: [{ page: 1, pageTitle: "全域种草核心策略", archetype: "message_house", purpose: "执行策略", capacity: "compact" }],
+      }),
+      "utf8"
+    );
+    const envWithDb = { ...process.env, YUANMOU_PPT_INDEX_DB: i18nDbPath, YUANMOU_SLIDE_PROVIDER: "local" };
+    const enCliRes = spawnSync(process.execPath, [providerCliPath, "batch-search", "--plan", enPlanPath, "--out", enBoardPath], {
+      encoding: "utf8",
+      env: envWithDb,
+    });
+    assert.equal(enCliRes.status, 0, `provider_cli EN batch-search failed: ${enCliRes.stderr}`);
+    const enBoardHtml = await fs.readFile(enBoardPath, "utf8");
+    assert.ok(enBoardHtml.includes("Select Layout") && !enBoardHtml.includes("选此版式"), "English plan must generate English selection_board.html");
+
+    const zhCliRes = spawnSync(process.execPath, [providerCliPath, "batch-search", "--plan", zhPlanPath, "--out", zhBoardPath], {
+      encoding: "utf8",
+      env: envWithDb,
+    });
+    assert.equal(zhCliRes.status, 0, `provider_cli ZH batch-search failed: ${zhCliRes.stderr}`);
+    const zhBoardHtml = await fs.readFile(zhBoardPath, "utf8");
+    assert.ok(zhBoardHtml.includes("选此版式"), "Chinese plan must preserve Chinese selection_board.html");
+
+    // 3) Cross-lingual `extractDesignSpec` + `deck_cli.mjs extract-spec` + `prepareStarterDeck({ targetLang: "en" })`
+    const phUiPath = path.join(tmpDir, "ui_screen.png");
+    const phPhotoPath = path.join(tmpDir, "hero_photo.png");
+    await makeNeutralPlaceholderPng(phUiPath, 280, 540);
+    await makeNeutralPlaceholderPng(phPhotoPath, 480, 320);
+
+    const zhSrcDeck = Presentation.create({ title: "品牌全域增长方案", defaultFont: "PingFang SC" });
+    const zs1 = zhSrcDeck.slides.add({ background: "#0F172A" });
+    zs1.shapes.add({
+      name: "slot:cover_title",
+      geometry: "textbox",
+      position: { left: 72, top: 180, width: 520, height: 140 },
+      text: "全域品牌增长战略方案",
+      textStyle: { fontSize: 42, bold: true, color: "#FFFFFF" },
+    });
+    zs1.images.add({ name: "app_ui_screen", path: phUiPath, position: { left: 640, top: 90, width: 280, height: 540 }, fit: "cover" });
+    zs1.images.add({ name: "slot:hero_photo", path: phPhotoPath, position: { left: 940, top: 180, width: 280, height: 320 }, fit: "cover" });
+
+    const zs2 = zhSrcDeck.slides.add({ background: "#FFFFFF" });
+    zs2.shapes.add({
+      name: "slot:tall_spine",
+      geometry: "rect",
+      position: { left: 32, top: 140, width: 36, height: 240 },
+      fill: "#0F3A7D",
+      line: { fill: "none" },
+      text: "核\n心\n策\n略",
+      textStyle: { fontSize: 16, bold: true, color: "#FFFFFF", vert: "eaVert", alignment: "center", verticalAlignment: "middle" },
+    });
+    zs2.shapes.add({
+      name: "slot:short_tag",
+      geometry: "roundRect",
+      borderRadius: 8,
+      position: { left: 120, top: 48, width: 34, height: 76 },
+      fill: "#E85D04",
+      line: { fill: "none" },
+      text: "新\n品",
+      textStyle: { fontSize: 14, bold: true, color: "#FFFFFF", alignment: "center", verticalAlignment: "middle" },
+    });
+    zs2.shapes.add({
+      name: "slot:tight_chip",
+      geometry: "roundRect",
+      borderRadius: 14,
+      position: { left: 320, top: 56, width: 88, height: 32 },
+      fill: "#1E293B",
+      line: { fill: "none" },
+      text: "爆品破圈",
+      textStyle: { fontSize: 14, bold: true, color: "#FFFFFF", alignment: "center", verticalAlignment: "middle" },
+    });
+    zs2.shapes.add({
+      name: "slot:card_title",
+      geometry: "textbox",
+      position: { left: 120, top: 150, width: 520, height: 48 },
+      text: "达人分层种草驱动高潜人群破圈转化",
+      textStyle: { fontSize: 22, bold: true, color: "#0F172A", lineSpacing: 1.42 },
+    });
+    zs2.shapes.add({
+      name: "slot:card_body",
+      geometry: "textbox",
+      position: { left: 120, top: 215, width: 540, height: 180 },
+      text: "围绕核心场景打造多维内容矩阵，沉淀品牌人群资产并提升全链路大促转化效率。",
+      textStyle: { fontSize: 15, color: "#334155", lineSpacing: 1.45 },
+    });
+
+    const zhSrcPath = path.join(tmpDir, "zh_brand_source.pptx");
+    await zhSrcDeck.save(zhSrcPath);
+
+    const specOutPath = path.join(tmpDir, "design_spec.json");
+    const deckCliPath = path.join(REPO_ROOT, "skills/yuanmou-ppt/scripts/deck_cli.mjs");
+    const specCli = spawnSync(
+      process.execPath,
+      [deckCliPath, "extract-spec", "--source", zhSrcPath, "--target-lang", "en", "--out", specOutPath],
+      { encoding: "utf8" }
+    );
+    assert.equal(specCli.status, 0, `deck_cli extract-spec failed: ${specCli.stderr}`);
+    const spec = JSON.parse(await fs.readFile(specOutPath, "utf8"));
+    assert.equal(spec.schema, "yuanmou.design.spec/v1");
+    assert.equal(spec.source.sourceDominantScript, "zh");
+    assert.equal(spec.typography.scaleFactorApplied, 0.85);
+    assert.equal(spec.typography.lang, "en-US");
+    assert.ok(spec.typography.roles.body.targetPt >= 12, "Stepped-down body font must stay >=12pt");
+
+    const spineContract = spec.slotContracts.find((c) => c.name === "slot:tall_spine");
+    const shortTagContract = spec.slotContracts.find((c) => c.name === "slot:short_tag");
+    assert.equal(spineContract?.verticalReflow, "eaVert_to_vert270");
+    assert.equal(shortTagContract?.verticalReflow, "stack_to_horizontal_pill");
+    assert.ok(spineContract.maxWordsEn >= 1 && spineContract.maxUnbrokenWordCharsEn >= 4);
+
+    const uiAudit = spec.imageAudit.find((im) => im.name === "app_ui_screen");
+    const photoAudit = spec.imageAudit.find((im) => im.name === "slot:hero_photo");
+    assert.equal(uiAudit?.classification, "possible_ui_screenshot_or_baked_kv_review");
+    assert.equal(photoAudit?.classification, "photo_or_asset_keep");
+
+    // 4) `prepareStarterDeck` with `{ targetLang: "en" }` pre-lock geometry & typography reflow
+    const enStarterPath = path.join(tmpDir, "en_starter.pptx");
+    const starterDeck = await prepareStarterDeck({
+      pptxPath: zhSrcPath,
+      map: {
+        outputSlides: [
+          { outputSlide: 1, sourceSlide: 1, narrativeRole: "Cover", editTargets: [] },
+          { outputSlide: 2, sourceSlide: 2, narrativeRole: "Core Strategy", editTargets: [] },
+        ],
+      },
+      outPptxPath: enStarterPath,
+      targetLang: "en",
+      latinFont: "Calibri",
+      eaFont: "PingFang SC",
+    });
+    assert.ok(starterDeck.lastLanguageAdaptation.verticalSpinesConverted >= 1, "Expected tall CJK spine converted to vert270");
+    assert.ok(starterDeck.lastLanguageAdaptation.horizontalPillsFlipped >= 1, "Expected short vertical tag flipped to horizontal pill");
+    assert.ok(starterDeck.lastLanguageAdaptation.chipsWidened >= 1, "Expected tight CJK horizontal chip widened into adjacent whitespace");
+
+    const stSlide2 = starterDeck.slides.getItem(1);
+    stSlide2.getSlot("slot:tall_spine").text.set("CORE STRATEGY");
+    stSlide2.getSlot("slot:short_tag").text.set("NEW TAG");
+    stSlide2.getSlot("slot:tight_chip").text.set("GROWTH");
+    stSlide2.getSlot("slot:card_title").text.set("Tiered Creator Seeding Accelerates Funnel Conversion");
+    stSlide2.getSlot("slot:card_body").text.set(
+      "Build scenario-led content matrices across priority channels to compound qualified audience reach."
+    );
+    stSlide2.setNotes("Lead with omnichannel creator seeding conversion lift.");
+    starterDeck.slides.getItem(0).getSlot("slot:cover_title").text.set("Global Brand Growth Strategy");
+
+    const adaptedBuf = starterDeck.toPptxBuffer();
+    const adaptedS2Xml = readZipBuffer(adaptedBuf).get("ppt/slides/slide2.xml").toString("utf8");
+    assert.ok(adaptedS2Xml.includes('vert="vert270"'), "Adapted tall spine must use vert='vert270'");
+    assert.ok(!adaptedS2Xml.includes('vert="eaVert"'), "Adapted slide must have zero leftover vert='eaVert'");
+    assert.ok(adaptedS2Xml.includes('val="118000"'), "Adapted CJK 1.4x line spacing must tighten to 118%");
+    assert.ok(adaptedS2Xml.includes('<a:latin typeface="Calibri"/><a:ea typeface="PingFang SC"/>'), "Adapted runs must bind Calibri + PingFang SC");
+    const adaptedVal = await validateDeckBuffer(adaptedBuf, { fontPolicy: "fail", antiSlop: "fail" });
+    assert.equal(adaptedVal.passed, true, `Adapted EN deck including vert270 spine must pass all gates: ${JSON.stringify(adaptedVal.issues)}`);
+
+    // 5) `compilePdfVectorSpecToMasterPptx` (`targetLang: "en"`) rotated vertical spine fusion (`slot:spine_1`)
+    const pdfEnMasterPath = path.join(tmpDir, "pdf_en_masters.pptx");
+    const pdfEnRes = await compilePdfVectorSpecToMasterPptx({
+      outPptxPath: pdfEnMasterPath,
+      placeholdersDir: path.join(tmpDir, "pdf_ph"),
+      targetLang: "en",
+      latinFont: "Calibri",
+      eaFont: "PingFang SC",
+      pages: [
+        {
+          page: 1,
+          pdfKind: "vector",
+          slideBgHex: "#FFFFFF",
+          drawings: [{ x: 28, y: 120, w: 44, h: 260, fill: "#0F3A7D", fillOpacity: 1, zOrder: 1 }],
+          images: [],
+          texts: [
+            { text: "核心策略", x: 34, y: 150, w: 28, h: 190, fontPt: 15, font: "PingFangSC-Semibold", color: "#FFFFFF", dir: [0, -1], zOrder: 2 },
+            { text: "年度整合营销传播主线", x: 110, y: 64, w: 320, h: 44, fontPt: 26, font: "PingFangSC-Semibold", color: "#0F172A", dir: [1, 0], zOrder: 3 },
+          ],
+        },
+      ],
+    });
+    assert.equal(pdfEnRes.pageSummary[0].emittedSpineSlots, 1, "Readable ~90deg PDF sidebar text must emit slot:spine_1");
+    const pdfEnBuf = await fs.readFile(pdfEnMasterPath);
+    const pdfEnXml = readZipBuffer(pdfEnBuf).get("ppt/slides/slide1.xml").toString("utf8");
+    assert.ok(pdfEnXml.includes('name="slot:spine_1"') && pdfEnXml.includes('vert="vert270"'), "PDF spine slot must carry vert='vert270'");
+    assert.ok(pdfEnXml.includes('Sample Headline Placeholder Copy') || pdfEnXml.includes('Sample Title Copy'), "EN PDF master must emit English neutral placeholders");
+    const pdfEnVal = await validateDeckBuffer(pdfEnBuf, { antiSlop: "off", masterMode: true });
+    assert.equal(pdfEnVal.passed, true, `EN PDF master must pass masterMode validation: ${JSON.stringify(pdfEnVal.issues)}`);
+
+    // 6) Negative gates: `narrow_shape_word_clip` (shape + narrow `<a:tbl>` cell) & English AI slop (`slop_jargon_en`, `slop_not_x_but_y_en`)
+    const badEnDeck = Presentation.create({ title: "Negative EN Gate Check", latinFont: "Calibri", eaFont: "PingFang SC", lang: "en-US" });
+    const bs = badEnDeck.slides.add({ background: "#FFFFFF" });
+    bs.shapes.add({
+      name: "slot:narrow_circle",
+      geometry: "ellipse",
+      position: { left: 80, top: 120, width: 84, height: 84 },
+      fill: "#0F3A7D",
+      line: { fill: "none" },
+      text: "Infrastructure",
+      textStyle: { fontSize: 13, bold: true, color: "#FFFFFF", alignment: "center", verticalAlignment: "middle" },
+    });
+    bs.tables.add({
+      position: { left: 220, top: 120, width: 420, height: 140 },
+      columnTracks: [fixed(92), fr(1)],
+      values: [
+        ["Transformation", "Quarterly Benchmark Summary"],
+        ["Q1", "Baseline"],
+      ],
+      totalRow: false,
+    });
+    bs.shapes.add({
+      name: "slot:slop_copy",
+      geometry: "textbox",
+      position: { left: 80, top: 340, width: 900, height: 80 },
+      text: "This paradigm shift is not just a campaign, but rather a synergistic ecosystem.",
+      textStyle: { fontSize: 16, color: "#0F172A" },
+    });
+    const badEnVal = await validateDeckBuffer(badEnDeck.toPptxBuffer(), { antiSlop: "fail" });
+    for (const phrase of ["a true game-changer", "this will unlock new horizons", "a rich tapestry of moments"]) {
+      const probeDeck = Presentation.create({ title: "Slop Probe", latinFont: "Calibri", eaFont: "PingFang SC", lang: "en-US" });
+      probeDeck.slides.add({ background: "#FFFFFF" }).shapes.add({
+        name: "slot:probe",
+        geometry: "textbox",
+        position: { left: 80, top: 200, width: 900, height: 60 },
+        text: `Our launch is ${phrase}.`,
+        textStyle: { fontSize: 16, color: "#0F172A" },
+      });
+      const probeVal = await validateDeckBuffer(probeDeck.toPptxBuffer(), { antiSlop: "fail" });
+      assert.ok(probeVal.issues.some((i) => i.code === "slop_jargon_en"), `slop_jargon_en must catch "${phrase}" (SKILL.md §4 parity)`);
+    }
+    assert.equal(badEnVal.passed, false, "Negative EN deck must fail validation");
+    const circleClip = badEnVal.issues.find((i) => i.code === "narrow_shape_word_clip" && i.element === "slot:narrow_circle");
+    const tableClip = badEnVal.issues.find((i) => i.code === "narrow_shape_word_clip" && i.element === "table");
+    const slopJargon = badEnVal.issues.find((i) => i.code === "slop_jargon_en");
+    const slopContrast = badEnVal.issues.find((i) => i.code === "slop_not_x_but_y_en");
+    assert.ok(circleClip, "Expected narrow_shape_word_clip on 84px ellipse with 'Infrastructure'");
+    assert.ok(tableClip, "Expected narrow_shape_word_clip on 92px table column with 'Transformation'");
+    assert.ok(slopJargon && slopContrast, "Expected slop_jargon_en and slop_not_x_but_y_en to fire on English AI slop");
+
+    console.log("  [PASS] Cross-lingual i18n, dual-script fonts, English .xlsx chart locale, SQLite EN aliases, extractDesignSpec & narrow_shape_word_clip verified!");
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+}
+
 async function main() {
   await testPluggableProviders();
   await testM3Finalizer();
@@ -2844,7 +3255,8 @@ async function main() {
   await testTrialIndexLazyRefreshAnd404Recovery();
   await testVisualDedupLookbookAndBoardSources();
   await testImportedNotesUnchangedSlotAndNarrowOrphan();
-  console.log("\nALL 10 PROVIDER SPI + M3 FINALIZER + SKILL UPDATER + SELECTION ENGINE 2.0 + V0.4.0–V0.6.6 ARCHITECTURE TESTS PASSED!");
+  await testCrossLingualI18nAndSpecExtractor();
+  console.log("\nALL 11 PROVIDER SPI + M3 FINALIZER + SKILL UPDATER + SELECTION ENGINE 2.0 + CROSS-LINGUAL I18N ARCHITECTURE TESTS PASSED!");
 }
 
 main().catch((err) => {

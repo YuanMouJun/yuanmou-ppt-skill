@@ -4,6 +4,8 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { Presentation } from "./presentation.mjs";
 import { encodeRgbaPng } from "./brush-mask.mjs";
+import { patchRPrDualScriptFonts } from "./deck-surgery.mjs";
+import { buildZipBuffer, escapeXmlAttr, readZipBuffer } from "./xml.mjs";
 
 /**
  * Parses a 1-based page selection spec like `"1-8,13,42,56"` into an ordered, deduplicated list of page numbers.
@@ -47,13 +49,51 @@ export function parsePageSelectionSpec(spec, maxPages = Infinity) {
 
 const NEUTRAL_CJK_CYCLE = "文字占位示例版式标题内容要点说明核心主题结构";
 
+function buildEnglishNeutralLine(rawLine, maxWidthPx, fontPt) {
+  const trimmed = String(rawLine || "").trim();
+  if (!trimmed) return "";
+  if (/^[\d\s.%+\-/:QSV#A-Z]{1,5}$/.test(trimmed)) {
+    return trimmed
+      .replace(/[A-Z]/g, (c) => (c === "Q" || c === "V" || c === "S" ? c : "A"))
+      .replace(/\d/g, "0");
+  }
+  const cjkLen = (trimmed.match(/[\u4e00-\u9fff]/g) || []).length;
+  const approxUnits = cjkLen > 0 ? cjkLen : Math.max(1, Math.round(trimmed.length * 0.55));
+  let phrase = "Slot Copy";
+  if (approxUnits >= 18) {
+    phrase = "Sample Body Placeholder Copy With Key Insight";
+  } else if (approxUnits >= 10) {
+    phrase = "Sample Headline Placeholder Copy";
+  } else if (approxUnits >= 5) {
+    phrase = "Sample Title Copy";
+  }
+  if (typeof maxWidthPx === "number" && maxWidthPx > 0 && typeof fontPt === "number" && fontPt > 0) {
+    const fontPx = fontPt / 0.75;
+    const maxChars = Math.max(4, Math.floor((maxWidthPx - 10) / Math.max(4, fontPx * 0.56)));
+    if (phrase.length > maxChars) {
+      if (maxChars >= 17) phrase = "Sample Title Copy";
+      else if (maxChars >= 9) phrase = "Slot Copy";
+      else phrase = "Slot".slice(0, maxChars);
+    }
+  }
+  return phrase;
+}
+
 /**
  * Converts business text into a same-length, same-script, zero-business-leak neutral placeholder string
  * preserving punctuation, line breaks, and character density for Phase-1 master X-Ray verification.
+ * When `options.targetLang` starts with `"en"`, emits English-proportioned neutral placeholder words.
  */
-export function toNeutralPlaceholderText(rawText) {
+export function toNeutralPlaceholderText(rawText, options = {}) {
   const src = String(rawText || "");
   if (!src.trim()) return src;
+  const targetLang = options?.targetLang ? String(options.targetLang).trim().toLowerCase() : "";
+  if (targetLang.startsWith("en")) {
+    return src
+      .split(/\r?\n/)
+      .map((ln) => buildEnglishNeutralLine(ln, options?.maxWidthPx, options?.fontPt))
+      .join("\n");
+  }
   let cjkIdx = 0;
   let out = "";
   for (const ch of src) {
@@ -269,16 +309,60 @@ export async function makeNeutralPlaceholderPng(
   return outPath;
 }
 
-function inferFontStyle(pdfFontName = "") {
+function inferFontStyle(pdfFontName = "", { isEn = false, latinFont = "Calibri", eaFont = "PingFang SC" } = {}) {
   const f = String(pdfFontName || "");
   const isSerif = /song|serif|ming|kai|fangsong|times|georgia|garamond/i.test(f);
   const bold = /bold|semibold|heavy|black|ees|zhonghei|zhongjianhei|demi|medium/i.test(f);
   const italic = /italic|oblique/i.test(f);
+  if (isEn) {
+    return {
+      fontFamily: isSerif ? "Georgia" : latinFont || "Calibri",
+      bold,
+      italic,
+    };
+  }
   return {
-    fontFamily: isSerif ? "Songti SC" : "PingFang SC",
+    fontFamily: isSerif ? "Songti SC" : eaFont || "PingFang SC",
     bold,
     italic,
   };
+}
+
+function parseHexRgbSimple(hex) {
+  const clean = String(hex || "").replace(/^#/, "").trim();
+  if (!/^[0-9A-Fa-f]{6}$/.test(clean)) return [255, 255, 255];
+  return [
+    Number.parseInt(clean.slice(0, 2), 16),
+    Number.parseInt(clean.slice(2, 4), 16),
+    Number.parseInt(clean.slice(4, 6), 16),
+  ];
+}
+
+function relLumSimple([r, g, b]) {
+  const chan = (v) => {
+    const s = v / 255;
+    return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+  };
+  return 0.2126 * chan(r) + 0.7152 * chan(g) + 0.0722 * chan(b);
+}
+
+function wcagContrastHex(hexA, hexB) {
+  const l1 = relLumSimple(parseHexRgbSimple(hexA));
+  const l2 = relLumSimple(parseHexRgbSimple(hexB));
+  return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+}
+
+function scaleFontPtForTargetLang(rawPt, rawTxt, isEn) {
+  const pt = Math.max(9, Math.min(560, Number(rawPt) || 16));
+  if (!isEn) return pt;
+  const cjkCount = (String(rawTxt || "").match(/[\u4e00-\u9fff]/g) || []).length;
+  if (cjkCount === 0) return pt;
+  if (pt <= 10.5) return pt;
+  const isMicro = String(rawTxt || "").replace(/\s+/g, "").length <= 5;
+  if (isMicro && pt <= 14) {
+    return Math.max(pt >= 12 ? 12 : 10, Math.round(pt * 0.9 * 2) / 2);
+  }
+  return Math.max(12, Math.round(pt * 0.85 * 2) / 2);
 }
 
 function clamp(val, min, max) {
@@ -295,16 +379,33 @@ export async function compilePdfVectorSpecToMasterPptx({
   outPptxPath,
   placeholdersDir,
   keepText = false,
+  targetLang,
+  latinFont = "Calibri",
+  eaFont = "PingFang SC",
   title = "Pure Phase-1 Layout Masters (Compiled from Vector PDF)",
 } = {}) {
   if (!outPptxPath) throw new Error("compilePdfVectorSpecToMasterPptx requires `outPptxPath`");
   const phDir = path.resolve(placeholdersDir || path.join(path.dirname(path.resolve(outPptxPath)), "placeholders"));
   await fs.mkdir(phDir, { recursive: true });
 
-  const deck = Presentation.create({ title, defaultFont: "PingFang SC" });
+  const normLang = targetLang ? String(targetLang).trim().toLowerCase() : "";
+  const isEn = normLang.startsWith("en");
+  const isZh = normLang.startsWith("zh");
+  const langCode = isEn ? "en-US" : isZh ? "zh-CN" : undefined;
+  const effLatinFont = latinFont || "Calibri";
+  const effEaFont = eaFont || "PingFang SC";
+
+  const deck = Presentation.create({
+    title,
+    defaultFont: isEn ? effLatinFont : effEaFont,
+    latinFont: effLatinFont,
+    eaFont: effEaFont,
+    lang: langCode || "zh-CN",
+  });
   const pageSummary = [];
   let totalImageSlots = 0;
   let totalTextSlots = 0;
+  let hasAnyVerticalSpineSlot = false;
 
   for (let pIdx = 0; pIdx < pages.length; pIdx++) {
     const pg = pages[pIdx];
@@ -312,6 +413,7 @@ export async function compilePdfVectorSpecToMasterPptx({
     let imgCount = 0;
     let textCount = 0;
     let vecCount = 0;
+    let spineCount = 0;
 
     if (pg.pdfKind === "raster") {
       // Raster-only page inside a mixed PDF: emit non-slot decor guide so verify-master naturally flags it for visual rebuild
@@ -328,8 +430,17 @@ export async function compilePdfVectorSpecToMasterPptx({
         height: 100,
         fill: { color: "#0F172A", opacity: 0.85 },
         line: { fill: "none" },
-        text: `PDF 第 ${pg.page} 页为纯光栅位图，请按位图复刻路线手工精绘纯骨架母版`,
-        textStyle: { fontFamily: "PingFang SC", fontSize: 18, bold: true, color: "#FFFFFF", alignment: "center", verticalAlignment: "middle" },
+        text: isEn
+          ? `PDF Page ${pg.page} is raster-only — rebuild layout skeleton via the bitmap replica workflow`
+          : `PDF 第 ${pg.page} 页为纯光栅位图，请按位图复刻路线手工精绘纯骨架母版`,
+        textStyle: {
+          fontFamily: isEn ? effLatinFont : effEaFont,
+          fontSize: isEn ? 16 : 18,
+          bold: true,
+          color: "#FFFFFF",
+          alignment: "center",
+          verticalAlignment: "middle",
+        },
       });
       pageSummary.push({
         masterSlide: pIdx + 1,
@@ -350,6 +461,90 @@ export async function compilePdfVectorSpecToMasterPptx({
     const rawTexts = (pg.texts || []).map((t, idx) => ({ t, idx }));
     const rawImages = (pg.images || []).map((im, idx) => ({ im, idx }));
 
+    const resolveEffectiveBgHex = (x, y, w, h, itemZ) => {
+      const cx = x + w * 0.5;
+      const cy = y + h * 0.5;
+      let bg = pg.slideBgHex || "#FFFFFF";
+      for (const { im, idx } of rawImages) {
+        const imZ = typeof im.zOrder === "number" ? im.zOrder : 1000 + idx;
+        if (imZ > itemZ) continue;
+        if (cx >= (im.x || 0) && cx <= (im.x || 0) + (im.w || 0) && cy >= (im.y || 0) && cy <= (im.y || 0) + (im.h || 0)) {
+          if (Array.isArray(im.topRgb) && im.topRgb.length === 3) {
+            bg = "#" + im.topRgb.map((v) => clamp(Math.round(v), 0, 255).toString(16).padStart(2, "0")).join("");
+          }
+        }
+      }
+      for (const { dr, idx } of rawDrawings) {
+        const drZ = typeof dr.zOrder === "number" ? dr.zOrder : idx;
+        if (drZ > itemZ || dr.isStrokePath || !dr.fill || (dr.fillOpacity ?? 1) < 0.45) continue;
+        if (cx >= (dr.x || 0) && cx <= (dr.x || 0) + (dr.w || 0) && cy >= (dr.y || 0) && cy <= (dr.y || 0) + (dr.h || 0)) {
+          bg = dr.fill;
+        }
+      }
+      return bg;
+    };
+
+    const isReadableVerticalSpineText = (t, tIdx) => {
+      const rawTxt = String(t.text || "").trim();
+      if (!rawTxt) return false;
+      const fontPt = Number(t.fontPt) || 16;
+      if (fontPt > 30 || (t.alpha !== undefined && Number(t.alpha) < 0.45)) return false;
+      const dx = Number(t.dir?.[0] ?? 1);
+      const dy = Number(t.dir?.[1] ?? 0);
+      const rotDeg = Math.round((Math.atan2(dy, dx) * 180) / Math.PI);
+      const tw = Math.max(12, Number(t.w) || 24);
+      const th = Math.max(12, Number(t.h) || 20);
+      if (tw > 64) return false;
+      const tZ = typeof t.zOrder === "number" ? t.zOrder : 2000 + tIdx;
+      const bgHex = resolveEffectiveBgHex(Number(t.x) || 0, Number(t.y) || 0, tw, th, tZ);
+      const cr = wcagContrastHex(t.color || "#111827", bgHex);
+      if (cr < 1.8) return false;
+
+      if (Math.abs(Math.abs(rotDeg) - 90) <= 15 && th >= Math.max(44, tw * 1.35)) {
+        return true;
+      }
+      const cjkCount = (rawTxt.match(/[\u4e00-\u9fff]/g) || []).length;
+      if (isEn && Math.abs(rotDeg) < 15 && cjkCount >= 2 && tw <= (fontPt / 0.75) * 2.15 && th >= Math.max(88, tw * 2.2)) {
+        return true;
+      }
+      return false;
+    };
+
+    const computeRightClearancePx = (left, top, width, height, selfTextIdx = -1, selfDrawIdx = -1) => {
+      let rightLimit = 1260;
+      for (const { t, idx } of rawTexts) {
+        if (idx === selfTextIdx) continue;
+        const tx = Number(t.x) || 0;
+        const ty = Number(t.y) || 0;
+        const tw = Math.max(16, Number(t.w) || 24);
+        const th = Math.max(14, Number(t.h) || 20);
+        if (tx < left + width * 0.5) continue;
+        if (Math.min(top + height + 4, ty + th) - Math.max(top - 4, ty) > 0) {
+          rightLimit = Math.min(rightLimit, tx - 8);
+        }
+      }
+      for (const { dr, idx } of rawDrawings) {
+        if (idx === selfDrawIdx || dr.isStrokePath) continue;
+        const dw = Number(dr.w) || 0;
+        const dh = Number(dr.h) || 0;
+        if (dw * dh >= SLIDE_AREA * 0.22) continue;
+        if ((dr.x || 0) < left + width * 0.5) continue;
+        if (Math.min(top + height + 4, (dr.y || 0) + dh) - Math.max(top - 4, dr.y || 0) > 0) {
+          rightLimit = Math.min(rightLimit, (dr.x || 0) - 8);
+        }
+      }
+      for (const { im } of rawImages) {
+        const iw = Number(im.w) || 0;
+        const ih = Number(im.h) || 0;
+        if (iw * ih >= SLIDE_AREA * 0.35) continue;
+        if ((im.x || 0) < left + width * 0.5) continue;
+        if (Math.min(top + height + 4, (im.y || 0) + ih) - Math.max(top - 4, im.y || 0) > 0) {
+          rightLimit = Math.min(rightLimit, (im.x || 0) - 8);
+        }
+      }
+      return Math.max(0, rightLimit - (left + width));
+    };
+
     const claimedDrawingIdx = new Set();
     const claimedTextIdx = new Set();
     const fusedChips = [];
@@ -357,7 +552,7 @@ export async function compilePdfVectorSpecToMasterPptx({
     const isEligibleFusionDrawing = (dr) => {
       const w = Number(dr.w) || 0;
       const h = Number(dr.h) || 0;
-      if (w < 24 || h < 16 || dr.isStrokePath) return false;
+      if (w < 20 || h < 16 || dr.isStrokePath) return false;
       if (dr.x <= 2 && dr.y <= 2 && w >= 1270 && h >= 712 && dr.fill && (dr.fillOpacity ?? 1) >= 0.98 && !dr.stroke) {
         return false;
       }
@@ -369,9 +564,10 @@ export async function compilePdfVectorSpecToMasterPptx({
       return true;
     };
 
-    const isHorizontalRegularText = (t) => {
+    const isHorizontalRegularText = (t, tIdx) => {
       const rawTxt = String(t.text || "").trim();
       if (!rawTxt) return false;
+      if (isReadableVerticalSpineText(t, tIdx)) return false;
       const fontPt = Number(t.fontPt) || 16;
       const dx = Number(t.dir?.[0] ?? 1);
       const dy = Number(t.dir?.[1] ?? 0);
@@ -387,9 +583,13 @@ export async function compilePdfVectorSpecToMasterPptx({
     for (const { dr, idx: dIdx } of fusionCandidates) {
       const drArea = Math.max(1, dr.w * dr.h);
       const drZ = typeof dr.zOrder === "number" ? dr.zOrder : dIdx;
+      const isVerticalRibbon = dr.h >= dr.w * 1.8 && dr.w <= 96;
       const matched = [];
       for (const { t, idx: tIdx } of rawTexts) {
-        if (claimedTextIdx.has(tIdx) || !isHorizontalRegularText(t)) continue;
+        if (claimedTextIdx.has(tIdx)) continue;
+        const asSpine = isVerticalRibbon && isReadableVerticalSpineText(t, tIdx);
+        const asHoriz = isHorizontalRegularText(t, tIdx);
+        if (!asSpine && !asHoriz) continue;
         const tZ = typeof t.zOrder === "number" ? t.zOrder : 2000 + tIdx;
         if (tZ < drZ - 1) continue;
         const tw = Math.max(12, Number(t.w) || 24);
@@ -400,9 +600,9 @@ export async function compilePdfVectorSpecToMasterPptx({
         const tArea = Math.max(1, tw * th);
         const overlapMin = (ix * iy) / Math.min(drArea, tArea);
         const areaRatio = Math.max(drArea, tArea) / Math.min(drArea, tArea);
-        const maxAreaRatio = drArea <= SLIDE_AREA * 0.16 && dr.h <= 150 ? 6.5 : 2.6;
-        if (overlapMin >= 0.7 && areaRatio <= maxAreaRatio && tw <= dr.w * 1.18 && th <= dr.h * 1.35) {
-          matched.push({ t, tIdx, tZ });
+        const maxAreaRatio = asSpine || (drArea <= SLIDE_AREA * 0.16 && dr.h <= 150) ? 6.5 : 2.6;
+        if (overlapMin >= 0.7 && areaRatio <= maxAreaRatio && tw <= dr.w * 1.25 && th <= dr.h * 1.35) {
+          matched.push({ t, tIdx, tZ, asSpine });
         }
       }
       if (matched.length >= 1 && matched.length <= 2) {
@@ -413,6 +613,7 @@ export async function compilePdfVectorSpecToMasterPptx({
           dr,
           dIdx,
           texts: matched.map((m) => m.t),
+          isVerticalSpine: matched.some((m) => m.asSpine),
           zOrder: Math.max(drZ, ...matched.map((m) => m.tZ)),
         });
       }
@@ -544,8 +745,8 @@ export async function compilePdfVectorSpecToMasterPptx({
       }
 
       if (item.kind === "chip") {
-        const { dr, texts: chipTexts } = item.data;
-        const w = Math.max(24, Math.min(1280, Number(dr.w) || 24));
+        const { dr, dIdx, texts: chipTexts, isVerticalSpine } = item.data;
+        let w = Math.max(20, Math.min(1280, Number(dr.w) || 24));
         const h = Math.max(16, Math.min(720, Number(dr.h) || 16));
         const left = clamp(dr.x, 0, Math.max(0, 1280 - w));
         const top = clamp(dr.y, 0, Math.max(0, 720 - h));
@@ -555,28 +756,53 @@ export async function compilePdfVectorSpecToMasterPptx({
             : dr.fill
           : "none";
         const lineSpec = dr.stroke && (dr.strokeW || 0) > 0 ? { fill: dr.stroke, width: Math.max(0.8, dr.strokeW) } : { fill: "none" };
-        const joinedRaw = chipTexts.map((ct) => String(ct.text || "").trim()).join(
-          chipTexts.length === 2 && Math.abs(chipTexts[0].y - chipTexts[1].y) <= 8 ? " " : "\n"
-        );
-        const content = keepText ? joinedRaw : toNeutralPlaceholderText(joinedRaw);
+        const joinedRaw = chipTexts
+          .map((ct) => String(ct.text || "").trim())
+          .join(isVerticalSpine ? " " : chipTexts.length === 2 && Math.abs(chipTexts[0].y - chipTexts[1].y) <= 8 ? " " : "\n");
         const domT = chipTexts.reduce((best, cur) => (String(cur.text || "").length > String(best.text || "").length ? cur : best), chipTexts[0]);
-        const fontPt = Math.max(9, Math.min(120, Number(domT.fontPt) || 16));
-        const { fontFamily, bold, italic } = inferFontStyle(domT.font);
+        const fontPt = Math.min(120, scaleFontPtForTargetLang(domT.fontPt, joinedRaw, isEn));
+        const { fontFamily, bold, italic } = inferFontStyle(domT.font, { isEn, latinFont: effLatinFont, eaFont: effEaFont });
+
+        if (!isVerticalSpine && isEn && w <= 115 && (joinedRaw.match(/[\u4e00-\u9fff]/g) || []).length >= 2 && !(dr.svgPath && !dr.isCapsule)) {
+          const rightClear = computeRightClearancePx(left, top, w, h, -1, dIdx);
+          if (rightClear >= 32) {
+            w = Math.min(1280 - left, w + Math.min(36, Math.round(w * 0.32), Math.round(rightClear - 12)));
+          }
+        }
+
+        const inlineMaxPx = isVerticalSpine ? h : w;
+        const content = keepText
+          ? isVerticalSpine
+            ? joinedRaw.replace(/\r?\n/g, " ")
+            : joinedRaw
+          : toNeutralPlaceholderText(isVerticalSpine ? joinedRaw.replace(/\r?\n/g, "") : joinedRaw, {
+              targetLang: normLang,
+              maxWidthPx: inlineMaxPx,
+              fontPt,
+            });
         const tMidX = domT.x + (Number(domT.w) || 0) / 2;
         const drMidX = dr.x + w / 2;
-        const alignment = Math.abs(tMidX - drMidX) <= w * 0.22 ? "center" : "left";
+        const alignment = isVerticalSpine || Math.abs(tMidX - drMidX) <= w * 0.22 ? "center" : "left";
 
-        chipCount++;
         textCount++;
+        let slotName;
+        if (isVerticalSpine) {
+          spineCount++;
+          hasAnyVerticalSpineSlot = true;
+          slotName = `slot:spine_${spineCount}`;
+        } else {
+          chipCount++;
+          slotName = `slot:chip_${chipCount}`;
+        }
         const chipCfg = {
-          name: `slot:chip_${chipCount}`,
+          name: slotName,
           left,
           top,
           width: w,
           height: h,
           fill: fillSpec,
           line: lineSpec,
-          insets: { left: 3, right: 3, top: 1, bottom: 1 },
+          insets: isVerticalSpine ? { left: 4, right: 4, top: 4, bottom: 4 } : { left: 3, right: 3, top: 1, bottom: 1 },
           text: content,
           textStyle: {
             fontFamily,
@@ -648,14 +874,15 @@ export async function compilePdfVectorSpecToMasterPptx({
         const t = item.data;
         const rawTxt = String(t.text || "").trim();
         if (!rawTxt) continue;
-        const content = keepText ? rawTxt : toNeutralPlaceholderText(rawTxt);
-        const fontPt = Math.max(9, Math.min(560, Number(t.fontPt) || 16));
-        const { fontFamily, bold, italic } = inferFontStyle(t.font);
+        const rawFontPt = Math.max(9, Math.min(560, Number(t.fontPt) || 16));
+        const isSpineSlot = isReadableVerticalSpineText(t, item.order);
         const dx = Number(t.dir?.[0] ?? 1);
         const dy = Number(t.dir?.[1] ?? 0);
         const rotDeg = Math.round((Math.atan2(dy, dx) * 180) / Math.PI);
         const isRotated = Math.abs(rotDeg) >= 30;
-        const isBackgroundWatermark = isRotated || fontPt >= 140;
+        const isBackgroundWatermark = !isSpineSlot && (isRotated || rawFontPt >= 140);
+        const fontPt = isBackgroundWatermark ? rawFontPt : scaleFontPtForTargetLang(rawFontPt, rawTxt, isEn);
+        const { fontFamily, bold, italic } = inferFontStyle(t.font, { isEn, latinFont: effLatinFont, eaFont: effEaFont });
         const textColor =
           t.alpha !== undefined && Number(t.alpha) < 0.99
             ? { color: t.color || "#111827", opacity: Math.max(0.05, Number(t.alpha)) }
@@ -666,7 +893,12 @@ export async function compilePdfVectorSpecToMasterPptx({
         let width = Math.max(24, Number(t.w) || fontPt * 2);
         let height = Math.max(20, Number(t.h) || fontPt * 1.45);
 
-        if (isRotated && Math.abs(Math.abs(rotDeg) - 90) <= 15) {
+        if (isSpineSlot) {
+          width = Math.max(28, Math.round((Number(t.w) || fontPt * 1.5) + 8));
+          height = Math.max(72, Math.round((Number(t.h) || fontPt * 4) + 16));
+          left = clamp(left - 4, 0, Math.max(0, 1280 - width));
+          top = clamp(top - 8, 0, Math.max(0, 720 - height));
+        } else if (isRotated && Math.abs(Math.abs(rotDeg) - 90) <= 15) {
           const cx = left + width / 2;
           const cy = top + height / 2;
           const unrotW = Math.max(40, height + 16);
@@ -685,10 +917,34 @@ export async function compilePdfVectorSpecToMasterPptx({
           height = Math.min(720, Math.max(height, Math.round(fontPt * 1.38)));
           left = clamp(left, 0, Math.max(0, 1280 - width));
           top = clamp(top, 0, Math.max(0, 720 - height));
+          if (isEn && !isBackgroundWatermark && (rawTxt.match(/[\u4e00-\u9fff]/g) || []).length >= 2 && width <= 220) {
+            const rightClear = computeRightClearancePx(left, top, width, height, item.order, -1);
+            if (rightClear >= 18) {
+              width = Math.min(1280 - left, width + Math.min(Math.round(width * 0.45), Math.round(rightClear)));
+            }
+          }
         }
 
+        const cleanedRaw = isSpineSlot ? rawTxt.replace(/\r?\n/g, "") : rawTxt;
+        const content = keepText
+          ? isSpineSlot
+            ? rawTxt.replace(/\r?\n/g, " ")
+            : rawTxt
+          : toNeutralPlaceholderText(cleanedRaw, {
+              targetLang: isBackgroundWatermark ? "" : normLang,
+              maxWidthPx: isSpineSlot ? height : width,
+              fontPt,
+            });
+
         textCount++;
-        const name = isBackgroundWatermark ? `decor:text_${textCount}` : `slot:text_${textCount}`;
+        let name;
+        if (isSpineSlot) {
+          spineCount++;
+          hasAnyVerticalSpineSlot = true;
+          name = `slot:spine_${spineCount}`;
+        } else {
+          name = isBackgroundWatermark ? `decor:text_${textCount}` : `slot:text_${textCount}`;
+        }
         s.shapes.add({
           name,
           geometry: "textbox",
@@ -696,7 +952,8 @@ export async function compilePdfVectorSpecToMasterPptx({
           top,
           width,
           height,
-          rotation: isRotated ? rotDeg : 0,
+          rotation: isSpineSlot ? 0 : isRotated ? rotDeg : 0,
+          insets: isSpineSlot ? { left: 4, right: 4, top: 4, bottom: 4 } : undefined,
           text: content,
           textStyle: {
             fontFamily,
@@ -704,8 +961,9 @@ export async function compilePdfVectorSpecToMasterPptx({
             bold,
             italic,
             color: textColor,
+            alignment: isSpineSlot ? "center" : undefined,
             verticalAlignment: "middle",
-            lineSpacing: 1.15,
+            lineSpacing: isEn && !isBackgroundWatermark ? 1.18 : 1.15,
           },
         });
       }
@@ -721,19 +979,83 @@ export async function compilePdfVectorSpecToMasterPptx({
       expectedImageCount: pg.expectedImageCount ?? imgCount,
       emittedImageSlots: imgCount,
       emittedTextSlots: textCount,
+      emittedSpineSlots: spineCount,
       emittedVectors: vecCount,
     });
   }
 
   const absOut = path.resolve(outPptxPath);
   await fs.mkdir(path.dirname(absOut), { recursive: true });
-  await deck.save(absOut);
+
+  let outBuf = deck.toPptxBuffer();
+  if (hasAnyVerticalSpineSlot || langCode) {
+    const zipMap = readZipBuffer(outBuf);
+    if (langCode) {
+      for (const [partName, buf] of zipMap.entries()) {
+        if (!/^ppt\/theme\/theme\d+\.xml$/.test(partName)) continue;
+        let themeXml = buf.toString("utf8");
+        themeXml = themeXml.replace(
+          /<a:(majorFont|minorFont)>([\s\S]*?)<\/a:\1>/g,
+          (_m, tag, inner) => {
+            let nextInner = inner.replace(
+              /<a:latin\b([^>]*)\btypeface="[^"]*"([^>]*)\/>/,
+              `<a:latin$1typeface="${escapeXmlAttr(effLatinFont)}"$2/>`
+            );
+            nextInner = nextInner.replace(
+              /<a:ea\b([^>]*)\btypeface="[^"]*"([^>]*)\/>/,
+              `<a:ea$1typeface="${escapeXmlAttr(effEaFont)}"$2/>`
+            );
+            return `<a:${tag}>${nextInner}</a:${tag}>`;
+          }
+        );
+        zipMap.set(partName, Buffer.from(themeXml, "utf8"));
+      }
+    }
+    for (const [partName, buf] of zipMap.entries()) {
+      if (!/^ppt\/slides\/slide\d+\.xml$/.test(partName)) continue;
+      let slideXml = buf.toString("utf8");
+      if (hasAnyVerticalSpineSlot && slideXml.includes('name="slot:spine_')) {
+        slideXml = slideXml.replace(/<p:sp\b[\s\S]*?<\/p:sp>/g, (spBlock) => {
+          if (!/<p:cNvPr\b[^>]*\bname="slot:spine_[^"]*"/.test(spBlock)) return spBlock;
+          return spBlock.replace(/<a:bodyPr\b([^>]*?)(\/?)>/, (_b, attrs, selfClose) => {
+            if (/\bvert="[^"]*"/.test(attrs)) {
+              return `<a:bodyPr${attrs.replace(/\bvert="[^"]*"/, 'vert="vert270"')}${selfClose}>`;
+            }
+            return `<a:bodyPr vert="vert270"${attrs}${selfClose}>`;
+          });
+        });
+      }
+      if (langCode) {
+        slideXml = slideXml.replace(
+          /<a:(?:rPr|defRPr|endParaRPr)\b[\s\S]*?<\/a:(?:rPr|defRPr|endParaRPr)>|<a:(?:rPr|defRPr|endParaRPr)\b[^>]*\/>/g,
+          (rTag) =>
+            patchRPrDualScriptFonts(rTag, {
+              latinFont: effLatinFont,
+              eaFont: effEaFont,
+              lang: langCode,
+            })
+        );
+      }
+      zipMap.set(partName, Buffer.from(slideXml, "utf8"));
+    }
+    const ordered = [];
+    if (zipMap.has("[Content_Types].xml")) {
+      ordered.push({ name: "[Content_Types].xml", data: zipMap.get("[Content_Types].xml") });
+    }
+    for (const [name, data] of zipMap.entries()) {
+      if (name !== "[Content_Types].xml") ordered.push({ name, data });
+    }
+    outBuf = buildZipBuffer(ordered);
+  }
+
+  await fs.writeFile(absOut, outBuf);
   return {
     outPptxPath: absOut,
     placeholdersDir: phDir,
     slideCount: pages.length,
     totalImageSlots,
     totalTextSlots,
+    targetLang: langCode || undefined,
     pageSummary,
   };
 }

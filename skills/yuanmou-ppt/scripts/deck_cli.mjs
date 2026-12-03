@@ -27,6 +27,7 @@ import {
   applyAlphaMaskToImage,
   parsePageSelectionSpec,
   compilePdfVectorSpecToMasterPptx,
+  extractDesignSpec,
   checkSkillUpdate,
   selfUpdateSkill,
 } from "../packages/pptx-kit/index.mjs";
@@ -202,6 +203,9 @@ async function main() {
       "allow-unverified-master": { type: "boolean" },
       "pdf-spec": { type: "string" },
       pages: { type: "string" },
+      "target-lang": { type: "string" },
+      "latin-font": { type: "string" },
+      "ea-font": { type: "string" },
       "keep-text": { type: "boolean" },
       "allow-unslotted": { type: "boolean" },
       "no-preserve-history": { type: "boolean" },
@@ -349,6 +353,43 @@ async function main() {
     return;
   }
 
+  if (cmd === "extract-spec") {
+    const rawSource = values.source || values.pptx || values.pdf || values.ref || positionals[1] || "";
+    if (!rawSource) {
+      throw new Error(
+        "extract-spec requires --source <path.pptx|path.pdf> [--target-lang en|zh] [--out ./work/design_spec.json]"
+      );
+    }
+    const spec = await extractDesignSpec(rawSource, {
+      targetLang: values["target-lang"] || "en",
+      latinFont: values["latin-font"],
+      eaFont: values["ea-font"],
+      pages: values.pages,
+      outPath: values.out,
+    });
+    if (values.out) {
+      console.log(
+        JSON.stringify(
+          {
+            ok: true,
+            schema: spec.schema,
+            specPath: path.resolve(values.out),
+            source: spec.source,
+            typography: spec.typography,
+            slotCount: spec.slotContracts.length,
+            imageCount: spec.imageAudit.length,
+            reviewImageCount: spec.imageAudit.filter((x) => x.classification !== "photo_or_asset_keep").length,
+          },
+          null,
+          2
+        )
+      );
+    } else {
+      console.log(JSON.stringify(spec, null, 2));
+    }
+    return;
+  }
+
   if (cmd === "inspect") {
     const { manifest } = await inspectTemplateDeck({
       pptxPath: values.pptx || positionals[1],
@@ -369,12 +410,37 @@ async function main() {
 
   if (cmd === "prepare-starter") {
     const map = JSON.parse(await fs.readFile(path.resolve(values.map), "utf8"));
-    await prepareStarterDeck({
+    const starter = await prepareStarterDeck({
       pptxPath: values.source || values.pptx,
       map,
       outPptxPath: values.out,
+      targetLang: values["target-lang"],
+      latinFont: values["latin-font"],
+      eaFont: values["ea-font"],
     });
-    console.log(JSON.stringify({ ok: true, starterPptx: path.resolve(values.out) }, null, 2));
+    console.log(
+      JSON.stringify(
+        {
+          ok: true,
+          starterPptx: path.resolve(values.out),
+          ...(starter.lastLanguageAdaptation
+            ? {
+                languageAdaptation: {
+                  targetLang: starter.lastLanguageAdaptation.targetLang,
+                  latinFont: starter.lastLanguageAdaptation.latinFont,
+                  eaFont: starter.lastLanguageAdaptation.eaFont,
+                  adaptedShapes: starter.lastLanguageAdaptation.adaptedShapes,
+                  verticalSpinesConverted: starter.lastLanguageAdaptation.verticalSpinesConverted,
+                  horizontalPillsFlipped: starter.lastLanguageAdaptation.horizontalPillsFlipped,
+                  chipsWidened: starter.lastLanguageAdaptation.chipsWidened,
+                },
+              }
+            : {}),
+        },
+        null,
+        2
+      )
+    );
     return;
   }
 
@@ -532,6 +598,9 @@ async function main() {
       outPptxPath: outPptx,
       placeholdersDir,
       keepText: Boolean(values["keep-text"]),
+      targetLang: values["target-lang"],
+      latinFont: values["latin-font"],
+      eaFont: values["ea-font"],
       title: values.title || `Phase-1 Pure Masters (${path.basename(absPdf)})`,
     });
 
@@ -1169,7 +1238,7 @@ async function main() {
   }
 
   throw new Error(
-    `Unknown command "${cmd}". Expected: check-env | check-update | update | pdf-to-master | verify-master | verify | assemble | make-brush | mask-image | inspect | validate-plan | prepare-starter | audit-fidelity | finalize | render | inspect-ref | diff`
+    `Unknown command "${cmd}". Expected: check-env | check-update | update | extract-spec | pdf-to-master | verify-master | verify | assemble | make-brush | mask-image | inspect | validate-plan | prepare-starter | audit-fidelity | finalize | render | inspect-ref | diff`
   );
 }
 

@@ -3,6 +3,7 @@
 import { createHash } from "node:crypto";
 import { pxToEmu } from "./units.mjs";
 import { renderFillXml, resolveColorSpec } from "./tokens.mjs";
+import { normalizeLangTag, resolveFontPair, resolveProofingLang } from "./richtext.mjs";
 import { buildZipBuffer, escapeXmlAttr, escapeXmlText } from "./xml.mjs";
 
 const XML_HEADER = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n';
@@ -37,13 +38,21 @@ function toHex6(colorInput, fallback) {
  * Builds an OOXML `ppt/notesSlides/notesSlideN.xml` part from plain text,
  * preserving multi-line breaks as distinct `<a:p>` paragraphs.
  */
-export function buildNotesSlideXml(notesText) {
-  const lines = String(notesText ?? "").replace(/\r\n?/g, "\n").split("\n");
+export function buildNotesSlideXml(notesText, options = {}) {
+  const rawNotes = String(notesText ?? "");
+  const proofing = resolveProofingLang({
+    explicitLang: options.lang,
+    deckLang: options.deckLang,
+    runText: rawNotes,
+  });
+  const langAttr = escapeXmlAttr(proofing.lang);
+  const altLangAttr = escapeXmlAttr(proofing.altLang);
+  const lines = rawNotes.replace(/\r\n?/g, "\n").split("\n");
   const paragraphsXml = lines
     .map((line) =>
       line.length > 0
-        ? `<a:p><a:r><a:rPr lang="zh-CN" dirty="0"/><a:t>${escapeXmlText(line)}</a:t></a:r></a:p>`
-        : `<a:p><a:endParaRPr lang="zh-CN" dirty="0"/></a:p>`
+        ? `<a:p><a:r><a:rPr lang="${langAttr}" altLang="${altLangAttr}" dirty="0"/><a:t>${escapeXmlText(line)}</a:t></a:r></a:p>`
+        : `<a:p><a:endParaRPr lang="${langAttr}" altLang="${altLangAttr}" dirty="0"/></a:p>`
     )
     .join("");
   return (
@@ -59,7 +68,7 @@ export function buildNotesSlideXml(notesText) {
   );
 }
 
-function buildThemeXml(themePalette = {}, defaultFont = "Microsoft YaHei") {
+function buildThemeXml(themePalette = {}, defaultFont = "Microsoft YaHei", fontOpts = {}) {
   const p = {
     dk1: toHex6(themePalette.dk1, DEFAULT_THEME_PALETTE.dk1),
     lt1: toHex6(themePalette.lt1, DEFAULT_THEME_PALETTE.lt1),
@@ -75,7 +84,14 @@ function buildThemeXml(themePalette = {}, defaultFont = "Microsoft YaHei") {
     folHlink: toHex6(themePalette.folHlink, DEFAULT_THEME_PALETTE.folHlink),
   };
 
-  const fontAttr = escapeXmlAttr(defaultFont);
+  const fontPair = resolveFontPair({
+    defaultFont,
+    defaultLatinFont: fontOpts.latinFont ?? themePalette.latinFont,
+    defaultEaFont: fontOpts.eaFont ?? themePalette.eaFont,
+  });
+  const latinAttr = escapeXmlAttr(fontPair.latin);
+  const eaAttr = escapeXmlAttr(fontPair.ea);
+  const csAttr = escapeXmlAttr(fontPair.cs);
 
   return (
     XML_HEADER +
@@ -96,8 +112,8 @@ function buildThemeXml(themePalette = {}, defaultFont = "Microsoft YaHei") {
     `<a:folHlink><a:srgbClr val="${p.folHlink}"/></a:folHlink>` +
     `</a:clrScheme>` +
     `<a:fontScheme name="Yuanmou Typography">` +
-    `<a:majorFont><a:latin typeface="${fontAttr}"/><a:ea typeface="${fontAttr}"/><a:cs typeface="${fontAttr}"/></a:majorFont>` +
-    `<a:minorFont><a:latin typeface="${fontAttr}"/><a:ea typeface="${fontAttr}"/><a:cs typeface="${fontAttr}"/></a:minorFont>` +
+    `<a:majorFont><a:latin typeface="${latinAttr}"/><a:ea typeface="${eaAttr}"/><a:cs typeface="${csAttr}"/></a:majorFont>` +
+    `<a:minorFont><a:latin typeface="${latinAttr}"/><a:ea typeface="${eaAttr}"/><a:cs typeface="${csAttr}"/></a:minorFont>` +
     `</a:fontScheme>` +
     // Clean zero-dirty-shadow format scheme!
     `<a:fmtScheme name="Yuanmou Clean Format">` +
@@ -139,6 +155,39 @@ function buildRelsXml(rels) {
   return XML_HEADER + `<Relationships xmlns="${NS_PR}">${items}</Relationships>`;
 }
 
+function inferDeckProofingLang(presentation, slides) {
+  const explicit = normalizeLangTag(presentation.lang ?? presentation.theme?.lang);
+  if (explicit) return explicit;
+
+  const chunks = [];
+  for (const slide of slides) {
+    for (const el of slide._elements || []) {
+      if (el.text && typeof el.text.toPlainString === "function") {
+        chunks.push(el.text.toPlainString());
+      } else if (el.kind === "table" && Array.isArray(el._grid)) {
+        for (const row of el._grid) {
+          for (const cell of row) {
+            if (cell?.text?.toPlainString) chunks.push(cell.text.toPlainString());
+          }
+        }
+      } else if (el.kind === "chart") {
+        if (el.title) chunks.push(el.title);
+        if (Array.isArray(el.categories)) chunks.push(...el.categories);
+        if (Array.isArray(el._series)) {
+          for (const s of el._series) {
+            const raw = s._rawName !== undefined ? s._rawName : s.name;
+            if (raw) chunks.push(raw);
+          }
+        }
+      }
+    }
+    if (slide.notes?.text) chunks.push(slide.notes.text);
+  }
+  const joinedSlides = chunks.join(" ").trim();
+  const sample = joinedSlides || String(presentation._explicitTitle || "");
+  return resolveProofingLang({ runText: sample }).lang;
+}
+
 /**
  * Compiles a `Presentation` instance into a valid `.pptx` PKZIP Buffer.
  */
@@ -166,6 +215,8 @@ export function buildPptxBuffer(presentation) {
   };
 
   const slides = presentation.slides.items;
+  const deckLang = inferDeckProofingLang(presentation, slides);
+  const explicitDeckLang = normalizeLangTag(presentation.lang ?? presentation.theme?.lang);
   const cx = pxToEmu(presentation.slideSize.width);
   const cy = pxToEmu(presentation.slideSize.height);
   const notesOverrides = [];
@@ -274,7 +325,10 @@ export function buildPptxBuffer(presentation) {
       });
       notesOverrides.push(`/ppt/notesSlides/notesSlide${slideNum}.xml`);
 
-      const notesXml = buildNotesSlideXml(slide.notes.text);
+      const notesXml = buildNotesSlideXml(slide.notes.text, {
+        lang: slide.lang ?? explicitDeckLang,
+        deckLang,
+      });
 
       entries.push({ name: `ppt/notesSlides/notesSlide${slideNum}.xml`, data: notesXml });
       entries.push({
@@ -336,7 +390,10 @@ export function buildPptxBuffer(presentation) {
 
   entries.push({
     name: "ppt/theme/theme1.xml",
-    data: buildThemeXml(presentation.theme, presentation.defaultFont),
+    data: buildThemeXml(presentation.theme, presentation.defaultFont, {
+      latinFont: presentation.latinFont,
+      eaFont: presentation.eaFont,
+    }),
   });
 
   // 4. Presentation root & supporting XML parts
@@ -367,7 +424,7 @@ export function buildPptxBuffer(presentation) {
     (sldIdEntries.length ? `<p:sldIdLst>${sldIdEntries.join("")}</p:sldIdLst>` : "") +
     `<p:sldSz cx="${cx}" cy="${cy}"/>` +
     `<p:notesSz cx="6858000" cy="9144000"/>` +
-    `<p:defaultTextStyle><a:defPPr><a:defRPr lang="zh-CN"/></a:defPPr></p:defaultTextStyle>` +
+    `<p:defaultTextStyle><a:defPPr><a:defRPr lang="${escapeXmlAttr(deckLang)}"/></a:defPPr></p:defaultTextStyle>` +
     `</p:presentation>`;
 
   entries.push({ name: "ppt/presentation.xml", data: presentationXml });

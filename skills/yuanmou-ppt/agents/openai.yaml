@@ -1,7 +1,7 @@
 interface:
-  display_name: "Yuanmou PPT (AI PPT Generator & 1:1 Editable PPTX)"
-  short_description: "一句话从零策划整套商业PPT / 1:1图片与PDF矢量复刻 / 既有PPTX无损改版 / 内嵌Excel图表（自带1.6W+免登录版式库与6大门禁组全链路质检）"
-  default_prompt: "请按 yuanmou-ppt 技能规范先确认本次任务走哪条路线（纯大纲 / 既有PPTX改版 / 参考图复刻 / 从零策划选版），产出100%原生可编辑成果并完成质检。"
+  display_name: "Yuanmou PPT (Marketing, Pitch & 1:1 Editable PPTX)"
+  short_description: "Agency-grade editable .pptx generator, 13,000+ 4A campaign/business layouts, 1:1 screenshot/PDF vector replica, ZH-EN deck reflow & live .xlsx charts"
+  default_prompt: "Route this task per yuanmou-ppt (outline only / legacy .pptx surgery / cross-lingual ZH-EN spec reflow / 1:1 reference replica / from-scratch 13,000+ layout selection), build a 100% native editable .pptx in my target language, and run full QA verification."
 policy:
   products:
     - chatgpt

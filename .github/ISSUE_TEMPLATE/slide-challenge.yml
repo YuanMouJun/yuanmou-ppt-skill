@@ -1,0 +1,61 @@
+name: "🎯 1:1 Slide Replica / ZH↔EN Cross-Lingual Challenge"
+description: "Drop a tough public slide screenshot, PDF page, or ZH↔EN reflow test (Zero NDA!) to challenge the OOXML engine."
+title: "[Challenge]: "
+labels: ["slide-challenge", "showcase-candidate"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        ### 🎯 Challenge the Engine (Zero-NDA Public Slide Test)
+        Real agency and brand decks are bound by client NDAs—so instead of asking for confidential client files, **drop any tough public slide screenshot** (from a public keynote, Behance/Pinterest board, public industry report, or agency tear-down) that breaks HTML-to-PPTX or screenshot-based AI slide tools.
+        Selected challenges are compiled into **100% native editable `.pptx` files** (with live `.xlsx` workbooks) and posted right back in the thread!
+
+  - type: dropdown
+    id: challenge_type
+    attributes:
+      label: Challenge Category
+      options:
+        - "1:1 Screenshot / PDF to Native Editable .pptx"
+        - "Cross-Lingual Reflow (ZH Brand Deck → Style-Consistent EN Pitch)"
+        - "Cross-Lingual Reflow (EN Global Deck → ZH Brand Proposal)"
+        - "Complex Chart + Merged Table Reconstruction (Live .xlsx)"
+        - "Organic Brush / Alpha Glass / Diamond Photo Collage"
+    validations:
+      required: true
+
+  - type: textarea
+    id: reference_slide
+    attributes:
+      label: Public Slide Screenshot or PDF Page
+      description: Drag and drop 1–2 public slide images here (or paste a public URL). Do NOT upload confidential or NDA-protected client material.
+      placeholder: "Paste or drag-and-drop your public slide image here..."
+    validations:
+      required: true
+
+  - type: dropdown
+    id: target_lang
+    attributes:
+      label: Target Output Language
+      options:
+        - "English (en-US · Calibri / Aptos / Inter + live English .xlsx)"
+        - "Simplified Chinese (zh-CN · PingFang SC / Microsoft YaHei)"
+        - "Bilingual Comparison (Both ZH & EN .pptx)"
+    validations:
+      required: true
+
+  - type: textarea
+    id: tricky_elements
+    attributes:
+      label: What Makes This Slide Hard?
+      description: Point out the geometry, typography, or data elements you want verified (e.g., 1.8x–2.5x CJK→Latin expansion, rotated spine labels, translucent glass cards, multi-series Excel charts).
+      placeholder: "e.g., Narrow pill tags that usually clip in English, 45° diamond photo frames, + dual-series bar chart..."
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: public_confirmation
+    attributes:
+      label: Public & Non-Confidential Confirmation
+      options:
+        - label: "I confirm this reference image is publicly available / non-confidential and can be showcased as a downloadable `.pptx` example."
+          required: true

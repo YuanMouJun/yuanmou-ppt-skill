@@ -3,6 +3,7 @@
 import { createHash } from "node:crypto";
 import { parseFontSizeToHundredthsPt, pxToEmu } from "./units.mjs";
 import { renderFillXml, renderLineXml } from "./tokens.mjs";
+import { DEFAULT_FONT_FAMILY, resolveFontPair } from "./richtext.mjs";
 import { buildZipBuffer, escapeXmlAttr, escapeXmlText } from "./xml.mjs";
 
 const XML_HEADER = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n';
@@ -38,10 +39,53 @@ function excelColName(col1Based) {
   return out;
 }
 
-function renderChartTxPr({ typeface, fontSize = 12, bold = false, color = "#475569", rotationDeg }) {
+export function resolveChartLocale({ lang, title = "", categories = [], series = [] } = {}) {
+  if (typeof lang === "string" && lang.trim()) {
+    return lang.trim().toLowerCase().startsWith("en") ? "en-US" : "zh-CN";
+  }
+  const sampleParts = [String(title || "")];
+  if (Array.isArray(categories)) {
+    for (const c of categories) sampleParts.push(String(c ?? ""));
+  }
+  if (Array.isArray(series)) {
+    for (const s of series) {
+      if (s && typeof s === "object") {
+        const sName = s._rawName !== undefined ? s._rawName : (s.name || "");
+        sampleParts.push(String(sName));
+      }
+    }
+  }
+  const combined = sampleParts.join(" ");
+  if (!/[\u4e00-\u9fff]/.test(combined) && /[A-Za-z]/.test(combined)) {
+    return "en-US";
+  }
+  return "zh-CN";
+}
+
+function renderChartTxPr({
+  typeface = DEFAULT_FONT_FAMILY,
+  defaultFont = DEFAULT_FONT_FAMILY,
+  latinFont,
+  eaFont,
+  lang = "zh-CN",
+  fontSize = 12,
+  bold = false,
+  color = "#475569",
+  rotationDeg,
+}) {
   const sz = parseFontSizeToHundredthsPt(fontSize, 12);
   const bAttr = bold ? ' b="1"' : "";
-  const fAttr = escapeXmlAttr(typeface);
+  const fontPair = resolveFontPair({
+    fontFamily: typeface,
+    defaultFont,
+    defaultLatinFont: latinFont,
+    defaultEaFont: eaFont,
+  });
+  const latinAttr = escapeXmlAttr(fontPair.latin);
+  const eaAttr = escapeXmlAttr(fontPair.ea);
+  const csAttr = escapeXmlAttr(fontPair.cs);
+  const langAttr = escapeXmlAttr(lang);
+  const altLangAttr = lang.toLowerCase().startsWith("en") ? "zh-CN" : "en-US";
   const bodyPrXml =
     typeof rotationDeg === "number" && rotationDeg !== 0
       ? `<a:bodyPr rot="${Math.round(rotationDeg * 60000)}" vert="horz"/>`
@@ -51,11 +95,11 @@ function renderChartTxPr({ typeface, fontSize = 12, bold = false, color = "#4755
     bodyPrXml +
     `<a:lstStyle/>` +
     `<a:p><a:pPr>` +
-    `<a:defRPr lang="zh-CN" altLang="en-US" sz="${sz}"${bAttr}>` +
+    `<a:defRPr lang="${langAttr}" altLang="${altLangAttr}" sz="${sz}"${bAttr}>` +
     renderFillXml(color) +
-    `<a:latin typeface="${fAttr}"/><a:ea typeface="${fAttr}"/><a:cs typeface="${fAttr}"/>` +
+    `<a:latin typeface="${latinAttr}"/><a:ea typeface="${eaAttr}"/><a:cs typeface="${csAttr}"/>` +
     `</a:defRPr>` +
-    `</a:pPr><a:endParaRPr lang="zh-CN"/></a:p>` +
+    `</a:pPr><a:endParaRPr lang="${langAttr}"/></a:p>` +
     `</c:txPr>`
   );
 }
@@ -64,15 +108,24 @@ function renderChartTxPr({ typeface, fontSize = 12, bold = false, color = "#4755
  * Generates a genuine, self-contained OpenXML `.xlsx` workbook buffer (`ppt/embeddings/Microsoft_Excel_WorksheetN.xlsx`)
  * so charts are double-click editable in PowerPoint & WPS (武器 13).
  */
-export function buildChartWorkbookBuffer(categories, seriesList) {
+export function buildChartWorkbookBuffer(categories, seriesList = [], options = {}) {
+  const optObj = typeof options === "string" ? { lang: options } : options || {};
+  const locale = resolveChartLocale({
+    lang: optObj.lang,
+    title: optObj.title,
+    categories,
+    series: seriesList,
+  });
+  const catHeader = locale === "en-US" ? "Category" : "类别";
   const rowsXml = [];
 
-  // Row 1: Header ("类别", Series1, Series2, ...)
+  // Row 1: Header ("Category" | "类别", Series 1 | 系列1, ...)
   const headerCells = [
-    `<c r="A1" t="inlineStr"><is><t>类别</t></is></c>`,
+    `<c r="A1" t="inlineStr"><is><t>${catHeader}</t></is></c>`,
     ...seriesList.map((s, sIdx) => {
       const col = excelColName(sIdx + 2);
-      return `<c r="${col}1" t="inlineStr"><is><t>${escapeXmlText(s.name || `系列${sIdx + 1}`)}</t></is></c>`;
+      const fallbackName = locale === "en-US" ? `Series ${sIdx + 1}` : `系列${sIdx + 1}`;
+      return `<c r="${col}1" t="inlineStr"><is><t>${escapeXmlText(s.name || fallbackName)}</t></is></c>`;
     }),
   ];
   rowsXml.push(`<row r="1">${headerCells.join("")}</row>`);
@@ -180,9 +233,23 @@ export class ChartElement {
     this.title = cfg.title || "";
     this.titleTextStyle = cfg.titleTextStyle || { fontSize: 16, bold: true, color: "#0F172A" };
     this.categories = Array.isArray(cfg.categories) ? [...cfg.categories] : ["Q1", "Q2", "Q3", "Q4"];
+    this.fontFamily = cfg.fontFamily || null;
+    this.latinFont = cfg.latinFont || null;
+    this.eaFont = cfg.eaFont || null;
+    this.lang = cfg.lang || null;
+
     const rawSeries = Array.isArray(cfg.series) ? cfg.series : [];
+    const inheritedLang =
+      this.lang ?? slide?.lang ?? slide?.presentation?.lang ?? slide?.presentation?.theme?.lang;
+    const initialLocale = resolveChartLocale({
+      lang: inheritedLang,
+      title: this.title,
+      categories: this.categories,
+      series: rawSeries,
+    });
     this._series = rawSeries.map((s, idx) => ({
-      name: s.name || `系列 ${idx + 1}`,
+      _rawName: s.name || "",
+      name: s.name || (initialLocale === "en-US" ? `Series ${idx + 1}` : `系列 ${idx + 1}`),
       values: Array.isArray(s.values) ? [...s.values] : [],
       fill: s.fill || s.color || DEFAULT_SERIES_PALETTE[idx % DEFAULT_SERIES_PALETTE.length],
       pointFills: Array.isArray(s.pointFills) ? s.pointFills : null,
@@ -211,7 +278,6 @@ export class ChartElement {
     this.chartFill = cfg.chartFill || "none";
     this.chartLine = cfg.chartLine || { style: "solid", fill: "none", width: 0 };
     this.plotAreaFill = cfg.plotAreaFill || "none";
-    this.fontFamily = cfg.fontFamily || null;
 
     const self = this;
     this.series = {
@@ -238,8 +304,31 @@ export class ChartElement {
     return this;
   }
 
-  buildChartSpaceAndWorkbook(defaultFont = "Microsoft YaHei") {
+  buildChartSpaceAndWorkbook(defaultFont = DEFAULT_FONT_FAMILY, options = {}) {
     const typeface = this.fontFamily || defaultFont;
+    const resolvedLatinFont = this.latinFont || options.latinFont;
+    const resolvedEaFont = this.eaFont || options.eaFont;
+    const seriesForLocale = this._series.map((s, idx) => ({
+      _rawName:
+        s.name !== `系列 ${idx + 1}` && s.name !== `Series ${idx + 1}`
+          ? s.name
+          : (s._rawName ?? ""),
+      name: s.name,
+    }));
+    const chartLocale = resolveChartLocale({
+      lang: this.lang || options.lang,
+      title: this.title,
+      categories: this.categories,
+      series: seriesForLocale,
+    });
+    const resolvedSeries = this._series.map((s, idx) => {
+      const isAutoDefault =
+        !s._rawName && (s.name === `系列 ${idx + 1}` || s.name === `Series ${idx + 1}`);
+      return {
+        ...s,
+        name: isAutoDefault ? (chartLocale === "en-US" ? `Series ${idx + 1}` : `系列 ${idx + 1}`) : s.name,
+      };
+    });
     const cats = this.categories;
     const nCats = cats.length;
     const lastRow = Math.max(2, nCats + 1);
@@ -249,7 +338,7 @@ export class ChartElement {
     const isAreaLike = this.chartType === "area";
 
     // Build `<c:ser>` list
-    const serXmlList = this._series.map((s, sIdx) => {
+    const serXmlList = resolvedSeries.map((s, sIdx) => {
       const col = excelColName(sIdx + 2);
       const nameFormula = `Sheet1!$${col}$1`;
       const valFormula = `Sheet1!$${col}$2:$${col}$${lastRow}`;
@@ -335,6 +424,10 @@ export class ChartElement {
       : "";
     const dlTxPr = renderChartTxPr({
       typeface,
+      defaultFont,
+      latinFont: resolvedLatinFont,
+      eaFont: resolvedEaFont,
+      lang: chartLocale,
       fontSize: this.dataLabels.textStyle?.fontSize ?? 11.5,
       bold: this.dataLabels.textStyle?.bold ?? true,
       color: this.dataLabels.textStyle?.color ?? "#334155",
@@ -424,6 +517,10 @@ export class ChartElement {
 
       const catAxTxPr = renderChartTxPr({
         typeface,
+        defaultFont,
+        latinFont: resolvedLatinFont,
+        eaFont: resolvedEaFont,
+        lang: chartLocale,
         fontSize: this.xAxis.textStyle?.fontSize ?? 12,
         bold: Boolean(this.xAxis.textStyle?.bold),
         color: this.xAxis.textStyle?.color ?? "#475569",
@@ -431,6 +528,10 @@ export class ChartElement {
       });
       const valAxTxPr = renderChartTxPr({
         typeface,
+        defaultFont,
+        latinFont: resolvedLatinFont,
+        eaFont: resolvedEaFont,
+        lang: chartLocale,
         fontSize: this.yAxis.textStyle?.fontSize ?? 11.5,
         bold: Boolean(this.yAxis.textStyle?.bold),
         color: this.yAxis.textStyle?.color ?? "#64748B",
@@ -493,11 +594,17 @@ export class ChartElement {
       const tSz = parseFontSizeToHundredthsPt(this.titleTextStyle.fontSize ?? 16, 16);
       const tBold = this.titleTextStyle.bold !== false ? ' b="1"' : "";
       const tFill = renderFillXml(this.titleTextStyle.color || "#0F172A");
-      const fAttr = escapeXmlAttr(typeface);
+      const titleFontPair = resolveFontPair({
+        fontFamily: this.titleTextStyle.fontFamily || typeface,
+        latinFont: this.titleTextStyle.latinFont || resolvedLatinFont,
+        eaFont: this.titleTextStyle.eaFont || resolvedEaFont,
+        defaultFont,
+      });
+      const tAltLang = chartLocale === "en-US" ? "zh-CN" : "en-US";
       titleXml =
         `<c:title><c:tx><c:rich><a:bodyPr/><a:lstStyle/>` +
         `<a:p><a:pPr><a:defRPr sz="${tSz}"${tBold}/></a:pPr>` +
-        `<a:r><a:rPr lang="zh-CN" sz="${tSz}"${tBold}>${tFill}<a:latin typeface="${fAttr}"/><a:ea typeface="${fAttr}"/><a:cs typeface="${fAttr}"/></a:rPr>` +
+        `<a:r><a:rPr lang="${escapeXmlAttr(chartLocale)}" altLang="${tAltLang}" sz="${tSz}"${tBold}>${tFill}<a:latin typeface="${escapeXmlAttr(titleFontPair.latin)}"/><a:ea typeface="${escapeXmlAttr(titleFontPair.ea)}"/><a:cs typeface="${escapeXmlAttr(titleFontPair.cs)}"/></a:rPr>` +
         `<a:t>${escapeXmlText(this.title.trim())}</a:t></a:r></a:p>` +
         `</c:rich></c:tx><c:overlay val="0"/></c:title><c:autoTitleDeleted val="0"/>`;
     }
@@ -508,6 +615,10 @@ export class ChartElement {
       const legPos = this.legend.position || "t";
       const legTxPr = renderChartTxPr({
         typeface,
+        defaultFont,
+        latinFont: resolvedLatinFont,
+        eaFont: resolvedEaFont,
+        lang: chartLocale,
         fontSize: this.legend.textStyle?.fontSize ?? 12,
         bold: Boolean(this.legend.textStyle?.bold),
         color: this.legend.textStyle?.color ?? "#475569",
@@ -522,7 +633,7 @@ export class ChartElement {
       XML_HEADER +
       `<c:chartSpace xmlns:c="${NS_C}" xmlns:a="${NS_A}" xmlns:r="${NS_R}">` +
       `<c:date1904 val="0"/>` +
-      `<c:lang val="zh-CN"/>` +
+      `<c:lang val="${escapeXmlAttr(chartLocale)}"/>` +
       `<c:roundedCorners val="0"/>` +
       `<c:chart>` +
       titleXml +
@@ -535,13 +646,20 @@ export class ChartElement {
       `<c:externalData r:id="rId1"><c:autoUpdate val="0"/></c:externalData>` +
       `</c:chartSpace>`;
 
-    const workbookBuf = buildChartWorkbookBuffer(cats, this._series);
+    const workbookBuf = buildChartWorkbookBuffer(cats, resolvedSeries, {
+      lang: chartLocale,
+      title: this.title,
+    });
     return { chartXml, workbookBuf };
   }
 
   toXml(ctx) {
-    const defaultFont = this.slide.presentation.defaultFont;
-    const { chartXml, workbookBuf } = this.buildChartSpaceAndWorkbook(defaultFont);
+    const pres = this.slide.presentation;
+    const { chartXml, workbookBuf } = this.buildChartSpaceAndWorkbook(pres.defaultFont, {
+      latinFont: this.slide.latinFont ?? pres.latinFont ?? pres.theme?.latinFont,
+      eaFont: this.slide.eaFont ?? pres.eaFont ?? pres.theme?.eaFont,
+      lang: this.slide.lang ?? pres.lang ?? pres.theme?.lang,
+    });
     const chartRelId = ctx.registerChart({ chartXml, workbookBuf });
 
     const nvGraphicFramePr =

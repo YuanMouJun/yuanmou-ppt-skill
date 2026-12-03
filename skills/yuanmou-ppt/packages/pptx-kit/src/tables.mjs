@@ -130,6 +130,10 @@ export class TableElement {
       ...(options.totalRowTextStyle || {}),
     };
     this.cellPadding = options.cellPadding || { top: 7, bottom: 7, left: 12, right: 12 };
+    this.fontFamily = options.fontFamily || undefined;
+    this.latinFont = options.latinFont || undefined;
+    this.eaFont = options.eaFont || undefined;
+    this.lang = options.lang || undefined;
 
     const defaultBorder = options.border || { style: "solid", fill: "#E2E8F0", width: 1 };
     this._defaultBorders = {
@@ -297,7 +301,11 @@ export class TableElement {
   toXml(ctx) {
     const colWidths = this._resolveColumnWidthsPx();
     const rowHeights = this._resolveRowHeightsPx();
-    const defaultFont = this.slide.presentation.defaultFont;
+    const pres = this.slide.presentation;
+    const defaultFont = this.fontFamily || pres.defaultFont;
+    const tableLatinFont = this.latinFont ?? this.slide.latinFont ?? pres.latinFont ?? pres.theme?.latinFont;
+    const tableEaFont = this.eaFont ?? this.slide.eaFont ?? pres.eaFont ?? pres.theme?.eaFont;
+    const tableLang = this.lang ?? this.slide.lang ?? pres.lang ?? pres.theme?.lang;
 
     const nvGraphicFramePr =
       `<p:nvGraphicFramePr>` +
@@ -360,6 +368,9 @@ export class TableElement {
               paragraphs: cell._paragraphs,
               baseStyle: { ...mergedStyle, insets: 0 },
               defaultFont,
+              latinFont: tableLatinFont,
+              eaFont: tableEaFont,
+              lang: tableLang,
               isTextbox: false,
               registerHyperlink: ctx.registerHyperlink,
             });

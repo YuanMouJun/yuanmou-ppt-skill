@@ -17,8 +17,13 @@ import { readZipBuffer } from "./xml.mjs";
 // ============================================================================
 export const CHINESE_AI_SLOP_PATTERNS = Object.freeze([
   { id: "slop_not_x_but_y_zh", re: /不是[^，。；\n]{1,24}[，,\s]+而是/g, label: "AI对比句式「不是…而是…」" },
-  { id: "slop_not_x_but_y_en", re: /\bnot\s+just\b[\s\S]{1,30}\bbut\s+(?:also|rather)\b/gi, label: "AI句式 'not just ... but'" },
+  { id: "slop_not_x_but_y_en", re: /\bnot\s+(?:just|merely|only)\b[\s\S]{1,36}\bbut\s+(?:also|rather)\b/gi, label: "AI contrast cliché 'not just ... but'" },
   { id: "slop_jargon_funeng", re: /(?:深度赋能|全面赋能|双向赋能|生态闭环|闭环生态|核心抓手|打出组合拳|底层逻辑重构|开启新篇章|重塑新格局)/g, label: "空洞AI黑话套词" },
+  {
+    id: "slop_jargon_en",
+    re: /\b(?:game[-\s]changer|paradigm\s+shift|synergistic\s+ecosystem|unlock\s+new\s+horizons|unlock\s+seamless|delve\s+into|rich\s+tapestry|testament\s+to\s+the|in\s+today['’]s\s+fast-paced\s+world)\b/gi,
+    label: "Generic English AI buzzword cliché",
+  },
   { id: "slop_emdash_abuse", re: /——[\s\S]{1,40}——/g, label: "单段重复破折号连接" },
   { id: "slop_bullet_chain", re: /[^\s•·]+\s*[•·]\s*[^\s•·]+\s*[•·]\s*[^\s•·]+/g, label: "行内假圆点串词(A • B • C)" },
   { id: "client_placeholder_leak", re: /\[待补充[^\]]*\]|【待补充[^】]*】|待补数据|\b(?:TBD|TODO|Lorem\s+ipsum)\b|XXX%/gi, label: "面向客户页内遗留待补占位符" },
@@ -244,7 +249,12 @@ const BUILTIN_SAFE_FONTS = new Set([
   "arial",
   "calibri",
   "calibri light",
+  "segoe ui",
+  "aptos",
+  "aptos display",
+  "inter",
   "helvetica",
+  "helvetica neue",
   "times new roman",
   "georgia",
   "verdana",
@@ -363,6 +373,55 @@ function measureLinePx(str, fontPx) {
   return w;
 }
 
+/**
+ * Greedy word-boundary line-wrapping & unbroken-word scanner for Latin/mixed runs.
+ * CJK characters break freely; Latin words break only at whitespace or after hyphens/slashes.
+ */
+function measureLatinWordWrap(str, fontPx, wrapW) {
+  const s = String(str || "").trim();
+  if (!s) return { lines: 1, maxUnbrokenWordPx: 0, maxUnbrokenWord: "" };
+
+  const safeWrapW = Math.max(12, wrapW);
+  // Tokenize into spaces, individual CJK/fullwidth chars, hyphen/slash-terminated segments, or contiguous non-CJK tokens
+  const tokens =
+    s.match(/\s+|[\u2e80-\u9fff\uf900-\ufaff\uff00-\uffef]|[A-Za-z0-9'’.,:%$€£¥]+[-/]?|./gu) || [s];
+
+  let lines = 1;
+  let curW = 0;
+  let maxUnbrokenWordPx = 0;
+  let maxUnbrokenWord = "";
+
+  for (const tok of tokens) {
+    if (/^\s+$/.test(tok)) {
+      if (curW > 0) curW += measureLinePx(" ", fontPx);
+      continue;
+    }
+    const tokW = measureLinePx(tok, fontPx);
+    const cleanAlpha = tok.replace(/^[^A-Za-z0-9]+|[^A-Za-z0-9'’]+$/g, "");
+    if (/^[A-Za-z0-9'’]{4,}$/.test(cleanAlpha) && /[A-Za-z]/.test(cleanAlpha)) {
+      const alphaW = measureLinePx(cleanAlpha, fontPx);
+      if (alphaW > maxUnbrokenWordPx) {
+        maxUnbrokenWordPx = alphaW;
+        maxUnbrokenWord = cleanAlpha;
+      }
+    }
+
+    if (curW > 0 && curW + tokW > safeWrapW) {
+      lines += 1;
+      curW = 0;
+    }
+    if (tokW > safeWrapW) {
+      const forcedChunks = Math.max(1, Math.ceil(tokW / safeWrapW));
+      lines += forcedChunks - 1;
+      curW = tokW - (forcedChunks - 1) * safeWrapW;
+    } else {
+      curW += tokW;
+    }
+  }
+
+  return { lines: Math.max(1, lines), maxUnbrokenWordPx, maxUnbrokenWord };
+}
+
 function parseHexRgb(hex) {
   const s = String(hex || "").replace(/^#/, "").trim();
   if (!/^[0-9a-fA-F]{6}$/.test(s)) return null;
@@ -424,6 +483,12 @@ function extractTopLevelShapeBoxes(slideXml) {
     const isTextbox = /<p:cNvSpPr\b[^>]*\btxBox="1"/.test(blk);
     const bodyPrTag = blk.match(/<a:bodyPr\b[^>]*>/)?.[0] || "";
     const noWrap = /\bwrap="none"/.test(bodyPrTag);
+    const vertMode = getAttr(bodyPrTag, "vert") || "horz";
+    const isVerticalText =
+      vertMode === "vert" ||
+      vertMode === "vert270" ||
+      vertMode === "eaVert" ||
+      vertMode === "wordArtVert";
     const hasNoAutofit = /<a:noAutofit\b/.test(blk);
 
     const spPr = blk.match(/<p:spPr\b[^>]*>([\s\S]*?)<\/p:spPr>/)?.[1] || "";
@@ -521,6 +586,8 @@ function extractTopLevelShapeBoxes(slideXml) {
       hasVisibleBorder,
       hasVisibleFillOrBorder,
       noWrap,
+      vertMode,
+      isVerticalText,
       hasNoAutofit,
       insets: isTextbox ? { l: 0, r: 0, t: 0, b: 0 } : { l: lIns, r: rIns, t: tIns, b: bIns },
       paras,
@@ -602,7 +669,7 @@ function buildSlideSceneModel(slideXml, slideNo, slideW, slideH, zipMap) {
     const isDecorSlot = /^slot:(?:bg_|watermark)/i.test(nameStr);
     const isStrokeOnlyCustomPath = isTransparentShape && it.prst === "custom" && !it.plainText;
     const isEdgeChrome = it.aabb.top <= 48 || it.aabb.bottom >= slideH - 36;
-    const maxDecorTextLen = Math.abs(it.rotation) >= 30 ? 28 : 16;
+    const maxDecorTextLen = Math.abs(it.rotation) >= 30 || it.isVerticalText ? 28 : 16;
     const isShortDecorText =
       it.plainText.length > 0 &&
       isTransparentShape &&
@@ -663,7 +730,7 @@ function buildSlideSceneModel(slideXml, slideNo, slideW, slideH, zipMap) {
     } else {
       inscribedW = it.noWrap ? it.width * 0.98 : it.width - it.insets.l - it.insets.r;
     }
-    const inscribedH =
+    const rawInscribedH =
       it.prst === "diamond"
         ? Math.max(12, it.height * 0.50 - it.insets.t - it.insets.b)
         : it.prst === "triangle"
@@ -671,6 +738,8 @@ function buildSlideSceneModel(slideXml, slideNo, slideW, slideH, zipMap) {
           : it.prst === "ellipse"
             ? Math.max(12, it.height * 0.707 - it.insets.t - it.insets.b)
             : Math.max(12, it.height - it.insets.t - it.insets.b);
+    const effLineW = it.isVerticalText ? Math.max(12, rawInscribedH) : Math.max(12, inscribedW);
+    const effBlockH = it.isVerticalText ? Math.max(12, inscribedW) : rawInscribedH;
 
     return {
       ...it,
@@ -681,7 +750,7 @@ function buildSlideSceneModel(slideXml, slideNo, slideW, slideH, zipMap) {
       isBackgroundDecor,
       isStrokeOnlyCustomPath,
       isOpaqueOccluder,
-      inscribed: { isNarrowGeom, effW: Math.max(12, inscribedW), effH: inscribedH },
+      inscribed: { isNarrowGeom, effW: effLineW, effH: effBlockH },
       effectiveBgRgb: null,
     };
   });
@@ -827,8 +896,11 @@ function runGates2And4GeometryAndText(
         }
       }
 
+      const inlineDim = it.isVerticalText ? it.height : it.width;
+      const blockDim = it.isVerticalText ? it.width : it.height;
+
       // Inscribed horizontal width overflow / orphan wrap check (uses unified scene `it.inscribed` & `it.paraMetrics`)
-      if (checkTextOverflow && it.tag === "p:sp" && it.plainText && it.width >= 30 && it.height >= 16) {
+      if (checkTextOverflow && it.tag === "p:sp" && it.plainText && inlineDim >= 30 && blockDim >= 16) {
         const { isNarrowGeom, effW, effH: inscribedH } = it.inscribed;
         const nonEmptyMetrics = it.paraMetrics.filter((pm) => pm.cleanText.length > 0);
         if (nonEmptyMetrics.length === 1 && (it.noWrap || it.hasVisibleFillOrBorder)) {
@@ -836,7 +908,12 @@ function runGates2And4GeometryAndText(
           const fontPx = pm0.maxPt / 0.75;
           const lineW = pm0.lineW;
           const ratio = lineW / effW;
-          const wrappedLines = it.noWrap ? 1 : Math.max(1, Math.ceil(lineW / effW));
+          const hasMultiCharLatin0 = /[A-Za-z]{2,}/.test(pm0.cleanText);
+          const wrappedLines = it.noWrap
+            ? 1
+            : hasMultiCharLatin0
+              ? measureLatinWordWrap(pm0.cleanText, fontPx, effW).lines
+              : Math.max(1, Math.ceil(lineW / effW));
           const estHInscribed = wrappedLines * fontPx * pm0.p.lineMult;
 
           if (
@@ -855,7 +932,7 @@ function runGates2And4GeometryAndText(
           } else if (
             (it.noWrap && ratio > 1.15) ||
             (isNarrowGeom && ratio > 1.12) ||
-            (it.hasVisibleFillOrBorder && it.height <= fontPx * 2.1 && ratio > 1.15)
+            (it.hasVisibleFillOrBorder && blockDim <= fontPx * 2.1 && ratio > 1.15)
           ) {
             issues.push({
               gate: "text_overflow",
@@ -880,7 +957,9 @@ function runGates2And4GeometryAndText(
               maxRatio = r;
               worstLine = pm.cleanText;
             }
-            const lines = Math.max(1, Math.ceil(pm.lineW / multiEffW));
+            const lines = /[A-Za-z]{2,}/.test(pm.cleanText)
+              ? measureLatinWordWrap(pm.cleanText, fontPx, multiEffW).lines
+              : Math.max(1, Math.ceil(pm.lineW / multiEffW));
             totalH += lines * fontPx * pm.p.lineMult;
           }
           if (totalH > multiEffH * 1.15 || maxRatio > 1.35) {
@@ -901,6 +980,37 @@ function runGates2And4GeometryAndText(
               element: it.name,
               message: `Slide ${slideNo} "${it.name}" (${it.prst}) multi-line text ("${worstLine.slice(0, 20)}") risks orphan wrap near diamond/triangle edge`,
             });
+          }
+        }
+      }
+
+      // Unbroken Latin word clipping / mid-word split check inside narrow inscribed geometry
+      if (
+        checkTextOverflow &&
+        !masterMode &&
+        it.tag === "p:sp" &&
+        it.plainText &&
+        !it.isBackgroundDecor &&
+        inlineDim >= 28 &&
+        blockDim >= 16 &&
+        (it.inscribed.isNarrowGeom || (it.hasVisibleFillOrBorder && it.inscribed.effW <= 175))
+      ) {
+        const effW = it.inscribed.effW;
+        for (const pm of it.paraMetrics) {
+          if (!pm.cleanText || !/[A-Za-z]{4,}/.test(pm.cleanText)) continue;
+          const fontPx = pm.maxPt / 0.75;
+          const wrapInfo = measureLatinWordWrap(pm.cleanText, fontPx, effW);
+          if (wrapInfo.maxUnbrokenWord.length >= 4 && wrapInfo.maxUnbrokenWordPx > effW * 1.12) {
+            issues.push({
+              gate: "text_overflow",
+              severity: "fail",
+              code: "narrow_shape_word_clip",
+              slide: slideNo,
+              element: it.name,
+              word: wrapInfo.maxUnbrokenWord,
+              message: `Slide ${slideNo} "${it.name}" (${it.prst}, effW ${Math.round(effW)}px) clips or mid-word splits unbroken Latin word "${wrapInfo.maxUnbrokenWord}" (~${Math.round(wrapInfo.maxUnbrokenWordPx)}px at ${pm.maxPt}pt) — widen shape, reduce fontSize, or shorten label`,
+            });
+            break;
           }
         }
       }
@@ -981,10 +1091,10 @@ function runGates2And4GeometryAndText(
       }
 
       // Vertical text overflow & single-character widow/orphan wrap check (uses unified scene `it.inscribed` & `it.paraMetrics`)
-      if (checkTextOverflow && it.plainText && !it.noWrap && it.width >= 40 && it.height >= 24) {
+      if (checkTextOverflow && it.plainText && !it.noWrap && inlineDim >= 40 && blockDim >= 24) {
         const isNarrowGeom = Boolean(it.inscribed?.isNarrowGeom);
-        const innerW = Math.max(16, it.inscribed ? it.inscribed.effW : it.width - it.insets.l - it.insets.r);
-        const innerH = Math.max(12, it.inscribed ? it.inscribed.effH : it.height - it.insets.t - it.insets.b);
+        const innerW = Math.max(16, it.inscribed ? it.inscribed.effW : inlineDim - it.insets.l - it.insets.r);
+        const innerH = Math.max(12, it.inscribed ? it.inscribed.effH : blockDim - it.insets.t - it.insets.b);
         const wrapW = isNarrowGeom ? innerW : innerW * 1.06;
         let estH = 0;
         let widowFlagged = false;
@@ -992,7 +1102,10 @@ function runGates2And4GeometryAndText(
         for (const pm of it.paraMetrics) {
           const fontPx = pm.maxPt / 0.75;
           const charCount = Math.max(1, [...pm.cleanText].length);
-          const lines = Math.min(charCount, Math.max(1, Math.ceil(pm.lineW / wrapW)));
+          const hasMultiCharLatin = /[A-Za-z]{2,}/.test(pm.cleanText);
+          const lines = hasMultiCharLatin
+            ? measureLatinWordWrap(pm.cleanText, fontPx, wrapW).lines
+            : Math.min(charCount, Math.max(1, Math.ceil(pm.lineW / wrapW)));
           estH += lines * fontPx * pm.p.lineMult;
           const cleanNoSpace = pm.cleanText.replace(/\s+/g, "");
           const cjkCount = (cleanNoSpace.match(/[\u4e00-\u9fff]/g) || []).length;
@@ -1223,22 +1336,79 @@ function runGates2And4GeometryAndText(
       }
     }
 
-    // 5) Native `<a:tbl>` Table Cell Minimum Font Size Check (<9pt fail, 9–11.9pt warn)
+    // 5) Native `<a:tbl>` Table Cell Minimum Font Size Check (<9pt fail, 9–11.9pt warn) & Narrow Column Word Clip
     for (const tblMatch of xml.matchAll(/<a:tbl>([\s\S]*?)<\/a:tbl>/g)) {
+      const tblInner = tblMatch[1];
+      const colWidthsPx = [];
+      for (const gcMatch of tblInner.matchAll(/<a:gridCol\b[^>]*\bw="(\d+)"/g)) {
+        colWidthsPx.push(emuToPx(Number.parseInt(gcMatch[1], 10)));
+      }
       let minTblPt = Infinity;
       let sampleCellText = "";
-      for (const tcMatch of tblMatch[1].matchAll(/<a:tc\b[^>]*>([\s\S]*?)<\/a:tc>/g)) {
-        const tcInner = tcMatch[1];
-        for (const rMatch of tcInner.matchAll(/<a:r\b[^>]*>([\s\S]*?)<\/a:r>/g)) {
-          const rInner = rMatch[1];
-          const rTxt = decodeXml(rInner.match(/<a:t>([\s\S]*?)<\/a:t>/)?.[1] || "").trim();
-          if (!rTxt) continue;
-          const szAttr = rInner.match(/<a:rPr\b[^>]*\bsz="(\d+)"/)?.[1];
-          if (!szAttr) continue;
-          const pt = Number.parseInt(szAttr, 10) / 100;
-          if (pt < minTblPt) {
-            minTblPt = pt;
-            sampleCellText = rTxt;
+      let tblWordClipFlagged = false;
+      for (const trMatch of tblInner.matchAll(/<a:tr\b[^>]*>([\s\S]*?)<\/a:tr>/g)) {
+        let colIdx = 0;
+        for (const tcMatch of trMatch[1].matchAll(/<a:tc\b([^>]*)>([\s\S]*?)<\/a:tc>/g)) {
+          const tcAttrs = tcMatch[1] || "";
+          const tcInner = tcMatch[2];
+          const isMergedFollower = /\b(?:hMerge|vMerge)="(?:1|true)"/i.test(tcAttrs);
+          const gridSpan = Math.max(1, Number.parseInt(tcAttrs.match(/\bgridSpan="(\d+)"/)?.[1] || "1", 10));
+          const cellSpanW =
+            colWidthsPx.length > 0
+              ? colWidthsPx.slice(colIdx, colIdx + gridSpan).reduce((sum, w) => sum + w, 0)
+              : 0;
+          colIdx += 1;
+
+          const tcPrXml = tcInner.match(/<a:tcPr\b[^>]*>/)?.[0] || "";
+          const marLAttr = tcPrXml.match(/\bmarL="(\d+)"/)?.[1];
+          const marRAttr = tcPrXml.match(/\bmarR="(\d+)"/)?.[1];
+          const marLPx = marLAttr !== undefined ? emuToPx(Number.parseInt(marLAttr, 10)) : 8;
+          const marRPx = marRAttr !== undefined ? emuToPx(Number.parseInt(marRAttr, 10)) : 8;
+          const effCellW = Math.max(16, cellSpanW - marLPx - marRPx);
+
+          let cellMaxPt = 12;
+          const cellTexts = [];
+          for (const rMatch of tcInner.matchAll(/<a:r\b[^>]*>([\s\S]*?)<\/a:r>/g)) {
+            const rInner = rMatch[1];
+            const rTxt = decodeXml(rInner.match(/<a:t>([\s\S]*?)<\/a:t>/)?.[1] || "");
+            if (!rTxt.trim()) continue;
+            cellTexts.push(rTxt);
+            const szAttr = rInner.match(/<a:rPr\b[^>]*\bsz="(\d+)"/)?.[1];
+            if (!szAttr) continue;
+            const pt = Number.parseInt(szAttr, 10) / 100;
+            if (pt > cellMaxPt) cellMaxPt = pt;
+            if (pt < minTblPt) {
+              minTblPt = pt;
+              sampleCellText = rTxt.trim();
+            }
+          }
+
+          if (
+            checkTextOverflow &&
+            !masterMode &&
+            !tblWordClipFlagged &&
+            !isMergedFollower &&
+            cellSpanW > 0 &&
+            effCellW <= 175 &&
+            cellTexts.length > 0
+          ) {
+            const joinedCell = cellTexts.join("").trim();
+            if (/[A-Za-z]{4,}/.test(joinedCell)) {
+              const fontPx = cellMaxPt / 0.75;
+              const wrapInfo = measureLatinWordWrap(joinedCell, fontPx, effCellW);
+              if (wrapInfo.maxUnbrokenWord.length >= 4 && wrapInfo.maxUnbrokenWordPx > effCellW * 1.12) {
+                tblWordClipFlagged = true;
+                issues.push({
+                  gate: "text_overflow",
+                  severity: "fail",
+                  code: "narrow_shape_word_clip",
+                  slide: slideNo,
+                  element: "table",
+                  word: wrapInfo.maxUnbrokenWord,
+                  message: `Slide ${slideNo} narrow table column (effW ${Math.round(effCellW)}px) mid-word splits unbroken Latin word "${wrapInfo.maxUnbrokenWord}" (~${Math.round(wrapInfo.maxUnbrokenWordPx)}px at ${cellMaxPt}pt) — widen column, reduce fontSize, or abbreviate header`,
+                });
+              }
+            }
           }
         }
       }

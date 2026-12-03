@@ -191,6 +191,79 @@ function extractPlainTextFromXml(blockXml) {
     .join("\n");
 }
 
+function inferRunLangFromText(str) {
+  const s = String(str || "");
+  if (/[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]/.test(s)) return "zh-CN";
+  if (/[A-Za-z]/.test(s)) return "en-US";
+  return null;
+}
+
+function patchRPrLangAttr(rPrXml, langCode) {
+  if (!langCode || !rPrXml) return rPrXml;
+  if (/\blang="[^"]*"/.test(rPrXml)) {
+    return rPrXml.replace(/\blang="[^"]*"/, `lang="${escapeXmlAttr(langCode)}"`);
+  }
+  return rPrXml.replace(/^<a:(rPr|endParaRPr|defRPr)\b/, `<a:$1 lang="${escapeXmlAttr(langCode)}"`);
+}
+
+/**
+ * Injects or updates `<a:latin typeface="..."/>` and `<a:ea typeface="..."/>` inside
+ * `<a:rPr>`, `<a:defRPr>`, or `<a:endParaRPr>` while respecting strict ECMA-376 child sequence
+ * (after ln/fill/effect/highlight/underline, before cs/sym/hlinkClick/hlinkMouseOver/rtl/extLst).
+ */
+export function patchRPrDualScriptFonts(rPrXml, { latinFont, eaFont, lang, scaleFactor, minPt = 12, maxPt = 96, isMicro = false } = {}) {
+  if (!rPrXml) return rPrXml;
+  let updated = rPrXml;
+  if (lang) {
+    updated = patchRPrLangAttr(updated, lang);
+  }
+  if (typeof scaleFactor === "number" && Number.isFinite(scaleFactor) && scaleFactor !== 1) {
+    updated = updated.replace(/\bsz="(\d+)"/, (_m, rawSz) => {
+      const origPt = Number.parseInt(rawSz, 10) / 100;
+      if (origPt <= 0) return _m;
+      let nextPt = origPt;
+      if (scaleFactor < 1) {
+        if (origPt <= 10.5) {
+          nextPt = origPt;
+        } else if (isMicro && origPt <= 14) {
+          nextPt = Math.max(origPt >= 12 ? 12 : 10, Math.round(origPt * Math.max(scaleFactor, 0.9) * 2) / 2);
+        } else {
+          nextPt = Math.max(minPt, Math.round(origPt * scaleFactor * 2) / 2);
+        }
+      } else {
+        nextPt = Math.min(maxPt, Math.round(origPt * scaleFactor * 2) / 2);
+      }
+      return `sz="${Math.round(nextPt * 100)}"`;
+    });
+  }
+  if (!latinFont && !eaFont) return updated;
+
+  const fontNodes =
+    (latinFont ? `<a:latin typeface="${escapeXmlAttr(latinFont)}"/>` : "") +
+    (eaFont ? `<a:ea typeface="${escapeXmlAttr(eaFont)}"/>` : "");
+
+  const selfClosingMatch = updated.match(/^<a:(rPr|defRPr|endParaRPr)\b([^>]*)\/>$/);
+  if (selfClosingMatch) {
+    return `<a:${selfClosingMatch[1]}${selfClosingMatch[2]}>${fontNodes}</a:${selfClosingMatch[1]}>`;
+  }
+
+  const openCloseMatch = updated.match(/^<a:(rPr|defRPr|endParaRPr)\b([^>]*)>([\s\S]*?)<\/a:\1>$/);
+  if (!openCloseMatch) return updated;
+  const tag = openCloseMatch[1];
+  const attrs = openCloseMatch[2];
+  let inner = openCloseMatch[3];
+  if (latinFont) inner = inner.replace(/<a:latin\b[^>]*\/>|<a:latin\b[^>]*>[\s\S]*?<\/a:latin>/g, "");
+  if (eaFont) inner = inner.replace(/<a:ea\b[^>]*\/>|<a:ea\b[^>]*>[\s\S]*?<\/a:ea>/g, "");
+
+  const tailMatch = inner.match(/<a:(?:cs|sym|hlinkClick|hlinkMouseOver|rtl|extLst)\b/);
+  if (tailMatch && tailMatch.index !== undefined) {
+    inner = inner.slice(0, tailMatch.index) + fontNodes + inner.slice(tailMatch.index);
+  } else {
+    inner = inner + fontNodes;
+  }
+  return `<a:${tag}${attrs}>${inner}</a:${tag}>`;
+}
+
 /**
  * Replaces `searchStr` -> `newStr` inside `<p:txBody>` / `<a:txBody>` even when PowerPoint
  * split a Chinese phrase across multiple `<a:r>` runs inside the same `<a:p>`!
@@ -207,10 +280,24 @@ function replaceTextInXmlPreservingStyle(xml, searchStr, newStr) {
     // Fast path: `searchStr` exists intact inside individual `<a:t>` run(s)
     const escapedSearch = escapeXmlText(searchStr);
     if (pInner.includes(`<a:t>${escapedSearch}`) || runTexts.some((t) => t.includes(searchStr))) {
-      const updatedInner = pInner.replace(/<a:t>([\s\S]*?)<\/a:t>/g, (_m, rawT) => {
-        const dec = decodeXmlEntities(rawT);
-        if (!dec.includes(searchStr)) return _m;
-        return `<a:t>${escapeXmlText(dec.split(searchStr).join(newStr))}</a:t>`;
+      const updatedInner = pInner.replace(/<a:r\b([^>]*)>([\s\S]*?)<\/a:r>/g, (fullRun, rAttrs, rInner) => {
+        let changed = false;
+        let finalDec = "";
+        const nextRInner = rInner.replace(/<a:t>([\s\S]*?)<\/a:t>/g, (_m, rawT) => {
+          const dec = decodeXmlEntities(rawT);
+          if (!dec.includes(searchStr)) return _m;
+          changed = true;
+          finalDec = dec.split(searchStr).join(newStr);
+          return `<a:t>${escapeXmlText(finalDec)}</a:t>`;
+        });
+        if (!changed) return fullRun;
+        const nextLang = inferRunLangFromText(finalDec);
+        if (!nextLang) return `<a:r${rAttrs}>${nextRInner}</a:r>`;
+        const langPatched = nextRInner.replace(
+          /<a:rPr\b[\s\S]*?<\/a:rPr>|<a:rPr\b[^>]*\/>/,
+          (rPrTag) => patchRPrLangAttr(rPrTag, nextLang)
+        );
+        return `<a:r${rAttrs}>${langPatched}</a:r>`;
       });
       return `<a:p${pAttrs}>${updatedInner}</a:p>`;
     }
@@ -220,9 +307,11 @@ function replaceTextInXmlPreservingStyle(xml, searchStr, newStr) {
     const firstRPrMatch = pInner.match(/<a:rPr\b[\s\S]*?<\/a:rPr>|<a:rPr\b[^>]*\/>/);
     const endParaMatch = pInner.match(/<a:endParaRPr\b[\s\S]*?<\/a:endParaRPr>|<a:endParaRPr\b[^>]*\/>/);
     const pPr = pPrMatch ? pPrMatch[0] : "";
-    const rPr = firstRPrMatch ? firstRPrMatch[0] : '<a:rPr lang="zh-CN" dirty="0"/>';
-    const endPara = endParaMatch ? endParaMatch[0] : "";
     const replacedText = joined.split(searchStr).join(newStr);
+    const inferredLang = inferRunLangFromText(replacedText) || "zh-CN";
+    const baseRPr = firstRPrMatch ? firstRPrMatch[0] : `<a:rPr lang="${inferredLang}" dirty="0"/>`;
+    const rPr = patchRPrLangAttr(baseRPr, inferRunLangFromText(replacedText));
+    const endPara = endParaMatch ? endParaMatch[0] : "";
     return `<a:p${pAttrs}>${pPr}<a:r>${rPr}<a:t>${escapeXmlText(replacedText)}</a:t></a:r>${endPara}</a:p>`;
   });
 }
@@ -233,13 +322,14 @@ function replaceTextInXmlPreservingStyle(xml, searchStr, newStr) {
  */
 function rewriteFullShapeTextPreservingTemplateStyle(shapeXml, newText) {
   const lines = String(newText ?? "").split(/\r?\n/);
+  const overallLang = inferRunLangFromText(newText) || "zh-CN";
   const txMatch = shapeXml.match(/<(p|a):txBody\b[^>]*>([\s\S]*?)<\/\1:txBody>/);
   if (!txMatch) {
     // Shape had no txBody yet -> append a clean `<p:txBody>` before `</p:sp>`
     const paras = lines
       .map(
         (ln) =>
-          `<a:p><a:pPr algn="ctr"/><a:r><a:rPr lang="zh-CN" sz="1800"/><a:t>${escapeXmlText(ln)}</a:t></a:r></a:p>`
+          `<a:p><a:pPr algn="ctr"/><a:r><a:rPr lang="${inferRunLangFromText(ln) || overallLang}" sz="1800"/><a:t>${escapeXmlText(ln)}</a:t></a:r></a:p>`
       )
       .join("");
     return shapeXml.replace(/<\/p:sp>$/, `<p:txBody><a:bodyPr anchor="ctr"/><a:lstStyle/>${paras}</p:txBody></p:sp>`);
@@ -263,15 +353,17 @@ function rewriteFullShapeTextPreservingTemplateStyle(shapeXml, newText) {
             pInner
               .match(/<a:endParaRPr\b[\s\S]*?<\/a:endParaRPr>|<a:endParaRPr\b[^>]*\/>/)?.[0]
               ?.replace(/endParaRPr/g, "rPr") ||
-            '<a:rPr lang="zh-CN" dirty="0"/>';
+            `<a:rPr lang="${overallLang}" dirty="0"/>`;
           return { pAttrs, pPr, rPr };
         })
-      : [{ pAttrs: "", pPr: "", rPr: '<a:rPr lang="zh-CN" dirty="0"/>' }];
+      : [{ pAttrs: "", pPr: "", rPr: `<a:rPr lang="${overallLang}" dirty="0"/>` }];
 
   const newParasXml = lines
     .map((ln, idx) => {
       const tpl = paraTemplates[Math.min(idx, paraTemplates.length - 1)];
-      return `<a:p${tpl.pAttrs}>${tpl.pPr}<a:r>${tpl.rPr}<a:t>${escapeXmlText(ln)}</a:t></a:r></a:p>`;
+      const lineLang = inferRunLangFromText(ln) || inferRunLangFromText(newText);
+      const patchedRPr = lineLang ? patchRPrLangAttr(tpl.rPr, lineLang) : tpl.rPr;
+      return `<a:p${tpl.pAttrs}>${tpl.pPr}<a:r>${patchedRPr}<a:t>${escapeXmlText(ln)}</a:t></a:r></a:p>`;
     })
     .join("");
 
@@ -893,7 +985,7 @@ export class ImportedSlide {
       const slideBaseName = path.posix.basename(this.partPath);
 
       if (String(this._notesText || "").trim()) {
-        this.presentation._writeText(notesPartPath, buildNotesSlideXml(this._notesText));
+        this.presentation._writeText(notesPartPath, buildNotesSlideXml(this._notesText, { lang: this.presentation.lang }));
         this.presentation._writeText(
           notesRelsPath,
           serializeRelsMap([
@@ -1193,6 +1285,300 @@ export class ImportedPresentation {
     }
   }
 
+  adaptForLanguage({
+    targetLang = "en",
+    latinFont = "Calibri",
+    eaFont = "PingFang SC",
+    forceFontScale = false,
+  } = {}) {
+    const norm = String(targetLang || "en").trim().toLowerCase();
+    const isEn = norm.startsWith("en");
+    const isZh = norm.startsWith("zh");
+    const langCode = isEn ? "en-US" : isZh ? "zh-CN" : String(targetLang);
+    const latin = latinFont || "Calibri";
+    const ea = eaFont || "PingFang SC";
+
+    this.defaultFont = isEn ? latin : ea;
+    this.latinFont = latin;
+    this.eaFont = ea;
+    this.lang = langCode;
+
+    // 1) Sync `<a:fontScheme>` in `ppt/theme/theme*.xml`
+    for (const partName of this._files.keys()) {
+      if (!/^ppt\/theme\/theme\d+\.xml$/.test(partName)) continue;
+      let themeXml = this._readText(partName);
+      themeXml = themeXml.replace(
+        /<a:(majorFont|minorFont)>([\s\S]*?)<\/a:\1>/g,
+        (_m, tag, inner) => {
+          let nextInner = inner.replace(
+            /<a:latin\b([^>]*)\btypeface="[^"]*"([^>]*)\/>/,
+            `<a:latin$1typeface="${escapeXmlAttr(latin)}"$2/>`
+          );
+          nextInner = nextInner.replace(
+            /<a:ea\b([^>]*)\btypeface="[^"]*"([^>]*)\/>/,
+            `<a:ea$1typeface="${escapeXmlAttr(ea)}"$2/>`
+          );
+          return `<a:${tag}>${nextInner}</a:${tag}>`;
+        }
+      );
+      this._writeText(partName, themeXml);
+    }
+
+    const patchBodyPrVert = (shapeXml, vertVal, compactSideInsets = false) =>
+      shapeXml.replace(/<a:bodyPr\b([^>]*?)(\/?)>/, (_m, attrs, selfClose) => {
+        let nextAttrs = attrs;
+        if (/\bvert="[^"]*"/.test(nextAttrs)) {
+          nextAttrs = nextAttrs.replace(/\bvert="[^"]*"/, `vert="${escapeXmlAttr(vertVal)}"`);
+        } else {
+          nextAttrs = ` vert="${escapeXmlAttr(vertVal)}"${nextAttrs}`;
+        }
+        if (compactSideInsets) {
+          if (/\blIns="[^"]*"/.test(nextAttrs)) nextAttrs = nextAttrs.replace(/\blIns="[^"]*"/, 'lIns="38100"');
+          else nextAttrs += ' lIns="38100"';
+          if (/\brIns="[^"]*"/.test(nextAttrs)) nextAttrs = nextAttrs.replace(/\brIns="[^"]*"/, 'rIns="38100"');
+          else nextAttrs += ' rIns="38100"';
+        }
+        return `<a:bodyPr${nextAttrs}${selfClose}>`;
+      });
+
+    const patchShapeXfrmBoxPx = (shapeXml, { left, top, width, height }) =>
+      shapeXml.replace(/<(p|a):xfrm\b([^>]*)>([\s\S]*?)<\/\1:xfrm>/, (_f, ns, attrs, inner) => {
+        let nextInner = inner;
+        if (left !== undefined || top !== undefined) {
+          nextInner = nextInner.replace(/<a:off\b([^>]*?)\/>/, (_o, offAttrs) => {
+            let a = offAttrs;
+            if (left !== undefined) a = a.replace(/\bx="-?\d+"/, `x="${Math.round(pxToEmu(left))}"`);
+            if (top !== undefined) a = a.replace(/\by="-?\d+"/, `y="${Math.round(pxToEmu(top))}"`);
+            return `<a:off${a}/>`;
+          });
+        }
+        if (width !== undefined || height !== undefined) {
+          nextInner = nextInner.replace(/<a:ext\b([^>]*?)\/>/, (_e, extAttrs) => {
+            let a = extAttrs;
+            if (width !== undefined) a = a.replace(/\bcx="-?\d+"/, `cx="${Math.max(1, Math.round(pxToEmu(width)))}"`);
+            if (height !== undefined) a = a.replace(/\bcy="-?\d+"/, `cy="${Math.max(1, Math.round(pxToEmu(height)))}"`);
+            return `<a:ext${a}/>`;
+          });
+        }
+        return `<${ns}:xfrm${attrs}>${nextInner}</${ns}:xfrm>`;
+      });
+
+    let adaptedShapes = 0;
+    let verticalSpinesConverted = 0;
+    let horizontalPillsFlipped = 0;
+    let chipsWidened = 0;
+    const slideW = this.slideSize.width || 1280;
+    const slideH = this.slideSize.height || 720;
+
+    for (const sl of this._slides) {
+      const siblingBoxes = new Map();
+      for (const e of sl._elements) {
+        if (!e.inGroup && e.position) {
+          siblingBoxes.set(e.id, { ...e.position });
+        }
+      }
+
+      const intersectsAnySibling = (selfId, cand, pad = 4) => {
+        if (cand.left < 10 || cand.top < 8 || cand.left + cand.width > slideW - 10 || cand.top + cand.height > slideH - 8) {
+          return true;
+        }
+        for (const [otherId, b] of siblingBoxes.entries()) {
+          if (otherId === selfId) continue;
+          const overlapX = Math.min(cand.left + cand.width + pad, b.left + b.width) - Math.max(cand.left - pad, b.left);
+          const overlapY = Math.min(cand.top + cand.height + pad, b.top + b.height) - Math.max(cand.top - pad, b.top);
+          if (overlapX > 0 && overlapY > 0) return true;
+        }
+        return false;
+      };
+
+      for (const el of sl._elements) {
+        if (el.kind === "table") {
+          const tblText = extractPlainTextFromXml(el._rawXml);
+          if (!tblText.trim()) continue;
+          const tblCjk = (tblText.match(/[\u4e00-\u9fff]/g) || []).length;
+          const tblScale = isEn && (tblCjk >= 1 || forceFontScale) ? 0.9 : 1;
+          const nextTblXml = el._rawXml.replace(
+            /<a:(?:rPr|defRPr|endParaRPr)\b[\s\S]*?<\/a:(?:rPr|defRPr|endParaRPr)>|<a:(?:rPr|defRPr|endParaRPr)\b[^>]*\/>/g,
+            (rTag) =>
+              patchRPrDualScriptFonts(rTag, {
+                latinFont: latin,
+                eaFont: ea,
+                lang: langCode,
+                scaleFactor: tblScale,
+                minPt: 11,
+                maxPt: 36,
+                isMicro: true,
+              })
+          );
+          if (nextTblXml !== el._rawXml) {
+            sl._applyElementXmlMutation(el.id, el._rawXml, nextTblXml);
+            el._rawXml = nextTblXml;
+            adaptedShapes++;
+          }
+          continue;
+        }
+
+        if (el.kind !== "shape" && el.kind !== "textbox") continue;
+        const plainText = extractPlainTextFromXml(el._rawXml);
+        if (!plainText.trim()) continue;
+
+        const cjkCount = (plainText.match(/[\u4e00-\u9fff]/g) || []).length;
+        const latinCount = (plainText.match(/[A-Za-z]/g) || []).length;
+
+        let maxPt = 14;
+        for (const sm of el._rawXml.matchAll(/<a:(?:rPr|defRPr)\b[^>]*\bsz="(\d+)"/g)) {
+          const pt = Number.parseInt(sm[1], 10) / 100;
+          if (pt > maxPt) maxPt = pt;
+        }
+        const fontPx = maxPt / 0.75;
+        const bodyPrTag = el._rawXml.match(/<a:bodyPr\b[^>]*>/)?.[0] || "";
+        const vertAttr = getAttr(bodyPrTag, "vert") || "horz";
+        const rotDeg = parseRotationDegFromXml(el._rawXml);
+        const pos = siblingBoxes.get(el.id) || el.position;
+
+        const hasExplicitEaVert = vertAttr === "eaVert" || vertAttr === "wordArtVert";
+        const paraLines = plainText
+          .split(/\r?\n/)
+          .map((s) => s.trim())
+          .filter(Boolean);
+        const isStackedSingleCharCjk =
+          cjkCount >= 2 && paraLines.length >= 2 && paraLines.every((l) => [...l].length <= 2);
+        const isImplicitVerticalCjkStack =
+          !el.inGroup &&
+          Math.abs(rotDeg) < 5 &&
+          cjkCount >= 2 &&
+          pos &&
+          pos.width <= Math.max(44, fontPx * 2.15) &&
+          pos.height >= Math.max(54, pos.width * 2.0);
+
+        let nextXml = el._rawXml;
+
+        // 2a) Vertical CJK Spine / Tag Reflow (`eaVert` or 1-char vertical stack -> `vert270` or horizontal pill)
+        if (isEn && (hasExplicitEaVert || isImplicitVerticalCjkStack)) {
+          if (isStackedSingleCharCjk) {
+            nextXml = rewriteFullShapeTextPreservingTemplateStyle(nextXml, paraLines.join(""));
+          }
+          const canTryPill = !el.inGroup && pos && pos.height < 96 && pos.width < 64;
+          let flippedToPill = false;
+          if (canTryPill) {
+            const pillW = Math.min(Math.max(Math.round(pos.height * 1.48), 118), 180);
+            const pillH = Math.max(28, Math.min(40, Math.round(pos.width)));
+            const pillLeft = Math.max(12, Math.min(pos.left, slideW - 12 - pillW));
+            const pillTop = Math.max(10, Math.round(pos.top + (pos.height - pillH) * 0.5));
+            const cand = { left: pillLeft, top: pillTop, width: pillW, height: pillH };
+            if (!intersectsAnySibling(el.id, cand, 4)) {
+              nextXml = patchShapeXfrmBoxPx(nextXml, cand);
+              nextXml = patchBodyPrVert(nextXml, "horz", false);
+              siblingBoxes.set(el.id, cand);
+              horizontalPillsFlipped++;
+              flippedToPill = true;
+            }
+          }
+          if (!flippedToPill) {
+            const narrowSpine = Boolean(pos && pos.width <= 48);
+            nextXml = patchBodyPrVert(nextXml, "vert270", narrowSpine);
+            verticalSpinesConverted++;
+          }
+        } else if (
+          isEn &&
+          !el.inGroup &&
+          Math.abs(rotDeg) < 5 &&
+          pos &&
+          cjkCount >= 2 &&
+          plainText.trim().length <= 8 &&
+          pos.height <= 58 &&
+          pos.width <= 165
+        ) {
+          // 2b) Modest collision-free horizontal chip/label widening
+          let rightLimit = slideW - 20;
+          for (const [otherId, b] of siblingBoxes.entries()) {
+            if (otherId === el.id) continue;
+            if (b.left < pos.left + pos.width * 0.5) continue;
+            const vOverlap = Math.min(pos.top + pos.height + 4, b.top + b.height) - Math.max(pos.top - 4, b.top);
+            if (vOverlap > 0) {
+              rightLimit = Math.min(rightLimit, b.left - 8);
+            }
+          }
+          const rightClearance = rightLimit - (pos.left + pos.width);
+          const spPrBlock = nextXml.match(/<p:spPr\b[\s\S]*?<\/p:spPr>/)?.[0] || "";
+          const hasVisFill = /<a:solidFill|<a:gradFill|<a:blipFill/.test(spPrBlock);
+          const hasVisLn = /<a:ln\b/.test(spPrBlock) && !/<a:ln\b[^>]*>[\s\S]*?<a:noFill/.test(spPrBlock);
+          let extraW = 0;
+          if (!hasVisFill && !hasVisLn && rightClearance >= 20) {
+            extraW = Math.min(Math.round(pos.width * 0.5), Math.round(rightClearance));
+          } else if ((hasVisFill || hasVisLn) && pos.width <= 115 && rightClearance >= 36) {
+            extraW = Math.min(36, Math.round(pos.width * 0.32), Math.round(rightClearance - 12));
+          }
+          if (extraW >= 12) {
+            const nextBox = { ...pos, width: pos.width + extraW };
+            nextXml = patchShapeXfrmBoxPx(nextXml, { width: nextBox.width });
+            siblingBoxes.set(el.id, nextBox);
+            chipsWidened++;
+          }
+        }
+
+        // 2c) Font size step-down (`0.85x` CJK->EN clamped >=12pt body / >=10pt micro, or `1.12x` EN->ZH),
+        //     dual-script `<a:latin>` + `<a:ea>`, `lang` tag, and `<a:spcPct>` line-height adjustment
+        const scaleFactor =
+          isEn && (cjkCount >= 1 || forceFontScale)
+            ? 0.85
+            : isZh && (cjkCount === 0 && latinCount >= 3)
+              ? 1.12
+              : 1;
+        const isMicro = plainText.replace(/\s+/g, "").length <= 5;
+
+        nextXml = nextXml.replace(/<(p|a):txBody\b([^>]*)>([\s\S]*?)<\/\1:txBody>/, (_tx, ns, txAttrs, txInner) => {
+          let updatedTx = txInner.replace(
+            /<a:(?:rPr|defRPr|endParaRPr)\b[\s\S]*?<\/a:(?:rPr|defRPr|endParaRPr)>|<a:(?:rPr|defRPr|endParaRPr)\b[^>]*\/>/g,
+            (rTag) =>
+              patchRPrDualScriptFonts(rTag, {
+                latinFont: latin,
+                eaFont: ea,
+                lang: langCode,
+                scaleFactor,
+                minPt: 12,
+                maxPt: 56,
+                isMicro,
+              })
+          );
+          updatedTx = updatedTx.replace(/<a:spcPct\b([^>]*)\bval="(\d+)"([^>]*)\/>/g, (spTag, pre, rawVal, post) => {
+            const v = Number.parseInt(rawVal, 10);
+            if (isEn && v > 128000) {
+              return `<a:spcPct${pre}val="118000"${post}/>`;
+            }
+            if (isZh && v > 0 && v < 122000) {
+              return `<a:spcPct${pre}val="132000"${post}/>`;
+            }
+            return spTag;
+          });
+          return `<${ns}:txBody${txAttrs}>${updatedTx}</${ns}:txBody>`;
+        });
+
+        if (nextXml !== el._rawXml) {
+          sl._applyElementXmlMutation(el.id, el._rawXml, nextXml);
+          el._rawXml = nextXml;
+          adaptedShapes++;
+        }
+      }
+
+      sl._parseElements();
+      sl._flushToPackage();
+    }
+
+    const summary = {
+      targetLang: langCode,
+      latinFont: latin,
+      eaFont: ea,
+      adaptedShapes,
+      verticalSpinesConverted,
+      horizontalPillsFlipped,
+      chipsWidened,
+      deck: this,
+    };
+    this.lastLanguageAdaptation = summary;
+    return summary;
+  }
+
   toPptxBuffer() {
     for (const sl of this._slides) {
       sl._flushToPackage();
@@ -1356,7 +1742,14 @@ export function validateTemplatePlan({ map, inspection }) {
  * 武器 10: Losslessly clones & reorders selected `sourceSlide`s from a source `.pptx`
  * into a clean editable starter `.pptx` (preserving all masters, layouts, themes, media, and gradients!).
  */
-export async function prepareStarterDeck({ pptxPath, map, outPptxPath }) {
+export async function prepareStarterDeck({
+  pptxPath,
+  map,
+  outPptxPath,
+  targetLang,
+  latinFont,
+  eaFont,
+}) {
   const { deck, inspection } = await inspectTemplateDeck({ pptxPath });
   const planCheck = validateTemplatePlan({ map, inspection });
   if (planCheck.status === "fail") {
@@ -1457,14 +1850,16 @@ export async function prepareStarterDeck({ pptxPath, map, outPptxPath }) {
     if (name !== "[Content_Types].xml") outEntries.push({ name, data });
   }
   const starterBuf = buildZipBuffer(outEntries);
-
-  if (outPptxPath) {
-    const absOut = path.resolve(outPptxPath);
-    await fs.mkdir(path.dirname(absOut), { recursive: true });
-    await fs.writeFile(absOut, starterBuf);
+  const starterDeck = await ImportedPresentation.load(starterBuf);
+  if (targetLang) {
+    starterDeck.adaptForLanguage({ targetLang, latinFont, eaFont });
   }
 
-  return ImportedPresentation.load(starterBuf);
+  if (outPptxPath) {
+    await starterDeck.save(outPptxPath);
+  }
+
+  return starterDeck;
 }
 
 /**
@@ -1599,7 +1994,7 @@ function pickDefaultSlideLayoutTarget(baseDeck) {
   return `../slideLayouts/${path.posix.basename(bestPart)}`;
 }
 
-function extractThemeColorMap(srcDeck, srcSlide) {
+export function extractThemeColorMap(srcDeck, srcSlide) {
   let themeXml = "";
   let masterXml = "";
 
@@ -2238,7 +2633,7 @@ export async function auditMasterSlotIntegrity({
           const cjkCount = (compact.match(/[\u4e00-\u9fff]/g) || []).length;
           const looksPlaceholder =
             isPlaceholderText(mText) ||
-            /(?:占位|待填|示例文案|主标题|副标题|核心结论一句话|正文内容|Lorem|TBD|XXX)/i.test(mText);
+            /(?:占位|待填|示例文案|主标题|副标题|核心结论一句话|正文内容|Sample Title|Sample Subtitle|Placeholder Copy|Slot Copy|Key Takeaway Copy|Lorem|TBD|XXX)/i.test(mText);
           if (looksPlaceholder || cjkCount >= 6 || compact.length >= 14) {
             issues.push({
               severity: "fail",

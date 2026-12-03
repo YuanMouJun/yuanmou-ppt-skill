@@ -57,13 +57,13 @@ function buildTrialRateLimitError() {
  * 1) If `YUANMOU_LOCAL_DIR` is set and contains a local SQLite index (`ppt-index-dist.db` / `ppt-index-lite.db` / etc.),
  *    queries that local directory 100% offline.
  * 2) Otherwise (unless `YUANMOU_OFFLINE=1` or `enablePublicTrial: false`), seamlessly syncs the free public
- *    16,000+ slide commercial reference library (`ppt-index-trial.db.gz`) from Cloudflare R2 CDN
+ *    13,000+ slide commercial reference library (`ppt-index-trial.db.gz`) from Cloudflare R2 CDN
  *    into `~/.cache/yuanmou-ppt/trial/` and fetches lossless preview PNGs on demand into an ephemeral
  *    temp directory (`os.tmpdir()`, auto-pruned after 2 hours so Agents never lazily reuse old local images).
  */
 export class LocalStandaloneProvider extends SlideSourceProvider {
   constructor(options = {}) {
-    super("local", "Local & Zero-Login Public Trial Library (16,000+ Slides)", options);
+    super("local", "Local & Zero-Login Public Trial Library (13,000+ Slides)", options);
     this.localLibraryDir = options.localLibraryDir || process.env.YUANMOU_LOCAL_DIR || "";
     this.trialBaseUrl = (
       options.trialBaseUrl ||
