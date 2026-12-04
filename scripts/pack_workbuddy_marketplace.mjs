@@ -20,8 +20,8 @@ const WORKBUDDY_SKILL_MD = `---
 name: yuanmou-ppt
 display_name: 渊眸商业与营销提案PPT
 display_name_en: Yuanmou Marketing & Business PPT
-description: 面向广告营销策划、品牌传播、新品发布与商业汇报的全能可编辑PPT技能！内置1.3万+免登录免费4-5星商业与营销版式参考库（可视化选版与离线降级）、中英跨语言同风格重构（ZH↔EN）、截图/PDF两阶段1:1矢量复刻、既有PPTX无损改版与内嵌.xlsx真图表
-description_zh: 专为广告营销策划（IMC整合营销/品牌策略/新品发布/种草投流/Agency比稿提案）与职场商业汇报打造！内置13,000+页免登录免费4-5星商业与营销版式参考库（只读下载公开版式索引与缩略图、零上传用户文件，断网自动降级纯离线高定语法卡）；支持一句话策划大纲与可视化选版看板、提取中文PPT设计规范生成风格一致的英文PPT（ZH↔EN跨语言重构）、截图或PDF两阶段硬解耦1:1矢量复刻、既有.pptx母本无损合页改版、演讲者备注原生写入，以及双击可改数的内嵌.xlsx电子表格真图表与6大门禁组全链路自动质检。
+description: 面向广告营销策划、品牌传播、新品发布与商业汇报的全能可编辑PPT技能！内置1.3万+免费4-5星商业与营销版式参考库（可视化选版与离线降级）、中英跨语言同风格重构（ZH↔EN）、截图/PDF两阶段1:1矢量复刻、既有PPTX无损改版与内嵌.xlsx真图表
+description_zh: 专为广告营销策划（IMC整合营销/品牌策略/新品发布/种草投流/Agency比稿提案）与职场商业汇报打造！内置13,000+页免费4-5星商业与营销版式参考库（只读下载公开版式索引与缩略图、零上传用户文件，断网自动降级纯离线高定语法卡）；支持一句话策划大纲与可视化选版看板、提取中文PPT设计规范生成风格一致的英文PPT（ZH↔EN跨语言重构）、截图或PDF两阶段硬解耦1:1矢量复刻、既有.pptx母本无损合页改版、演讲者备注原生写入，以及双击可改数的内嵌.xlsx电子表格真图表与6大门禁组全链路自动质检。
 description_en: Editable PPTX generator, 1:1 screenshot/PDF layout compiler, and cross-lingual (ZH-EN) deck adaptation skill built for marketing campaigns, brand strategy, product launches, agency pitch decks, and business presentations. Includes a zero-login free 13,000+ 4-5 star commercial layout library (read-only public thumbnails, zero user data upload, offline fallback), two-stage 1:1 vector redraw, lossless .pptx editing, native speaker notes, and .xlsx-backed editable charts verified by 6 static QA gate groups.
 version: 0.1.2
 author: "渊眸策略"
@@ -40,7 +40,7 @@ examples_en:
 > **核心工程契约**：
 > - **100% 原生可编辑 OOXML**：所有文字、矢量图形、蒙版图片、原生表格、演讲者备注（\`slide.setNotes()\`）与内嵌 \`.xlsx\` 工作簿真图表一律通过 \`<SKILL_DIR>/scripts/{deck_cli,provider_cli,kit}.mjs\` 原生生成（**严禁修改技能目录本体脚本**，严禁用 HTML 网页截图或整页扁平死图冒充可编辑幻灯片）。
 > - **分路由视觉与中英零串语防线**：模板改版、参考图复刻与跨语言重构严格 **1:1 保留 \`L3\` 结构几何与有效 \`decor:*\` 装饰层**（彻底清除 \`L1\` 异源水印/旧 Logo）；从零策划时，营销比稿/品牌发布匹配高表现力主视觉与传播矩阵，严肃经营/科研汇报启用 \`crossDomain: true\` 通用分析骨架（绝不无故强加未要求的水墨笔刷/印章）。输出文案、备注与阶段一中性占位符严格匹配用户目标语种，并配置中西文双字体槽（\`{ latinFont: "Calibri", eaFont: "Microsoft YaHei" }\`）。
-> - **联网与数据安全边界声明**：所有 PPT 构建、改版、规范提取与质检 **100% 在本地零依赖完成，严禁且不会上传任何用户本地文件、文稿或对话内容**。仅在需要商业版式选版时按需**只读**请求公开免费版式参考库 \`https://ppt-trial.resourcehub.dpdns.org\`（免登录、13,000+ 精选 4–5 星商业与营销版式索引与缩略图，单 IP 200 张/24 小时防滥用限额）；断网或设置 \`YUANMOU_OFFLINE=1\` 时自动无损降级纯离线高定语法卡（\`@references/offline-layout-patterns.md\`）。基础运行仅需 **Node.js \`>=22.5\`**。
+> - **联网与数据安全边界声明**：所有 PPT 构建、改版、规范提取与质检 **100% 在本地零依赖完成，严禁且不会上传任何用户本地文件、文稿或对话内容**。仅在需要商业版式选版时按需**只读**请求公开免费版式参考库 \`https://ppt-trial.resourcehub.dpdns.org\`（13,000+ 精选 4–5 星商业与营销版式索引与缩略图，单 IP 200 张/24 小时防滥用限额）；断网或设置 \`YUANMOU_OFFLINE=1\` 时自动无损降级纯离线高定语法卡（\`@references/offline-layout-patterns.md\`）。基础运行仅需 **Node.js \`>=22.5\`**。
 
 ## 0. 任务分流路由（先定路线再动手）
 
@@ -51,7 +51,7 @@ examples_en:
 | **跨语言 PPT 规范提取与同风格重构（\`ZH ↔ EN\`）** | 走 **通道 C**：先跑 \`deck_cli.mjs extract-spec --source ./zh.pptx --target-lang en --out ./work/design_spec.json\` 提取色板、字阶、每槽词数上限与图片审计；同版中译英在阶段一调用 \`prepareStarterDeck(..., { targetLang: "en", latinFont: "Calibri" })\`（或 \`pdf-to-master --target-lang en\`）前置完成字阶微缩与 \`eaVert → vert270\` 侧脊重流后再填词；新主题跨语言迁移则复用 \`design_spec.json\` + \`assembleDeck()\` 生成同风格英文提案 |
 | **复用整套成熟模板**（如“找一套完整发布会/提案模板直接套用”） | 先跑 **\`search-decks\`** 毫秒级查整套目录 → **\`deck-outline --fetch-previews\`** 按页看图确认；若公开脱敏库返回 \`supported: false\` 或无匹配整套，如实说明并转单页同构 \`batch-search\`，严禁偷换品类硬塞 |
 | **已给参考图 / 截图 / PDF 1:1 复刻** | 跳过选版海选，严格走 **通道 B · 两阶段硬解耦流水线（Phase 1 纯骨架母版 + 左右对照验收 → Phase 2 锁死母版原位填槽）** |
-| **一句话主题 / 纯文稿生成整套 \`.pptx\`**（若同时要 \`.md\` 则先落盘 \`.md\`） | **默认走第 2 节策划 → 调用内置 13,000+ 免登录免费版式库跑 \`batch-search --out ./work/selection_board.html\` 出选版看板（带左侧原文/原图对照）确认 → 缺图先问图源 → 通道 B 重绘**；仅用户显式要求跳过选版时用 \`--auto-pick\`；仅断网 / \`YUANMOU_OFFLINE=1\` / 用户不用模板时降级 \`@references/offline-layout-patterns.md\` |
+| **一句话主题 / 纯文稿生成整套 \`.pptx\`**（若同时要 \`.md\` 则先落盘 \`.md\`） | **默认走第 2 节策划 → 调用内置 13,000+ 免费版式库跑 \`batch-search --out ./work/selection_board.html\` 出选版看板（带左侧原文/原图对照）确认 → 缺图先问图源 → 通道 B 重绘**；仅用户显式要求跳过选版时用 \`--auto-pick\`；仅断网 / \`YUANMOU_OFFLINE=1\` / 用户不用模板时降级 \`@references/offline-layout-patterns.md\` |
 
 ## 1. 核心工程铁律
 
@@ -60,7 +60,7 @@ examples_en:
 3. **只读保护、中间产物隔离与历史版本自动归档**：要求原稿不动时严格只读（\`verify --readonly-source\`）；中间脚本与候选包一律放 \`./work/\`，由 \`deck_cli.mjs verify --final ./output/final.pptx --pdf ./output/compare.pdf\` 原子落盘并自动将旧版归档至 \`<输出目录>/history/\`。
 4. **真机渲染自检与无依赖优雅降级**：所有成稿必跑 \`deck_cli.mjs verify\`。本机具备渲染工具时强制看 \`compare_batch_*.jpg\` 返工精修；缺渲染依赖时自动完成 **6 大门禁组 · 全链路静态校验**并返回 \`verificationMode: "code-gates-only"\`（交付首行如实说明验证范围，严禁私自下软件或伪造预览图）。
 
-## 2. 营销/商业策划与免登录 13,000+ 版式选版
+## 2. 营销/商业策划与 13,000+ 版式选版
 
 1. **策略定调与正交枚举检索**：无现成文稿时按 MECE 与结论前置拆出逐页大纲。先定 \`deliveryMode\`、解耦 \`coverTone\` 与 \`bodyTone\`、区分 \`copyPolicy\`（\`distill\` 提案随版精炼 vs \`preserve\` 执行表/消融表保真拆页）。优先传英文 \`ortho_v3\` 标准结构枚举（\`archetype\`、\`capacityTier\`、\`tone\`、\`hasChart\`、\`hasTable\`，详查 \`@references/selection-rules.md\`，同时兼容中英文 \`--purpose\` 与 \`--keywords\`）。营销种草/画册可设 \`crossDomain: false\` 或 \`allowSceneSpecific: true\`；B2B/高管/科研设 \`crossDomain: true\`。
 2. **交互选版看板（必传左侧原文/原图对照）**：跑 \`node "<SKILL_DIR>/scripts/provider_cli.mjs" batch-search --plan ./pages.json --out ./work/selection_board.html --limit 3\`（原稿为 PPT/PDF 必传 \`sourceImagePath\`，纯文档/大纲必传 \`sourceMarkdown\` 或 \`sourceMarkdownFile\`；大纲未定图数时省略 \`targetImages\` 放飞选版）。确认版式后若缺图，**必须先询问用户图源（本地实拍 / 明示示意的 AI 图 / 指定图库 / 留 \`makeNeutralPlaceholderPng()\` 显眼占位 \`<p:pic>\`）**，严禁盲爬或擅自偷换。
