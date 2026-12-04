@@ -1,7 +1,7 @@
 {
   "name": "@yuanmou/pptx-kit",
-  "version": "0.7.2",
-  "latestHighlights": "Slim English SKILL.md (36KB->19.7KB) with cross-lingual.md progressive disclosure, Phase-2 assembleDeck bodyFrom template-shell+recolor grafting, master-chrome deduplication in auditStructuralCollapse, multi-textbox card exemption, rebuild_grids 1280x720 rulers, verify-master lowestPages & Selection Engine 2.1 3D orthogonal cascade | 极简瘦身英文 SKILL.md（36KB→19.7KB）抽离跨语言文档、新增 Phase 2 assembleDeck bodyFrom 母版套壳换色嫁接、修复反压扁门禁母版底纹去重与多子文本卡片放行、补齐 1280×720 标尺网格与 verify-master 最差页清单并合入 Selection Engine 2.1 三维正交选版",
+  "version": "0.7.3",
+  "latestHighlights": "Red-Team Hardening for Phase-1 verify-master & Receipts: strip FIND_EDGES border artifact (blank slide 48.6%->0%), enforce edge/pixel structural fidelity hard floors (>=32% slide / >=38% batch avg), close [20%,25%) tiny_dummy_photo_slot dead-zone with proportional <p:pic> area, block partial --ref-dir truncation and forged/uncompared master_verified.json receipts | 红蓝对抗升级 Phase-1 视觉门禁与签收链路：剥除 FIND_EDGES 四边假边框缺陷（纯白页虚高 48.6%→0%）、新增边缘/像素结构保真硬底线（单页>=32%/批次>=38%）、封堵 [20%,25%) 假图槽死区并按原图比例校验图片槽面积、拦截残缺 --ref-dir 截断及伪造/未比对签收回执",
   "description": "Agency-grade Editable PPTX Generator, 1:1 Screenshot/PDF Layout Compiler & Cross-Lingual ZH↔EN Deck Engine for Marketing Campaigns (IMC), Brand Strategy, Product Launches, and Executive Pitch Decks — 13,000+ commercial layouts, live .xlsx Excel charts, lossless .pptx surgery, zero npm dependencies",
   "keywords": [
     "ppt-generator",
