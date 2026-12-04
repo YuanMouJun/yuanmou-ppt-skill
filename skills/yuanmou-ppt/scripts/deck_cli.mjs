@@ -897,6 +897,17 @@ async function main() {
     }
     const structuralCollapseAudit = auditStructuralCollapse(buf, { refDiversity });
 
+    const refCountMismatch =
+      Boolean(values["ref-dir"]) && refFiles.length !== masterInventory.length
+        ? {
+            code: "ref_count_mismatch",
+            masterCount: masterInventory.length,
+            refCount: refFiles.length,
+            message: `verify-master --ref-dir has ${refFiles.length} reference image(s) for ${masterInventory.length} master slide(s) — every master slide must be compared 1:1 (no partial-ref cherry-picking)`,
+          }
+        : null;
+    const refCountAuditPassed = !refCountMismatch;
+
     if (!depInfo.canRender) {
       if (values["require-render"]) assertRenderDeps(depInfo);
       const unslottedSlides = masterInventory.filter((m) => m.namedSlots.length === 0).map((m) => m.masterSlide);
@@ -904,6 +915,7 @@ async function main() {
       const slotContractPassed = unslottedSlides.length === 0;
       const passed =
         validation.passed &&
+        refCountAuditPassed &&
         (!enforceSlots || slotContractPassed) &&
         structuralCollapseAudit.passed;
       const manifestPath = path.join(outDir, "master_verified.json");
@@ -913,11 +925,18 @@ async function main() {
         verificationMode: "code-gates-only",
         masterPptx: masterPath,
         masterSha256: validation.sha256,
+        masterCount: masterInventory.length,
+        refCount: refFiles.length,
+        comparedSlideCount: 0,
+        refCountAuditPassed,
+        refCountMismatch,
         masterInventory,
         slotContractPassed,
         unslottedSlides,
         structuralCollapsePassed: structuralCollapseAudit.passed,
         structuralCollapseAudit,
+        fidelityAuditPassed: true,
+        lowFidelityIssues: [],
         angleAuditPassed: true,
         angleMismatches: [],
       };
@@ -981,33 +1000,66 @@ async function main() {
       }
     }
 
+    const lowFidelityIssues = [];
     if (multi?.pairs?.length) {
       for (const p of multi.pairs) {
         const inv = masterInventory.find((m) => m.masterSlide === p.slide);
-        if (inv && inv.imageCount === 0 && typeof p.refPhotoTilePct === "number" && p.refPhotoTilePct >= 20.0) {
-          missingPhotoSlotIssues.push({
-            code: "missing_photo_slot_on_photo_ref",
+        if (inv && typeof p.refPhotoTilePct === "number" && p.refPhotoTilePct >= 20.0) {
+          const minPhotoAreaPct = Number(Math.max(4.0, p.refPhotoTilePct * 0.22).toFixed(1));
+          if (inv.imageCount === 0) {
+            missingPhotoSlotIssues.push({
+              code: "missing_photo_slot_on_photo_ref",
+              slide: p.slide,
+              refName: p.refName,
+              refPhotoTilePct: p.refPhotoTilePct,
+              masterImageCount: inv.imageCount,
+              message: `Master slide ${p.slide} has 0 <p:pic> image slots while reference "${p.refName}" has ${p.refPhotoTilePct}% photographic content — keep a real replaceable photo slot (using a clean neutral placeholder if needed) instead of solid color blocks or text cards`,
+            });
+          } else if (inv.imageAreaPct < minPhotoAreaPct) {
+            missingPhotoSlotIssues.push({
+              code: "tiny_dummy_photo_slot",
+              slide: p.slide,
+              refName: p.refName,
+              refPhotoTilePct: p.refPhotoTilePct,
+              masterImageCount: inv.imageCount,
+              masterImageAreaPct: inv.imageAreaPct,
+              minRequiredAreaPct: minPhotoAreaPct,
+              message: `Master slide ${p.slide} only has ${inv.imageAreaPct}% total <p:pic> area (required >=${minPhotoAreaPct}%) while reference "${p.refName}" has ${p.refPhotoTilePct}% photographic content — do not bypass photo-slot checks with tiny dummy images`,
+            });
+          }
+        }
+
+        // Structural fidelity hard floor (border-artifact-free edge IoU; principled allowance to 28% ONLY when >=40% photo ref keeps >=18% real photo placeholders)
+        const hasHeavyPhotoPlaceholders =
+          typeof p.refPhotoTilePct === "number" &&
+          p.refPhotoTilePct >= 40.0 &&
+          inv &&
+          inv.imageAreaPct >= 18.0;
+        const minSlideEdge = hasHeavyPhotoPlaceholders ? 28.0 : 32.0;
+        if (typeof p.edgeSimilarityPct === "number" && p.edgeSimilarityPct < minSlideEdge) {
+          lowFidelityIssues.push({
+            code: "low_edge_fidelity_slide",
             slide: p.slide,
             refName: p.refName,
-            refPhotoTilePct: p.refPhotoTilePct,
-            masterImageCount: inv.imageCount,
-            message: `Master slide ${p.slide} has 0 <p:pic> image slots while reference "${p.refName}" has ${p.refPhotoTilePct}% photographic content — keep a real replaceable photo slot (using a clean neutral placeholder if needed) instead of solid color blocks or text cards`,
+            edgeSimilarityPct: p.edgeSimilarityPct,
+            similarityPct: p.similarityPct,
+            minRequiredEdgePct: minSlideEdge,
+            message: `Master slide ${p.slide} ("${p.refName}") edge similarity is ${p.edgeSimilarityPct}% (<${minSlideEdge}% floor; pixel sim ${p.similarityPct}%) — layout topology drifted from reference; re-inspect grid/compare_batch (add --xray if needed) and rebuild geometry 1:1`,
           });
         } else if (
-          inv &&
-          inv.imageCount > 0 &&
-          inv.imageAreaPct < 4.0 &&
-          typeof p.refPhotoTilePct === "number" &&
-          p.refPhotoTilePct >= 25.0
+          typeof p.similarityPct === "number" &&
+          typeof p.edgeSimilarityPct === "number" &&
+          p.similarityPct < 75.0 &&
+          p.edgeSimilarityPct < 42.0
         ) {
-          missingPhotoSlotIssues.push({
-            code: "tiny_dummy_photo_slot",
+          lowFidelityIssues.push({
+            code: "low_pixel_fidelity_slide",
             slide: p.slide,
             refName: p.refName,
-            refPhotoTilePct: p.refPhotoTilePct,
-            masterImageCount: inv.imageCount,
-            masterImageAreaPct: inv.imageAreaPct,
-            message: `Master slide ${p.slide} only has ${inv.imageAreaPct}% total <p:pic> area while reference "${p.refName}" has ${p.refPhotoTilePct}% photographic content — do not bypass photo-slot checks with tiny dummy icons`,
+            edgeSimilarityPct: p.edgeSimilarityPct,
+            similarityPct: p.similarityPct,
+            minRequiredSimilarityPct: 75.0,
+            message: `Master slide ${p.slide} ("${p.refName}") pixel similarity is ${p.similarityPct}% (<75% with edge ${p.edgeSimilarityPct}%) — canvas color/fill mass diverged severely from reference`,
           });
         }
       }
@@ -1042,6 +1094,16 @@ async function main() {
     const avgEdgeSimilarityPct = multi?.pairs?.length
       ? Number((multi.pairs.reduce((acc, x) => acc + x.edgeSimilarityPct, 0) / multi.pairs.length).toFixed(1))
       : null;
+    if (multi?.pairs?.length >= 2 && avgEdgeSimilarityPct !== null && avgEdgeSimilarityPct < 38.0) {
+      lowFidelityIssues.push({
+        code: "low_edge_fidelity_batch",
+        slideCount: multi.pairs.length,
+        avgEdgeSimilarityPct,
+        minRequiredAvgEdgePct: 38.0,
+        message: `Batch average edge similarity is ${avgEdgeSimilarityPct}% across ${multi.pairs.length} slides (<38% hard floor) — fix lowestPages geometry before moving to the next batch or Phase 2`,
+      });
+    }
+    const fidelityAuditPassed = lowFidelityIssues.length === 0;
     const lowestPages = multi?.pairs?.length
       ? [...multi.pairs]
           .sort((a, b) => a.edgeSimilarityPct - b.edgeSimilarityPct)
@@ -1056,6 +1118,8 @@ async function main() {
     const manifestPath = path.join(outDir, "master_verified.json");
     const passed =
       validation.passed &&
+      refCountAuditPassed &&
+      fidelityAuditPassed &&
       angleMismatches.length === 0 &&
       missingPhotoSlotIssues.length === 0 &&
       (!enforceSlots || slotContractPassed) &&
@@ -1067,8 +1131,14 @@ async function main() {
       masterPptx: masterPath,
       masterSha256: validation.sha256,
       masterCount: renderedPngs.length,
+      refCount: refFiles.length,
+      comparedSlideCount: multi?.pairs?.length || 0,
+      refCountAuditPassed,
+      refCountMismatch,
       avgEdgeSimilarityPct,
       lowestPages,
+      fidelityAuditPassed,
+      lowFidelityIssues,
       angleAuditPassed: angleMismatches.length === 0,
       angleMismatches,
       photoSlotAuditPassed: missingPhotoSlotIssues.length === 0,
@@ -1172,15 +1242,33 @@ async function main() {
       const foundReceiptPath = receiptCandidates.find((p) => existsSync(p)) || null;
       if (foundReceiptPath) {
         const parsed = JSON.parse(await fs.readFile(foundReceiptPath, "utf8"));
-        if (parsed.passed !== true) {
+        if (parsed.schema !== "yuanmou.master.verified/v1" || parsed.passed !== true) {
           throw new Error(
-            `[MASTER_RECEIPT_INVALID] Phase-1 receipt "${foundReceiptPath}" has passed=${parsed.passed} — fix Phase-1 masters and re-run \`verify-master\` before Phase 2!`
+            `[MASTER_RECEIPT_INVALID] Phase-1 receipt "${foundReceiptPath}" has schema=${parsed.schema}, passed=${parsed.passed} — fix Phase-1 masters and re-run \`verify-master\` before Phase 2!`
           );
         }
-        if (parsed.masterSha256 && parsed.masterSha256.toLowerCase() !== actualMasterSha.toLowerCase()) {
+        if (typeof parsed.masterSha256 !== "string" || !/^[0-9a-f]{64}$/i.test(parsed.masterSha256)) {
+          throw new Error(
+            `[MASTER_RECEIPT_INVALID] Phase-1 receipt "${foundReceiptPath}" is missing a valid 64-hex masterSha256 digest — re-run \`verify-master\` to issue an authentic receipt!`
+          );
+        }
+        if (parsed.masterSha256.toLowerCase() !== actualMasterSha.toLowerCase()) {
           throw new Error(
             `[MASTER_RECEIPT_STALE] Master "${masterAbs}" SHA-256 (${actualMasterSha.slice(0, 12)}) does not match verified receipt "${foundReceiptPath}" (${parsed.masterSha256.slice(0, 12)}) — re-run \`verify-master\` after editing masters!`
           );
+        }
+        if (
+          !values["allow-unverified-master"] &&
+          depInfo.canRender &&
+          (values["ref-dir"] || values.ref)
+        ) {
+          const expectedCompared = Math.max(1, Number(parsed.masterCount || 1));
+          const actualCompared = Number(parsed.comparedSlideCount ?? 0);
+          if (parsed.verificationMode === "code-gates-only" || actualCompared < expectedCompared) {
+            throw new Error(
+              `[MASTER_RECEIPT_UNCOMPARED] Phase-1 receipt "${foundReceiptPath}" was NOT visually compared against references (mode=${parsed.verificationMode}, comparedSlideCount=${actualCompared}/${expectedCompared}) — re-run \`verify-master --pptx ... --ref-dir ...\` before Phase 2!`
+            );
+          }
         }
         masterReceipt = { status: "verified", path: foundReceiptPath, masterSha256: actualMasterSha };
       } else if (!values["allow-unverified-master"]) {

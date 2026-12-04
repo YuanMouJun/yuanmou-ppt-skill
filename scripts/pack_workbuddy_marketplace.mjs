@@ -69,8 +69,8 @@ examples_en:
 
 - **通道 A（既有 \`.pptx\` 无损改版与 \`assembleDeck\` 跨包合页）**：\`inspectTemplateDeck\` → \`validateTemplatePlan\` → \`prepareStarterDeck\` → \`.text.set()\` / \`.replace({ path, fit: "cover" })\` / \`.recolor()\` / \`.setNotes()\` → \`auditTemplateFidelity\`。
 - **通道 B（两阶段硬解耦 1:1 复刻，严禁合并直出）**：
-  - **Phase 1 纯骨架母版与验收**：PDF 优先跑 \`deck_cli.mjs pdf-to-master --pdf ./template.pdf [--target-lang en|zh] --out ./work/phase1\`（位图 PDF 自动退回 \`inspect-ref\` 标尺测角路线）；可替换槽统一命名 \`slot:*\` 并填目标语种纯中性占位词，装饰层命名 \`decor:*\`，旋转子元素用 \`placeInRotatedFrame()\`（\`+deg\` 顺时针右倾 \`\\\`，\`-deg\` 逆时针左倾 \`/\`）；跑 \`deck_cli.mjs verify-master\` 签发 \`master_verified.json\` 并审阅左右二联图。
-  - **Phase 2 锁死母版原位填槽**：用 \`assembleDeck()\` 克隆已验收母版，仅通过 \`slide.getSlot("slot:...")\` 原位填字（按槽位容量双向精炼/补齐要点）、换图、换色与写备注；终检传 \`--master\` 强制核验 SHA-256 与 \`auditMasterSlotIntegrity\`。
+  - **Phase 1 纯骨架母版与验收（0 业务文案、0 混入客户壳/换色）**：PDF 优先跑 \`deck_cli.mjs pdf-to-master --pdf ./template.pdf [--target-lang en|zh] --out ./work/phase1\`（位图/伪矢量 PDF 自动导出 \`rebuild_grids/\` 1280×720 坐标标尺网格）；可替换槽统一命名 \`slot:*\` 并填目标语种纯中性占位词，装饰层命名 \`decor:*\`，旋转子元素用 \`placeInRotatedFrame()\`（\`+deg\` 顺时针右倾 \`\\\`，\`-deg\` 逆时针左倾 \`/\`）；按 3–4 页分批跑 \`deck_cli.mjs verify-master --pptx ... --ref-dir ...\`（硬门禁：单页边缘结构 \`>=32%\`、批次均值 \`>=38%\`、图片槽面积与原图成比例、页数与参考图严格 1:1）签发 \`master_verified.json\` 并审阅左右二联图（仅 \`lowestPages < 38%\` 或倾斜/蒙版异常时手动加 \`--xray\`）。
+  - **Phase 2 用户母版套壳、品牌换色与原位填槽**：用 \`assembleDeck()\` 克隆客户模板原封面/目录/过渡/封底，内页支持 \`bodyFrom: { from, slide, stripShellNames, bodyTop, bodyBottom, recolor }\` 将锁死骨架嫁接至客户母版壳并统一品牌色；仅通过 \`slide.getSlot("slot:...")\` 原位填字、换图与写 \`setNotes()\` 演讲备注；终检传 \`--master\` 强制核验视觉签收 SHA-256 与 \`auditMasterSlotIntegrity\`。
 - **通道 C（\`ZH ↔ EN\` 跨语言规范提取与同风格生成）**：跑 \`deck_cli.mjs extract-spec --source ./zh.pptx --target-lang en --out ./work/design_spec.json\`；同版中译英在阶段一通过 \`prepareStarterDeck(..., { targetLang: "en", latinFont: "Calibri" })\` 自动完成字号 \`0.85x\` 微缩、行距收紧与中式竖排 \`eaVert → vert270\` 侧脊重流，按 \`slotContracts[].maxWordsEn\` 控词，并根据 \`imageAudit[]\` 提示用户处理含中文花字/国内界面截图的 \`<p:pic>\` 位图。
 
 ## 4. 文案保真与中英双语去 AI 腔规范

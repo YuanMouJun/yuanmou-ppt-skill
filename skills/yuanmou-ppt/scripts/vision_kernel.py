@@ -421,11 +421,29 @@ def calc_edge_similarity(ri, gi):
 
     # Mild 3x3 MaxFilter dilation absorbs 1–2px cross-font baseline jitter so real 1:1 structural layouts
     # are not penalized down to zero while flattened cookie-cutter grids still score low.
-    re = ri.resize((320, 180), Image.Resampling.BILINEAR).convert("L").filter(ImageFilter.FIND_EDGES).filter(ImageFilter.MaxFilter(3))
-    ge = gi.resize((320, 180), Image.Resampling.BILINEAR).convert("L").filter(ImageFilter.FIND_EDGES).filter(ImageFilter.MaxFilter(3))
+    # Strip the 2px FIND_EDGES outer frame + 1px MaxFilter border so blank/abandoned slides cannot get
+    # ~45% free fake intersection energy from identical image-frame border artifacts!
+    re = (
+        ri.resize((320, 180), Image.Resampling.BILINEAR)
+        .convert("L")
+        .filter(ImageFilter.FIND_EDGES)
+        .crop((2, 2, 318, 178))
+        .filter(ImageFilter.MaxFilter(3))
+        .crop((1, 1, 315, 175))
+    )
+    ge = (
+        gi.resize((320, 180), Image.Resampling.BILINEAR)
+        .convert("L")
+        .filter(ImageFilter.FIND_EDGES)
+        .crop((2, 2, 318, 178))
+        .filter(ImageFilter.MaxFilter(3))
+        .crop((1, 1, 315, 175))
+    )
+    rdata = re.get_flattened_data() if hasattr(re, "get_flattened_data") else re.getdata()
+    gdata = ge.get_flattened_data() if hasattr(ge, "get_flattened_data") else ge.getdata()
     inter = 0.0
     union = 0.0
-    for a, b in zip(re.getdata(), ge.getdata()):
+    for a, b in zip(rdata, gdata):
         if a > 32 or b > 32:
             inter += min(a, b)
             union += max(a, b)
@@ -491,8 +509,15 @@ def cmd_ref_diversity(cfg):
         im = Image.open(rp).convert("RGB")
         w, h = im.size
         body = im.crop((0, int(h * 0.14), w, int(h * 0.93)))
-        ed = body.resize((160, 74), Image.Resampling.BILINEAR).convert("L").filter(ImageFilter.FIND_EDGES).filter(ImageFilter.MaxFilter(3))
-        edge_vecs.append(list(ed.getdata()))
+        ed = (
+            body.resize((160, 74), Image.Resampling.BILINEAR)
+            .convert("L")
+            .filter(ImageFilter.FIND_EDGES)
+            .crop((2, 2, 158, 72))
+            .filter(ImageFilter.MaxFilter(3))
+            .crop((1, 1, 155, 69))
+        )
+        edge_vecs.append(list(ed.get_flattened_data() if hasattr(ed, "get_flattened_data") else ed.getdata()))
         no_share = measure_non_ortho_contour_share(im)
         non_ortho_shares.append(no_share)
         if no_share >= 0.24:

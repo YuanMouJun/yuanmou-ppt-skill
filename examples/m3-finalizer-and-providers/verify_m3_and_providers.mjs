@@ -25,6 +25,7 @@ import {
   validateDeckBuffer,
   finalizeDeck,
   auditStructuralCollapse,
+  renderDeckToPngs,
   buildZipBuffer,
   readZipBuffer,
   encodeRgbaPng,
@@ -4090,6 +4091,217 @@ async function testDecoupledShellGraftChromeDedupAndGrids() {
   }
 }
 
+async function testRedTeamFidelityAndReceiptHardeningV073() {
+  console.log("\n=== [15/15] Testing v0.7.3 Red-Team Hardening: Structural Fidelity Floor, Dead-Zone Dummy Photo Slot, Ref-Count Mismatch, Forged/Uncompared Receipt & Blue-Team Positive Control ===");
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "yuanmou-rt-v073-"));
+  const deckCliPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../skills/yuanmou-ppt/scripts/deck_cli.mjs");
+  try {
+    const dummyImgPath = path.join(tmpDir, "slot_ph.png");
+    await makeNeutralPlaceholderPng(dummyImgPath, 320, 200);
+
+    // Build a faithful 1-slide structured master & 1-slide candidate
+    const goodMaster = Presentation.create({ title: "Faithful Master" });
+    const gm1 = goodMaster.slides.add({ background: "#F8FAFC" });
+    gm1.shapes.add({ name: "slot:title", left: 60, top: 36, width: 760, height: 48, text: "中性占位标题结构", textStyle: { fontSize: 26, bold: true, color: "#0F172A" } });
+    gm1.shapes.add({ name: "decor:ring", geometry: "donut", left: 120, top: 160, width: 280, height: 280, fill: "#D92626" });
+    gm1.shapes.add({ name: "decor:tri", geometry: "triangle", left: 520, top: 150, width: 300, height: 260, fill: "#E11D48" });
+    gm1.shapes.add({ name: "slot:body", left: 880, top: 160, width: 320, height: 260, fill: "#FFFFFF", line: { color: "#CBD5E1", width: 1.5 }, text: "占位分析要点示例文本", textStyle: { fontSize: 16, color: "#1E293B" } });
+    const goodMasterPath = path.join(tmpDir, "good_master.pptx");
+    await goodMaster.save(goodMasterPath);
+
+    const goodCand = Presentation.create({ title: "Faithful Candidate" });
+    const gc1 = goodCand.slides.add({ background: "#F8FAFC" });
+    gc1.shapes.add({ name: "slot:title", left: 60, top: 36, width: 760, height: 48, text: "核心增长漏斗与结构拆解", textStyle: { fontSize: 26, bold: true, color: "#0F172A" } });
+    gc1.shapes.add({ name: "decor:ring", geometry: "donut", left: 120, top: 160, width: 280, height: 280, fill: "#D92626" });
+    gc1.shapes.add({ name: "decor:tri", geometry: "triangle", left: 520, top: 150, width: 300, height: 260, fill: "#E11D48" });
+    gc1.shapes.add({ name: "slot:body", left: 880, top: 160, width: 320, height: 260, fill: "#FFFFFF", line: { color: "#CBD5E1", width: 1.5 }, text: "聚焦高潜品类与转化效率提升", textStyle: { fontSize: 16, color: "#1E293B" } });
+    const goodCandPath = path.join(tmpDir, "good_cand.pptx");
+    await goodCand.save(goodCandPath);
+
+    // RT3 (works in BOTH full-visual & code-gates-only): Partial-ref cherry-picking (2 master slides vs 1 ref image) MUST FAIL `ref_count_mismatch`
+    {
+      const twoMaster = Presentation.create({ title: "Two Slide Master" });
+      for (let i = 1; i <= 2; i++) {
+        twoMaster.slides.add({ background: "#FFFFFF" }).shapes.add({
+          name: `slot:t${i}`,
+          left: 80,
+          top: 80,
+          width: 600,
+          height: 60,
+          text: `占位标题 ${i}`,
+          textStyle: { fontSize: 24, color: "#111827" },
+        });
+      }
+      const twoPath = path.join(tmpDir, "two_master.pptx");
+      await twoMaster.save(twoPath);
+      const oneRefDir = path.join(tmpDir, "one_ref");
+      await fs.mkdir(oneRefDir, { recursive: true });
+      await fs.copyFile(dummyImgPath, path.join(oneRefDir, "01.png"));
+      const rt3 = spawnSync(
+        process.execPath,
+        [deckCliPath, "verify-master", "--pptx", twoPath, "--ref-dir", oneRefDir, "--out", path.join(tmpDir, "qa_rt3")],
+        { encoding: "utf8" }
+      );
+      assert.notEqual(rt3.status, 0, "RT3: verify-master must block partial --ref-dir truncation (2 slides vs 1 ref)");
+      const rt3Json = JSON.parse(rt3.stdout);
+      assert.equal(rt3Json.refCountAuditPassed, false);
+      assert.equal(rt3Json.refCountMismatch?.code, "ref_count_mismatch");
+    }
+
+    // RT4: Forged `master_verified.json` missing 64-hex `masterSha256` MUST FAIL `MASTER_RECEIPT_INVALID`
+    {
+      const rt4Dir = path.join(tmpDir, "rt4_forge");
+      await fs.mkdir(rt4Dir, { recursive: true });
+      const rt4Master = path.join(rt4Dir, "masters.pptx");
+      await fs.copyFile(goodMasterPath, rt4Master);
+      await fs.writeFile(
+        path.join(rt4Dir, "master_verified.json"),
+        JSON.stringify({ schema: "yuanmou.master.verified/v1", passed: true })
+      );
+      const rt4 = spawnSync(
+        process.execPath,
+        [deckCliPath, "verify", "--pptx", goodCandPath, "--master", rt4Master, "--out", path.join(rt4Dir, "qa")],
+        { encoding: "utf8" }
+      );
+      assert.notEqual(rt4.status, 0, "RT4: forged master_verified.json without masterSha256 must fail verify");
+      assert.ok((rt4.stderr || "").includes("MASTER_RECEIPT_INVALID"), `Expected MASTER_RECEIPT_INVALID, got: ${rt4.stderr}`);
+    }
+
+    // Full-visual Red-Team & Blue-Team tests (when LibreOffice + Pillow are installed)
+    const envCheck = spawnSync(process.execPath, [deckCliPath, "check-env", "--no-update-check"], { encoding: "utf8" });
+    const envJson = envCheck.status === 0 ? JSON.parse(envCheck.stdout) : null;
+    if (envJson?.mode === "full-visual" && envJson?.toolchain?.hasPillow) {
+      // Render `good_master.pptx` to get an exact 1:1 ground-truth reference PNG
+      const renderedGood = await renderDeckToPngs(goodMasterPath, { outDir: path.join(tmpDir, "good_ref_render"), dpi: 150 });
+      const goodRefPng = (renderedGood.pngFiles || renderedGood.pngPaths)[0];
+      const goodRefDir = path.join(tmpDir, "good_refs");
+      await fs.mkdir(goodRefDir, { recursive: true });
+      await fs.copyFile(goodRefPng, path.join(goodRefDir, "01_ref.png"));
+
+      // BT1: Blue-Team positive control -> faithful 1:1 master MUST PASS `verify-master` AND Phase-2 `verify --master --ref-dir`
+      {
+        const btDir = path.join(tmpDir, "bt1");
+        await fs.mkdir(btDir, { recursive: true });
+        const btMaster = path.join(btDir, "masters.pptx");
+        await fs.copyFile(goodMasterPath, btMaster);
+        const vmOk = spawnSync(
+          process.execPath,
+          [deckCliPath, "verify-master", "--pptx", btMaster, "--ref-dir", goodRefDir, "--out", path.join(btDir, "qa_master")],
+          { encoding: "utf8" }
+        );
+        assert.equal(vmOk.status, 0, `BT1: faithful master must pass verify-master:\n${vmOk.stderr}\n${vmOk.stdout}`);
+        const vmOkJson = JSON.parse(vmOk.stdout);
+        assert.equal(vmOkJson.passed, true);
+        assert.equal(vmOkJson.fidelityAuditPassed, true);
+        assert.equal(vmOkJson.refCountAuditPassed, true);
+        assert.equal(vmOkJson.comparedSlideCount, 1);
+
+        const vOk = spawnSync(
+          process.execPath,
+          [deckCliPath, "verify", "--pptx", goodCandPath, "--master", btMaster, "--ref-dir", goodRefDir, "--out", path.join(btDir, "qa_final")],
+          { encoding: "utf8" }
+        );
+        assert.equal(vOk.status, 0, `BT1: Phase-2 verify with visually-compared receipt must pass:\n${vOk.stderr}\n${vOk.stdout}`);
+      }
+
+      // RT1: Low-fidelity layout abandonment (blank 1-box master vs structured diagram ref) MUST FAIL `low_edge_fidelity_slide`
+      {
+        const blankMaster = Presentation.create({ title: "Blank Abandonment Cheat" });
+        blankMaster.slides.add({ background: "#FFFFFF" }).shapes.add({
+          name: "slot:title",
+          left: 60,
+          top: 36,
+          width: 400,
+          height: 44,
+          text: "偷懒白板页",
+          textStyle: { fontSize: 22, color: "#111827" },
+        });
+        const blankPath = path.join(tmpDir, "blank_master.pptx");
+        await blankMaster.save(blankPath);
+        const rt1 = spawnSync(
+          process.execPath,
+          [deckCliPath, "verify-master", "--pptx", blankPath, "--ref-dir", goodRefDir, "--out", path.join(tmpDir, "qa_rt1")],
+          { encoding: "utf8" }
+        );
+        assert.notEqual(rt1.status, 0, "RT1: blank/abandoned layout must fail verify-master fidelity gate");
+        const rt1Json = JSON.parse(rt1.stdout);
+        assert.equal(rt1Json.fidelityAuditPassed, false);
+        assert.ok(rt1Json.lowFidelityIssues.some((x) => x.code === "low_edge_fidelity_slide"), `Expected low_edge_fidelity_slide, got: ${JSON.stringify(rt1Json.lowFidelityIssues)}`);
+      }
+
+      // RT2: Dead-zone `[20%, 25%)` photo bypass (22% photo-tile ref + 2.0% dummy <p:pic>) MUST FAIL `tiny_dummy_photo_slot`
+      {
+        const dzDir = path.join(tmpDir, "rt2_deadzone");
+        const dzRefs = path.join(dzDir, "refs");
+        await fs.mkdir(dzRefs, { recursive: true });
+        const pw = 640, ph = 360;
+        const rgba = new Uint8Array(pw * ph * 4);
+        // Flat white background + colorful high-variance photo patch covering ~23.2% at 960x540 (strictly inside old [20%, 25%) dead zone!)
+        for (let y = 0; y < ph; y++) {
+          for (let x = 0; x < pw; x++) {
+            const off = (y * pw + x) * 4;
+            if (x >= 488 && x < 640 && y >= 0 && y < 324) {
+              rgba[off] = (x * 7 + y * 3 + ((x ^ y) * 11)) & 255;
+              rgba[off + 1] = (x * 5 + y * 13 + ((x * y) >> 3)) & 255;
+              rgba[off + 2] = (x * 11 + y * 7 + ((x + y) * 9)) & 255;
+            } else {
+              rgba[off] = 255;
+              rgba[off + 1] = 255;
+              rgba[off + 2] = 255;
+            }
+            rgba[off + 3] = 255;
+          }
+        }
+        await fs.writeFile(path.join(dzRefs, "01_dz.png"), encodeRgbaPng(pw, ph, rgba));
+        const dzMaster = Presentation.create({ title: "Dead-Zone Photo Cheat" });
+        const dzS = dzMaster.slides.add({ background: "#FFFFFF" });
+        // 180x100 = 18000 px / 921600 px = 1.95% area (previously bypassed `[20%, 25%)` dead zone!)
+        dzS.images.add({ name: "slot:tiny_deadzone", path: dummyImgPath, left: 960, top: 80, width: 180, height: 100 });
+        dzS.shapes.add({ name: "slot:title", left: 60, top: 40, width: 520, height: 50, text: "死区假图占位绕过", textStyle: { fontSize: 22, color: "#111827" } });
+        const dzPath = path.join(dzDir, "dz_master.pptx");
+        await dzMaster.save(dzPath);
+        const rt2 = spawnSync(
+          process.execPath,
+          [deckCliPath, "verify-master", "--pptx", dzPath, "--ref-dir", dzRefs, "--out", path.join(dzDir, "qa")],
+          { encoding: "utf8" }
+        );
+        assert.notEqual(rt2.status, 0, "RT2: 2% dummy photo slot on 22% photo ref must fail verify-master");
+        const rt2Json = JSON.parse(rt2.stdout);
+        assert.equal(rt2Json.photoSlotAuditPassed, false);
+        assert.ok(rt2Json.missingPhotoSlotIssues.some((x) => x.code === "tiny_dummy_photo_slot"), `Expected tiny_dummy_photo_slot in [20%,25%) dead zone, got: ${JSON.stringify(rt2Json.missingPhotoSlotIssues)}`);
+      }
+
+      // RT5: Uncompared-master bypass (`verify-master` run WITHOUT `--ref-dir` -> `comparedSlideCount: 0` -> passed into `verify --master --ref-dir`) MUST FAIL `MASTER_RECEIPT_UNCOMPARED`
+      {
+        const rt5Dir = path.join(tmpDir, "rt5_uncompared");
+        await fs.mkdir(rt5Dir, { recursive: true });
+        const rt5Master = path.join(rt5Dir, "masters.pptx");
+        await fs.copyFile(goodMasterPath, rt5Master);
+        const vmNoRef = spawnSync(
+          process.execPath,
+          [deckCliPath, "verify-master", "--pptx", rt5Master, "--out", path.join(rt5Dir, "qa_master")],
+          { encoding: "utf8" }
+        );
+        assert.equal(vmNoRef.status, 0, "verify-master without --ref-dir issues an uncompared receipt");
+        const vmNoRefJson = JSON.parse(vmNoRef.stdout);
+        assert.equal(vmNoRefJson.comparedSlideCount, 0);
+
+        const rt5 = spawnSync(
+          process.execPath,
+          [deckCliPath, "verify", "--pptx", goodCandPath, "--master", rt5Master, "--ref-dir", goodRefDir, "--out", path.join(rt5Dir, "qa_final")],
+          { encoding: "utf8" }
+        );
+        assert.notEqual(rt5.status, 0, "RT5: verify --master --ref-dir must reject uncompared master receipt");
+        assert.ok((rt5.stderr || "").includes("MASTER_RECEIPT_UNCOMPARED"), `Expected MASTER_RECEIPT_UNCOMPARED, got: ${rt5.stderr}`);
+      }
+    }
+
+    console.log("  [PASS] v0.7.3 Red-Team Hardening verified! (structural fidelity hard floor, [20%,25%) photo dead-zone closure + proportional area, ref_count_mismatch, forged/uncompared receipt rejection, Blue-Team positive control)");
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+}
+
 async function main() {
   await testPluggableProviders();
   await testM3Finalizer();
@@ -4105,7 +4317,8 @@ async function main() {
   await testDiagramFidelityAndMixedPdfV071();
   await testSelectionEngine21CascadeAnd3DOrthogonal();
   await testDecoupledShellGraftChromeDedupAndGrids();
-  console.log("\nALL 14 PROVIDER SPI + M3 FINALIZER + SKILL UPDATER + SELECTION ENGINE 2.1 + CROSS-LINGUAL I18N + DIAGRAM FIDELITY ARCHITECTURE TESTS PASSED!");
+  await testRedTeamFidelityAndReceiptHardeningV073();
+  console.log("\nALL 15 PROVIDER SPI + M3 FINALIZER + SKILL UPDATER + SELECTION ENGINE 2.1 + CROSS-LINGUAL I18N + DIAGRAM FIDELITY + RED-TEAM HARDENING TESTS PASSED!");
 }
 
 main().catch((err) => {
