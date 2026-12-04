@@ -350,6 +350,376 @@ export function normalizeCapacityTier(input) {
   return "";
 }
 
+// ============================================================================
+// Selection Engine 2.1 · 3D Orthogonal Taxonomy (v3.0):
+//   1) 20 clean Business Topics (domain only, never conflated with strategy/SOP)
+//   2) 6 orthogonal Page Roles (splits Strategy vs Execution/SOP cleanly)
+//   3) 16 structural Archetypes (ORTHO_ARCHETYPES)
+// ============================================================================
+export const PAGE_ROLES_V3 = [
+  "洞察诊断",
+  "策略规划",
+  "实操执行",
+  "内容示例",
+  "案例与资源",
+  "结案复盘",
+];
+
+const VALID_PAGE_ROLE_SET = new Set(PAGE_ROLES_V3);
+
+const PAGE_ROLE_ALIAS_MAP = new Map([
+  ["洞察诊断", "洞察诊断"],
+  ["洞察分析", "洞察诊断"],
+  ["洞察", "洞察诊断"],
+  ["insight", "洞察诊断"],
+  ["insights", "洞察诊断"],
+  ["diagnosis", "洞察诊断"],
+  ["research", "洞察诊断"],
+  ["策略规划", "策略规划"],
+  ["策略", "策略规划"],
+  ["方法论", "策略规划"],
+  ["strategy", "策略规划"],
+  ["methodology", "策略规划"],
+  ["framework", "策略规划"],
+  ["实操执行", "实操执行"],
+  ["实操", "实操执行"],
+  ["执行", "实操执行"],
+  ["sop", "实操执行"],
+  ["execution", "实操执行"],
+  ["playbook", "实操执行"],
+  ["operations", "实操执行"],
+  ["ops", "实操执行"],
+  ["内容示例", "内容示例"],
+  ["创意示例", "内容示例"],
+  ["creative", "内容示例"],
+  ["mockup", "内容示例"],
+  ["content", "内容示例"],
+  ["案例与资源", "案例与资源"],
+  ["案例展示", "案例与资源"],
+  ["资源介绍", "案例与资源"],
+  ["作品展示", "案例与资源"],
+  ["case", "案例与资源"],
+  ["case study", "案例与资源"],
+  ["resource", "案例与资源"],
+  ["showcase", "案例与资源"],
+  ["结案复盘", "结案复盘"],
+  ["复盘", "结案复盘"],
+  ["战报", "结案复盘"],
+  ["recap", "结案复盘"],
+  ["review", "结案复盘"],
+  ["post-mortem", "结案复盘"],
+  ["roi", "结案复盘"],
+]);
+
+/**
+ * Normalizes an explicit or inferred page role into the 6 canonical v3.0 orthogonal roles.
+ * Splits macro `策略规划` from tactical `实操执行` (SOP / flighting / screening criteria / steps).
+ */
+export function normalizePageRole(input, hintText = "") {
+  const raw = String(input || "").trim();
+  const low = raw.toLowerCase();
+  if (raw && VALID_PAGE_ROLE_SET.has(raw)) return raw;
+  if (low && PAGE_ROLE_ALIAS_MAP.has(low)) return PAGE_ROLE_ALIAS_MAP.get(low);
+
+  const hint = `${raw} ${hintText || ""}`.trim();
+  if (!hint) return "";
+  if (/结案|复盘|战报|roi|roas|成果总结|效果评估|post[- ]?mortem|recap/i.test(hint)) {
+    return "结案复盘";
+  }
+  if (/实操|执行流程|操作步骤|sop|选词|白名单|加热阈值|筛选标准|排期明细|波段排期|投放排期|议程|rundown|execution\s*sop|playbook|checklist|workflow\s*steps/i.test(hint)) {
+    return "实操执行";
+  }
+  if (/洞察|痛点|现状|趋势|诊断|画像|市场规模|消费者|insight|pain\s*point|persona|market\s*trend/i.test(hint)) {
+    return "洞察诊断";
+  }
+  if (/示例|样稿|mockup|kv主视觉|脚本展示|海报示例|创意样张/i.test(hint)) {
+    return "内容示例";
+  }
+  if (/过往案例|标杆案例|案例拆解|拟合作|资源包|达人推荐|媒体资源|case\s*study|portfolio|credentials/i.test(hint)) {
+    return "案例与资源";
+  }
+  if (/策略|打法|模型|方法论|架构|规划|定位|矩阵|链路|闭环|strategy|framework|model|roadmap|plan/i.test(hint)) {
+    return "策略规划";
+  }
+  return "";
+}
+
+/**
+ * Maps an index entry's `business_purpose` + `rawLayout` into compatible v3.0 roles.
+ * Handles both v3-certified rows (exact 6-role enum) and legacy rows (`执行策略` spans Strategy/Execution).
+ */
+function inferEntryPageRoles(purpose = "", rawLayout = "", rawTitle = "", matureCase = 0, resultSlots = 0) {
+  const roles = new Set();
+  const p = String(purpose || "");
+  if (p.includes("洞察诊断") || p.includes("洞察分析")) roles.add("洞察诊断");
+  if (p.includes("策略规划") || p.includes("方法论")) roles.add("策略规划");
+  if (p.includes("实操执行")) roles.add("实操执行");
+  if (p.includes("内容示例")) roles.add("内容示例");
+  if (p.includes("案例与资源") || p.includes("案例展示") || p.includes("资源介绍") || p.includes("作品展示")) {
+    roles.add("案例与资源");
+  }
+  if (p.includes("结案复盘")) roles.add("结案复盘");
+
+  // Legacy `执行策略` covered both Strategy & Execution before v3 split -> infer soft subtype
+  if (p.includes("执行策略")) {
+    const cue = `${rawTitle} ${rawLayout}`;
+    const isOps = /排期|甘特|时间表|步骤|流程|sop|操作|审核|白名单|分工|日程|预算表|报价|筛选标准/i.test(cue);
+    if (isOps) {
+      roles.add("实操执行");
+      roles.add("策略规划");
+    } else {
+      roles.add("策略规划");
+    }
+  }
+  if (matureCase === 1 || (resultSlots || 0) > 0) {
+    if (!roles.has("结案复盘") && /复盘|战报|总曝光|roi/i.test(`${rawTitle} ${rawLayout}`)) {
+      roles.add("结案复盘");
+    }
+  }
+  return roles;
+}
+
+export const BUSINESS_TOPICS_V3 = [
+  {
+    id: "campaign_timeline",
+    label: "波段与排期",
+    titleRe: /排期|波段|节奏|营销日历|时间轴|甘特|里程碑|timeline|flighting|calendar|gantt|roadmap/i,
+    bodyRe: /排期|波段|预热期|引爆期|big\s*day|长尾期|蓄水期|甘特|营销日历|时间轴|月份|季度|timeline|gantt/i,
+    topicRe: /波段与排期|排期|传播节奏|营销日历|时间规划/i,
+    archetypeHints: ["swimlane_gantt", "milestone_roadmap"],
+  },
+  {
+    id: "seeding_kfs",
+    label: "种草与KFS",
+    titleRe: /种草|kfs|爆文|词根|买手|拔草|小红书种草|seeding/i,
+    bodyRe: /种草|kfs|feeds|search|爆文|词根|笔记矩阵|买手|小红书|蓄水|拔草|seeding/i,
+    topicRe: /种草与KFS|种草|小红书种草|kfs/i,
+  },
+  {
+    id: "kol_strategy",
+    label: "达人KOL/KOC",
+    titleRe: /达人|kol|koc|kos|博主|红人|明星代言|人选|influencer|creator/i,
+    bodyRe: /达人|kol|koc|kos|博主|红人|头腰尾|达人金字塔|达人矩阵|星图|蒲公英|人选|influencer|creator/i,
+    topicRe: /达人KOL\/KOC|达人|kol|koc|博主/i,
+  },
+  {
+    id: "media_paid_ads",
+    label: "媒介与投流",
+    titleRe: /投流|媒介|信息流|开屏|硬广|sem|千川|聚光|流量采买|paid\s*media|media\s*mix|ad\s*spend/i,
+    bodyRe: /投流|媒介|信息流|开屏|硬广|sem|千川|聚光|竞价|流量采买|投放配比|paid\s*media/i,
+    topicRe: /媒介与投流|投流|媒介|信息流/i,
+  },
+  {
+    id: "content_strategy",
+    label: "内容选题与矩阵",
+    titleRe: /内容策略|内容矩阵|内容方向|选题|栏目规划|短视频内容|内容规划|content\s*matrix|content\s*strategy/i,
+    bodyRe: /内容矩阵|内容方向|选题|栏目规划|微剧情|内容占比|内容分层|脚本方向|content\s*matrix/i,
+    topicRe: /内容选题与矩阵|内容策略|内容规划|内容矩阵/i,
+  },
+  {
+    id: "audience_insight",
+    label: "人群与消费者",
+    titleRe: /人群|画像|消费者|受众|客群|痛点|ta洞察|persona|audience|consumer\s*insight/i,
+    bodyRe: /人群|画像|消费者|目标受众|目标客群|痛点|人群分层|决策路径|靶向人群|persona|audience/i,
+    topicRe: /人群与消费者|人群|画像|消费者洞察|目标受众/i,
+  },
+  {
+    id: "market_trend",
+    label: "市场与行业",
+    titleRe: /市场规模|行业趋势|赛道|宏观|行业洞察|品类增长|market\s*trend|market\s*sizing|industry/i,
+    bodyRe: /市场规模|行业趋势|渗透率|同比|增长率|赛道|品类|市场格局|market\s*trend|tam|sam/i,
+    topicRe: /市场与行业|行业洞察|市场趋势|宏观/i,
+  },
+  {
+    id: "competitor_analysis",
+    label: "竞品对标",
+    titleRe: /竞品|竞争格局|对标|swot|差异化对比|competitor|benchmark/i,
+    bodyRe: /竞品|对标|swot|优劣势|竞争格局|差异化|竞品对比|benchmark|competitor/i,
+    topicRe: /竞品对标|竞品分析|竞品/i,
+  },
+  {
+    id: "brand_strategy",
+    label: "品牌定位与主张",
+    titleRe: /品牌定位|品牌战略|价值主张|品牌屋|品牌升级|心智占位|brand\s*positioning|brand\s*strategy|message\s*house/i,
+    bodyRe: /品牌定位|价值主张|品牌屋|品牌基因|心智|核心壁垒|品牌理念|brand\s*positioning|brand\s*equity/i,
+    topicRe: /品牌定位与主张|品牌定位|品牌战略|品牌策略/i,
+  },
+  {
+    id: "product_gtm",
+    label: "产品卖点与GTM",
+    titleRe: /卖点|rtb|产品力|货盘|sku|新品上市|gtm|usp|product\s*launch|selling\s*point/i,
+    bodyRe: /核心卖点|rtb|usp|产品力|货盘|sku|新品上市|爆品|功能优势|product\s*launch/i,
+    topicRe: /产品卖点与GTM|产品卖点|新品发布|货盘/i,
+  },
+  {
+    id: "creative_big_idea",
+    label: "创意与KV/TVC",
+    titleRe: /big\s*idea|主视觉|kv|tvc|创意主张|slogan|核心话题|key\s*visual|creative\s*idea/i,
+    bodyRe: /big\s*idea|主视觉|kv|tvc|slogan|创意|核心话题|海报视觉|key\s*visual/i,
+    topicRe: /创意与KV\/TVC|创意|主视觉|影视制作/i,
+  },
+  {
+    id: "brand_vi_design",
+    label: "品牌VI与视觉",
+    titleRe: /品牌vi|vi规范|视觉系统|包装设计|导视|视觉画册|brand\s*identity|lookbook|packaging/i,
+    bodyRe: /品牌vi|标准色|辅助图形|字体规范|包装设计|导视|视觉画册|lookbook|vi设计/i,
+    topicRe: /品牌VI与视觉|品牌VI|VI设计|品牌设计|视觉画册|包装设计/i,
+  },
+  {
+    id: "pr_reputation",
+    label: "公关与舆情",
+    titleRe: /公关|pr|舆情|舆论|权威媒体|危机公关|口碑背书|public\s*relations/i,
+    bodyRe: /公关|舆论|舆情|权威媒体|垂直媒体|媒体矩阵|背书|声量|危机公关|pr传播/i,
+    topicRe: /公关与舆情|公关传播|品牌公关|公关/i,
+  },
+  {
+    id: "festival_promo",
+    label: "节点与大促",
+    titleRe: /双11|双十一|618|年货节|春节|中秋|七夕|520|大促|节点营销|festival|holiday\s*promo/i,
+    bodyRe: /双11|双十一|618|年货节|春节|中秋|七夕|520|大促|节点营销|母亲节|情人节/i,
+    topicRe: /节点与大促|大促|节日|双11|618/i,
+  },
+  {
+    id: "offline_event",
+    label: "线下活动与发布会",
+    titleRe: /快闪|线下活动|发布会|路演|展会|打卡|活动流程|议程|rundown|pop[- ]?up|launch\s*event/i,
+    bodyRe: /快闪|线下|发布会|路演|体验区|互动装置|打卡|空间分区|活动流程|议程|pop[- ]?up/i,
+    topicRe: /线下活动与发布会|线下活动|活动策划|活动执行|发布会/i,
+  },
+  {
+    id: "ip_cobranding",
+    label: "跨界与IP",
+    titleRe: /联名|跨界|ip合作|综艺植入|赞助|借势|co[- ]?branding|ip\s*collab/i,
+    bodyRe: /联名|跨界|ip授权|综艺|剧集|赛事赞助|借势|co[- ]?branding/i,
+    topicRe: /跨界与IP|联名|跨界|营销IP/i,
+  },
+  {
+    id: "ecommerce_livestream",
+    label: "电商与直播",
+    titleRe: /直播|电商|货架|带货|gmv|店铺运营|达播|自播|livestream|e[- ]?commerce/i,
+    bodyRe: /直播间|达播|自播|电商|货架|gmv|带货|转化漏斗|店铺承接|livestream/i,
+    topicRe: /电商与直播|电商|直播/i,
+  },
+  {
+    id: "private_crm",
+    label: "私域与会员",
+    titleRe: /私域|会员|社群|企微|小程序|复购|留存|crm|ltv|loyalty|retention/i,
+    bodyRe: /私域|会员|社群|企微|小程序|复购|留存|生命周期|crm|ltv/i,
+    topicRe: /私域与会员|私域|会员运营/i,
+  },
+  {
+    id: "channel_retail_geo",
+    label: "渠道与文旅地产",
+    titleRe: /渠道|经销商|招商|门店|终端|选址|区位|文旅|景区|商业地产|retail|channel/i,
+    bodyRe: /经销商|招商|门店|终端|选址|区位|文旅|景区|商业地产|区域下沉/i,
+    topicRe: /渠道与文旅地产|商业地产|文旅|景区|招商|渠道/i,
+  },
+  {
+    id: "b2b_tech_solution",
+    label: "技术与B2B方案",
+    titleRe: /技术架构|系统架构|中台|ai方案|数字化|b2b|解决方案|商业模式|architecture|saas|solution/i,
+    bodyRe: /技术架构|系统架构|中台|平台架构|数字化|解决方案|商业模式|生态闭环|saas|ai/i,
+    topicRe: /技术与B2B方案|技术架构|解决方案|商业模式/i,
+  },
+  {
+    id: "budget_kpi_plan",
+    label: "预算与KPI",
+    titleRe: /预算|报价|费用分配|kpi目标|资源包|刊例|权益包|budget|kpi\s*target|pricing/i,
+    bodyRe: /预算|费用|报价|占比|kpi|目标拆解|刊例|权益|资源包|budget/i,
+    topicRe: /预算与KPI|预算|KPI|招商资源/i,
+  },
+  {
+    id: "team_ops_sop",
+    label: "团队与组织",
+    titleRe: /团队架构|组织架构|项目分工|保障机制|风险预案|sop|team|governance|org/i,
+    bodyRe: /组织架构|团队分工|项目组|保障机制|风险预案|质量管控|sop|角色分工/i,
+    topicRe: /团队与组织|团队|组织架构/i,
+  },
+  {
+    id: "company_credentials",
+    label: "公司与资质",
+    titleRe: /公司介绍|关于我们|机构实力|服务客户|荣誉奖项|发展历程|about\s*us|agency|credentials/i,
+    bodyRe: /公司简介|发展历程|服务客户|荣誉|奖项|核心优势|资质|agency|credentials/i,
+    topicRe: /公司与资质|公司介绍|机构介绍/i,
+  },
+];
+
+const BUSINESS_TOPIC_BY_KEY = new Map();
+for (const bt of BUSINESS_TOPICS_V3) {
+  BUSINESS_TOPIC_BY_KEY.set(bt.id.toLowerCase(), bt);
+  BUSINESS_TOPIC_BY_KEY.set(bt.label.toLowerCase(), bt);
+}
+
+/**
+ * Resolves a single primary business topic (prevents multi-bucket cross-talk like Seeding <-> Gantt).
+ * Priority: explicit `intent`/`topic` > `pageTitle` (+ archetype disambiguation) > `brief`/`keywords`.
+ */
+export function resolvePrimaryBusinessTopic({ intent, topic, pageTitle, brief, keywords, archetype } = {}) {
+  const explicitRaw = String(intent || topic || "").trim();
+  if (explicitRaw) {
+    const direct = BUSINESS_TOPIC_BY_KEY.get(explicitRaw.toLowerCase());
+    if (direct) return direct;
+    for (const bt of BUSINESS_TOPICS_V3) {
+      if (bt.titleRe.test(explicitRaw) || bt.topicRe.test(explicitRaw)) return bt;
+    }
+  }
+
+  const normArch = normalizeArchetype(archetype);
+  const titleStr = String(pageTitle || "").trim();
+  if (titleStr) {
+    const titleHits = BUSINESS_TOPICS_V3.filter((bt) => bt.titleRe.test(titleStr));
+    if (titleHits.length === 1) return titleHits[0];
+    if (titleHits.length > 1) {
+      // Disambiguate using archetype first (e.g., swimlane_gantt + "大促媒介投流与波段排期" -> campaign_timeline)
+      const archMatch = titleHits.find((bt) => bt.archetypeHints?.includes(normArch));
+      if (archMatch) return archMatch;
+      // Otherwise prefer the topic whose match appears latest in the title (Chinese head noun is usually last!)
+      let best = titleHits[0];
+      let bestIdx = -1;
+      for (const bt of titleHits) {
+        const m = titleStr.match(bt.titleRe);
+        if (m && m.index >= bestIdx) {
+          bestIdx = m.index;
+          best = bt;
+        }
+      }
+      return best;
+    }
+  }
+
+  const kwStr = Array.isArray(keywords) ? keywords.join(" ") : String(keywords || "");
+  const fallbackText = `${brief || ""} ${kwStr}`.trim();
+  if (fallbackText) {
+    const hits = BUSINESS_TOPICS_V3.filter((bt) => bt.titleRe.test(fallbackText));
+    if (hits.length > 0) {
+      const archMatch = hits.find((bt) => bt.archetypeHints?.includes(normArch));
+      return archMatch || hits[0];
+    }
+  }
+  return null;
+}
+
+function scoreBusinessTopicMatch(entry, primaryTopic) {
+  if (!primaryTopic) return { bodyHit: false, topicHit: false, score: 0 };
+  const bodyHit = primaryTopic.bodyRe.test(entry.pageBodyBlob);
+  const topicHit = primaryTopic.topicRe.test(entry.topic);
+  if (bodyHit && topicHit) return { bodyHit: true, topicHit: true, score: 24 };
+  if (bodyHit) return { bodyHit: true, topicHit: false, score: 19 };
+  // Deck-topic-only match gets small hint only (blocks 32-41% deck-level false positives!)
+  if (topicHit) return { bodyHit: false, topicHit: true, score: 5 };
+  return { bodyHit: false, topicHit: false, score: 0 };
+}
+
+function stableTieHash(str) {
+  let h = 2166136261;
+  const s = String(str || "");
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return h >>> 0;
+}
+
 const CAPACITY_ORDER = { headline: 0, compact: 1, rich: 2, tabular: 3 };
 
 const NON_CONTENT_PAGE_TYPES = new Set([
@@ -782,6 +1152,7 @@ export async function loadPagesSnapshot(dbPath) {
     "raw_visual",
     "result_form",
     "restore_note",
+    "field_basis",
     "diagram_family",
     "diagram_labels",
     "preview_sha256",
@@ -824,6 +1195,10 @@ export async function loadPagesSnapshot(dbPath) {
     const hasChart = STAT_CHART_RE.test(chartDesc);
     const chartSubtypes = hasChart ? extractChartSubtypes(chartDesc, false) : [];
     const nonBody = isNonContentPageType(r.page_type);
+    const fieldBasis = String(r.field_basis || "");
+    const isV3Rubric = fieldBasis.includes("[v3_rubric]");
+    const pageBodyBlob = `${layout}\n${rawLayout}\n${rawVis}\n${lg}\n${diagLabels}\n${logic}\n${rawTitle}`.toLowerCase();
+    const pageRoles = inferEntryPageRoles(purpose, rawLayout, rawTitle, r.mature_case, r.result_slots);
     // Pre-build lowercase searchable blob once per snapshot
     const searchBlob = `${layout}\n${rawLayout}\n${rawVis}\n${purpose}\n${topic}\n${logic}\n${lg}\n${diagLabels}\n${rawTitle}\n${ortho.archetype}\n${r.search_text || ""}`.toLowerCase();
     const deckKey = r.full_sha256
@@ -861,6 +1236,10 @@ export async function loadPagesSnapshot(dbPath) {
       hasChart,
       chartSubtypes,
       nonBody,
+      isV3Rubric,
+      pageBodyBlob,
+      pageRoles,
+      tieHash: stableTieHash(r.content_page_id || String(i)),
       searchBlob,
       deckKey,
       visualDedupKey,
@@ -1104,10 +1483,32 @@ function scoreSnapshotEntry(e, opts) {
     reasons.push("子图表匹配");
   }
 
-  // 2.7 Topic, Keywords & Negative Keywords
-  if (opts.topicTerms.length > 0 && !opts.crossDomain) {
+  // 2.7 Selection Engine 2.1: Quality-Gated 3D Orthogonal Intent + PageRole + Keywords
+  const highQualityGate = ortho.aestheticTier >= 4;
+  let roleCompatible = true;
+  if (opts.pageRole) {
+    if (e.pageRoles.has(opts.pageRole)) {
+      coreScore += 14;
+      reasons.push(`层级(${opts.pageRole})`);
+    } else if (e.pageRoles.size > 0) {
+      roleCompatible = false;
+      coreScore -= opts.crossDomain ? 4 : 12;
+    }
+  }
+
+  let topicMatch = { bodyHit: false, topicHit: false, score: 0 };
+  if (opts.primaryTopic && !opts.crossDomain) {
+    topicMatch = scoreBusinessTopicMatch(e, opts.primaryTopic);
+    // Quality-Gated Cascade Rule: NEVER let low-aesthetic (<=3★) / logic-less pages float up just by matching domain words!
+    if (highQualityGate && roleCompatible && topicMatch.score > 0) {
+      coreScore += topicMatch.score;
+      if (topicMatch.bodyHit) {
+        reasons.push(`同业务(${opts.primaryTopic.label})`);
+      }
+    }
+  } else if (opts.topicTerms.length > 0 && !opts.crossDomain) {
     const hitT = opts.topicTerms.filter((t) => e.topic.includes(t) || e.rawTitle.includes(t));
-    if (hitT.length > 0) {
+    if (hitT.length > 0 && highQualityGate) {
       coreScore += 12;
       reasons.push(`主题(${hitT.slice(0, 2).join(",")})`);
     }
@@ -1219,7 +1620,7 @@ function scoreSnapshotEntry(e, opts) {
     else if (ortho.chrome.includes("bordered")) coreScore -= 4;
   }
 
-  // ---------------- Stage 3: Clamped Bucket-Relative Aesthetic Multiplier ----------------
+  // ---------------- Stage 3: Clamped Bucket-Relative Aesthetic Multiplier + v3 Rubric Priority ----------------
   let finalScore = coreScore;
   const tier = ortho.aestheticTier;
   if (tier <= 1) {
@@ -1229,6 +1630,13 @@ function scoreSnapshotEntry(e, opts) {
     finalScore = coreScore * mult;
     if (tier >= 5) reasons.push("S级审美");
     else if (tier === 4) reasons.push("A级审美");
+    if (e.isV3Rubric && tier >= 5) {
+      finalScore += 14;
+      reasons.push("v3高定认证");
+    } else if (e.isV3Rubric && tier === 4) {
+      finalScore += 6;
+      reasons.push("v3严审认证");
+    }
   } else if (tier === 2) {
     finalScore -= 6;
   }
@@ -1237,6 +1645,8 @@ function scoreSnapshotEntry(e, opts) {
     score: Number(finalScore.toFixed(1)),
     coreScore: Number(coreScore.toFixed(1)),
     reasons,
+    topicMatch,
+    roleCompatible,
   };
 }
 
@@ -1265,7 +1675,10 @@ async function queryPagesSchema(dbPath, filter = {}, providerId = "feishu") {
   const snapshot = await loadPagesSnapshot(dbPath);
   const {
     purpose,
+    pageRole,
+    intent,
     topic,
+    brief,
     pageType,
     includeNonBody = false,
     diagramFamily,
@@ -1275,6 +1688,8 @@ async function queryPagesSchema(dbPath, filter = {}, providerId = "feishu") {
     tone,
     crossDomain = false,
     allowSceneSpecific,
+    cascadeSelection = false,
+    avoidBreakthroughArchetype = "",
     excludeKeywords,
     excludeTopics,
     blacklistPath,
@@ -1327,6 +1742,18 @@ async function queryPagesSchema(dbPath, filter = {}, providerId = "feishu") {
   const normArchetype = normalizeArchetype(archetype);
   const normCapacity = normalizeCapacityTier(capacityTier);
   const normPurposeTerms = normalizePurposeTerms(purpose);
+  const primaryTopic = resolvePrimaryBusinessTopic({
+    intent,
+    topic,
+    pageTitle,
+    brief,
+    keywords,
+    archetype: normArchetype,
+  });
+  const normPageRole = normalizePageRole(
+    pageRole || (purpose && purpose !== "any" ? purpose : ""),
+    `${pageTitle || ""} ${brief || ""}`
+  );
   const layoutTerms = splitTerms(layout);
   const logicTerms = splitTerms(logic);
   const rawTopicTerms = splitTerms(topic);
@@ -1421,6 +1848,8 @@ async function queryPagesSchema(dbPath, filter = {}, providerId = "feishu") {
     wantsLookbook,
     wantsSocialOrEvidence,
     purposeTerms: normPurposeTerms,
+    pageRole: normPageRole,
+    primaryTopic,
     layoutTerms,
     logicTerms,
     topicTerms,
@@ -1446,6 +1875,8 @@ async function queryPagesSchema(dbPath, filter = {}, providerId = "feishu") {
     Boolean(normCapacity) ||
     Boolean(scoringOpts.diagramFamily) ||
     normPurposeTerms.length > 0 ||
+    Boolean(normPageRole) ||
+    Boolean(primaryTopic) ||
     layoutTerms.length > 0 ||
     logicTerms.length > 0 ||
     topicTerms.length > 0 ||
@@ -1491,36 +1922,185 @@ async function queryPagesSchema(dbPath, filter = {}, providerId = "feishu") {
     if (typeof maxResults === "number" && (r.result_slots ?? 9999) > maxResults) continue;
 
     seenCid.add(cid);
-    const { score, coreScore, reasons } = hasScoring
+    const scoreRes = hasScoring
       ? scoreSnapshotEntry(e, scoringOpts)
       : {
-          score: e.status.includes("受阻") ? -45 : e.ortho.aestheticTier * 4 + (e.diagFam ? 4 : 0),
+          score:
+            e.status.includes("受阻")
+              ? -45
+              : e.ortho.aestheticTier * 4 + (e.diagFam ? 4 : 0) + (e.isV3Rubric && e.ortho.aestheticTier >= 4 ? 6 : 0),
           coreScore: e.status.includes("受阻") ? -45 : e.ortho.aestheticTier * 4,
           reasons: [],
+          topicMatch: { bodyHit: false, topicHit: false, score: 0 },
+          roleCompatible: true,
         };
-    scored.push({ e, score, coreScore, reasons });
+    scored.push({
+      e,
+      score: scoreRes.score,
+      coreScore: scoreRes.coreScore,
+      reasons: scoreRes.reasons,
+      topicMatch: scoreRes.topicMatch || { bodyHit: false, topicHit: false, score: 0 },
+      roleCompatible: scoreRes.roleCompatible !== false,
+      selectionSlotRole: undefined,
+    });
   }
 
+  // Deterministic tie-breaker: score -> v3_rubric certification -> aestheticTier -> mixed hash (eliminates old table-order bias!)
   scored.sort((a, b) => {
     if (b.score !== a.score) return b.score - a.score;
+    if (b.e.isV3Rubric !== a.e.isV3Rubric) return b.e.isV3Rubric ? 1 : -1;
+    if (b.e.ortho.aestheticTier !== a.e.ortho.aestheticTier) {
+      return b.e.ortho.aestheticTier - a.e.ortho.aestheticTier;
+    }
+    if (a.e.tieHash !== b.e.tieHash) return a.e.tieHash - b.e.tieHash;
     return a.e.cid.localeCompare(b.e.cid);
   });
 
-  // Diversity & anti-repetition pass:
-  // 1) Hard visual deduplication (`preview_sha256` or visual layout fingerprint) so identical clones NEVER occupy two slots
+  // Diversity & anti-repetition pass (+ optional Selection Engine 2.1 3-Slot Quality-Gated Cascade):
+  // 1) Hard visual deduplication (`preview_sha256` or visual layout fingerprint)
   // 2) Cap same-deck repeats (`maxPerDeck`)
-  // 3) Cap identical (layout, archetype) visual signatures (`maxPerLayoutSig`, default 2) to prevent clone walls
+  // 3) Cap identical (layout, archetype) signatures (`maxPerLayoutSig`, default 2)
   const safeLimit = Math.max(1, Math.min(100, Number(limit) || 12));
   const capPerDeck = maxPerDeck > 0 ? maxPerDeck : 999999;
   const capPerSig = maxPerLayoutSig > 0 ? maxPerLayoutSig : 999999;
   const deckCounts = new Map();
   const sigCounts = new Map();
   const seenVisualKeys = new Set(excludeVisualKeySet);
+  const seenPickedCids = new Set();
   const picked = [];
   const deferred = [];
 
-  for (const entry of scored) {
+  const canAcceptEntry = (entry, ignoreSigCap = false) => {
     const { e } = entry;
+    if (seenPickedCids.has(e.cid)) return false;
+    if (e.visualDedupKey && seenVisualKeys.has(e.visualDedupKey)) return false;
+    const dUsed = deckCounts.get(e.deckKey) || 0;
+    if (e.deckKey !== "||" && dUsed >= capPerDeck) return false;
+    if (!ignoreSigCap) {
+      const sUsed = sigCounts.get(e.layoutSig) || 0;
+      if (sUsed >= capPerSig) return false;
+    }
+    return true;
+  };
+
+  const acceptEntry = (entry, slotRole) => {
+    const { e } = entry;
+    if (slotRole) entry.selectionSlotRole = slotRole;
+    seenPickedCids.add(e.cid);
+    if (e.visualDedupKey) seenVisualKeys.add(e.visualDedupKey);
+    deckCounts.set(e.deckKey, (deckCounts.get(e.deckKey) || 0) + 1);
+    sigCounts.set(e.layoutSig, (sigCounts.get(e.layoutSig) || 0) + 1);
+    picked.push(entry);
+  };
+
+  // Selection Engine 2.1 · 3-Slot Quality-Gated Cascade (interactive `distill` boards only; never overrides `preserve`/`crossDomain`)
+  const useCascade =
+    Boolean(cascadeSelection) &&
+    !crossDomain &&
+    copyPolicy !== "preserve" &&
+    Boolean(normArchetype) &&
+    Boolean(primaryTopic) &&
+    safeLimit >= 3;
+
+  if (useCascade) {
+    // Slot #1: Exact Intent + Role + Same Archetype + High Aesthetic (>=4★); otherwise cleanly fall back to top structural anchor
+    const slot1Exact = scored.find(
+      (entry) =>
+        canAcceptEntry(entry) &&
+        entry.e.ortho.aestheticTier >= 4 &&
+        entry.e.ortho.archetype === normArchetype &&
+        entry.topicMatch.bodyHit &&
+        entry.roleCompatible
+    );
+    if (slot1Exact) {
+      acceptEntry(slot1Exact, "exact_intent");
+    } else {
+      const slot1Fallback = scored.find((entry) => canAcceptEntry(entry));
+      if (slot1Fallback) acceptEntry(slot1Fallback, "fallback_structure");
+    }
+
+    // Slot #2: Reverse Structural Refinement 💡 (locks Primary Topic + Page Role + High Aesthetic >=4★ + Red-Team 3 Hard Locks, relaxes archetype)
+    const avoidBtArch = normalizeArchetype(avoidBreakthroughArchetype);
+    const wantsNoChart = ["exclude", "avoid", "soft_avoid", "mild_avoid"].includes(chartPolicy);
+    const wantsNoResults = targetResults === 0 || (targetResults === undefined && normPageRole !== "结案复盘");
+    let bestBreakthrough = null;
+    let bestBtScore = -Infinity;
+
+    for (const entry of scored) {
+      const { e } = entry;
+      if (!canAcceptEntry(entry)) continue;
+      if (e.status.includes("受阻") || hasRealWatermark(e.rawVis)) continue;
+      if (e.ortho.aestheticTier < 4) continue;
+      if (!entry.topicMatch.bodyHit || !entry.roleCompatible) continue;
+      if (e.ortho.archetype === normArchetype || e.ortho.archetype === "hero_statement") continue;
+      if (avoidBtArch && e.ortho.archetype === avoidBtArch) continue;
+      if (e.ortho.capacityTier === "headline") continue;
+      if (resolvedTone === "light" && e.ortho.tone === "dark") continue;
+      if (resolvedTone === "dark" && e.ortho.tone === "light") continue;
+
+      // Red-Team Hard Lock 1: Never push case-study / post-campaign KPI results to a non-recap planning page
+      if (wantsNoResults) {
+        if (e.r.mature_case === 1 || (e.r.result_slots || 0) > 0 || e.r.independent_results_area === 1) continue;
+        if (e.pageRoles.has("结案复盘") && !e.pageRoles.has(normPageRole || "策略规划")) continue;
+      }
+      // Red-Team Hard Lock 2: Never push heavy statistical charts to a pure conceptual strategy page
+      if (wantsNoChart && (e.hasChart || e.ortho.archetype === "dual_chart_insight")) continue;
+      // Red-Team Hard Lock 3 + Blue-Team 3-Tier Image Gate (blocks NULL & 5+ photo walls when targetImages unset)
+      const img = e.r.image_slots;
+      if (img === null || img === undefined) continue;
+      if (targetImages === 0 && img !== 0) continue;
+      if (targetImages === undefined && img > 4) continue;
+
+      let btScore = entry.topicMatch.score * 1.5;
+      if (e.ortho.aestheticTier >= 5) btScore += 18;
+      else btScore += 6;
+      if (e.isV3Rubric && e.ortho.aestheticTier >= 5) btScore += 16;
+      else if (e.isV3Rubric) btScore += 8;
+      if (img === 0) btScore += 7;
+      else if (img <= 2) btScore += 4;
+      if (normCapacity && e.ortho.capacityTier === normCapacity) btScore += 6;
+      if (e.diagFam) btScore += 5;
+      if (e.ortho.transferability === "universal") btScore += 4;
+      if (btScore > bestBtScore) {
+        bestBtScore = btScore;
+        bestBreakthrough = entry;
+      }
+    }
+    if (bestBreakthrough) {
+      bestBreakthrough.reasons = [
+        `反向优化结构(${normArchetype}→${bestBreakthrough.e.ortho.archetype})`,
+        ...bestBreakthrough.reasons.filter((r) => !r.startsWith("反向优化结构")),
+      ];
+      acceptEntry(bestBreakthrough, "breakthrough_structure");
+    }
+
+    // Slot #3: Cross-Domain Pure High-Aesthetic Universal Fallback (same archetype, zero domain baggage)
+    if (picked.length < safeLimit) {
+      const slot3Pure =
+        scored.find(
+          (entry) =>
+            canAcceptEntry(entry) &&
+            entry.e.ortho.aestheticTier >= 5 &&
+            entry.e.ortho.transferability === "universal" &&
+            entry.e.ortho.archetype === normArchetype
+        ) ||
+        scored.find(
+          (entry) =>
+            canAcceptEntry(entry) &&
+            entry.e.ortho.aestheticTier >= 4 &&
+            entry.e.ortho.transferability === "universal" &&
+            entry.e.ortho.archetype === normArchetype
+        );
+      if (slot3Pure) {
+        acceptEntry(slot3Pure, "pure_universal");
+      }
+    }
+  }
+
+  for (const entry of scored) {
+    if (picked.length >= safeLimit) break;
+    const { e } = entry;
+    if (seenPickedCids.has(e.cid)) continue;
     if (e.visualDedupKey && seenVisualKeys.has(e.visualDedupKey)) continue;
     const dUsed = deckCounts.get(e.deckKey) || 0;
     if (e.deckKey !== "||" && dUsed >= capPerDeck) continue;
@@ -1529,24 +2109,21 @@ async function queryPagesSchema(dbPath, filter = {}, providerId = "feishu") {
       deferred.push(entry);
       continue;
     }
-    if (e.visualDedupKey) seenVisualKeys.add(e.visualDedupKey);
-    deckCounts.set(e.deckKey, dUsed + 1);
-    sigCounts.set(e.layoutSig, sUsed + 1);
-    picked.push(entry);
-    if (picked.length >= safeLimit) break;
+    const inferredRole =
+      useCascade
+        ? "fallback_structure"
+        : primaryTopic && !crossDomain && e.ortho.aestheticTier >= 4 && entry.topicMatch.bodyHit && entry.roleCompatible
+          ? "exact_intent"
+          : undefined;
+    acceptEntry(entry, inferredRole);
   }
 
   // Graceful backfill if diversity cap left fewer than requested (still strictly enforces visual dedup!)
   if (picked.length < safeLimit && deferred.length > 0) {
     for (const entry of deferred) {
-      const { e } = entry;
-      if (e.visualDedupKey && seenVisualKeys.has(e.visualDedupKey)) continue;
-      const dUsed = deckCounts.get(e.deckKey) || 0;
-      if (e.deckKey !== "||" && dUsed >= capPerDeck) continue;
-      if (e.visualDedupKey) seenVisualKeys.add(e.visualDedupKey);
-      deckCounts.set(e.deckKey, dUsed + 1);
-      picked.push(entry);
       if (picked.length >= safeLimit) break;
+      if (!canAcceptEntry(entry, true)) continue;
+      acceptEntry(entry, useCascade ? "fallback_structure" : undefined);
     }
   }
 
@@ -1556,10 +2133,11 @@ async function queryPagesSchema(dbPath, filter = {}, providerId = "feishu") {
     OFFLINE_PATTERN_HINTS[normArchetype || picked[0]?.e.ortho.archetype || "editorial_freeform"] ||
     OFFLINE_PATTERN_HINTS.editorial_freeform;
 
-  return picked.map(({ e, score, coreScore, reasons }) => {
+  return picked.map(({ e, score, coreScore, reasons, selectionSlotRole }) => {
     const r = e.r;
     const rawPrev = r.preview_file || r.preview_path || `${r.content_page_id}.png`;
     const previewFile = path.basename(String(rawPrev).replace(/\\/g, "/"));
+    const isBreakthrough = selectionSlotRole === "breakthrough_structure";
     return {
       provider: providerId,
       slideUid: r.content_page_id,
@@ -1573,12 +2151,18 @@ async function queryPagesSchema(dbPath, filter = {}, providerId = "feishu") {
       pageType: r.page_type || undefined,
       diagramFamily: r.diagram_family || undefined,
       diagramLabels: r.diagram_labels || undefined,
-      // Selection Engine 2.0 `ortho_v3` metadata
+      // Selection Engine 2.0 / 2.1 `ortho_v3` & 3D orthogonal metadata
       archetype: e.ortho.archetype,
       transferability: e.ortho.transferability,
       capacityTier: e.ortho.capacityTier,
       aestheticTier: e.ortho.aestheticTier,
       toneChrome: e.ortho.toneChrome,
+      v3RubricCertified: e.isV3Rubric || undefined,
+      selectionSlotRole: selectionSlotRole || undefined,
+      matchedTopic: primaryTopic?.label || undefined,
+      matchedPageRole: normPageRole || undefined,
+      plannedArchetype: isBreakthrough ? normArchetype : undefined,
+      structureRefinementSuggested: isBreakthrough || undefined,
       layoutSignature: e.layoutSig,
       imageCount: r.image_slots ?? 0,
       textSlots: r.text_slots ?? 0,

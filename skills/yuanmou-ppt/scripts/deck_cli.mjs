@@ -515,8 +515,24 @@ async function main() {
   }
 
   if (cmd === "inspect-ref") {
-    const rawRef = values.ref || positionals[1] || "";
     const outDir = path.resolve(values.out || "./ref_inspect");
+    if (values["ref-dir"]) {
+      const refDirAbs = path.resolve(values["ref-dir"]);
+      const refFiles = numericSortPaths(
+        (await fs.readdir(refDirAbs))
+          .filter((f) => /\.(png|jpe?g|webp)$/i.test(f))
+          .map((f) => path.join(refDirAbs, f))
+      );
+      await fs.mkdir(outDir, { recursive: true });
+      const items = refFiles.map((rf) => {
+        const stem = path.basename(rf, path.extname(rf));
+        return { refPath: rf, gridOut: path.join(outDir, `${stem}_grid.png`) };
+      });
+      const res = runVisionKernel("render-grids", { items }, toolchain.python3);
+      console.log(JSON.stringify({ mode: "batch-grid", outDir, ...res }, null, 2));
+      return;
+    }
+    const rawRef = values.ref || positionals[1] || "";
     const pageNo = values.page ? Number(values.page) : 1;
     let pdfProbe = null;
     if (path.extname(rawRef).toLowerCase() === ".pdf" && toolchain.python3) {
@@ -571,6 +587,27 @@ async function main() {
       await fs.rm(outPptx, { force: true });
       const rasterPages = rebuildPages.filter((p) => p.pdfKind === "raster").map((p) => p.page);
       const pngHeavyPages = rebuildPages.filter((p) => p.pdfKind === "png_heavy_diagram").map((p) => p.page);
+      const rebuildGridsDir = path.join(outDir, "rebuild_grids");
+      const gridPathByPage = new Map();
+      if (toolchain.hasPillow) {
+        const gridItems = extractedPages
+          .filter((p) => p.refPath && existsSync(p.refPath))
+          .map((p, idx) => {
+            const gOut = path.join(
+              rebuildGridsDir,
+              `r${String(idx + 1).padStart(2, "0")}_p${String(p.page).padStart(2, "0")}_grid.png`
+            );
+            gridPathByPage.set(p.page, gOut);
+            return { refPath: p.refPath, gridOut: gOut };
+          });
+        if (gridItems.length > 0) {
+          try {
+            runVisionKernel("render-grids", { items: gridItems }, toolchain.python3);
+          } catch {
+            gridPathByPage.clear();
+          }
+        }
+      }
       console.log(
         JSON.stringify(
           {
@@ -582,6 +619,7 @@ async function main() {
             mastersPptx: null,
             pdfMasterSpecPath: pdfSpecPath,
             refDir: refsDir,
+            rebuildGridDir: gridPathByPage.size > 0 ? rebuildGridsDir : null,
             slideCount: extractedPages.length,
             rasterPages,
             pngHeavyPages,
@@ -591,11 +629,12 @@ async function main() {
               pdfKind: p.pdfKind,
               needsVisualRebuild: true,
               refPath: p.refPath,
+              gridPath: gridPathByPage.get(p.page) || null,
             })),
             nextStepHint:
               pngHeavyPages.length > 0 && rasterPages.length === 0
-                ? `PNG 叠层伪矢量图示 PDF（第 ${pngHeavyPages.join(",")} 页）：已导出高清参考图至 "${refsDir}" 及精确文字/配色坐标尺 "${pdfSpecPath}"，请以 3–4 页/批原生精绘骨架后执行 verify-master。`
-                : `光栅/PNG 图示主导 PDF：已导出高清参考图至 "${refsDir}"，请以 3–4 页/批按位图复刻路线精绘纯骨架母版并逐批 verify-master。`,
+                ? `PNG 叠层伪矢量图示 PDF（第 ${pngHeavyPages.join(",")} 页）：已导出高清参考图至 "${refsDir}"、1280×720 坐标标尺网格至 "${rebuildGridsDir}" 及精确文字/配色坐标尺 "${pdfSpecPath}"，请以 3–4 页/批原生精绘骨架后执行 verify-master。`
+                : `光栅/PNG 图示主导 PDF：已导出高清参考图至 "${refsDir}" 及 1280×720 坐标标尺网格至 "${rebuildGridsDir}"，请以 3–4 页/批按位图复刻路线精绘纯骨架母版并逐批 verify-master。`,
           },
           null,
           2
@@ -605,11 +644,12 @@ async function main() {
     }
 
     // Mixed PDF (both clean vector/hybrid pages AND raster / png_heavy_diagram pages):
-    // Compile ONLY clean vector pages into `masters_vector.pptx` + emit split ref dirs, rebuild manifest & assembleDeck plan!
+    // Compile ONLY clean vector pages into `masters_vector.pptx` + emit split ref dirs, ruler grids, rebuild manifest & assembleDeck plan!
     if (vectorPages.length > 0 && rebuildPages.length > 0) {
       const mastersVectorPath = path.resolve(values.pptx || path.join(outDir, "masters_vector.pptx"));
       const vectorRefsDir = path.join(outDir, "vector_refs");
       const rebuildRefsDir = path.join(outDir, "rebuild_refs");
+      const rebuildGridsDir = path.join(outDir, "rebuild_grids");
       await fs.mkdir(vectorRefsDir, { recursive: true });
       await fs.mkdir(rebuildRefsDir, { recursive: true });
 
@@ -623,19 +663,34 @@ async function main() {
 
       const rebuildIdxByPage = new Map();
       const rebuildEntries = [];
+      const gridItems = [];
       for (let ri = 0; ri < rebuildPages.length; ri++) {
         const rp = rebuildPages[ri];
         rebuildIdxByPage.set(rp.page, ri + 1);
         const dst = path.join(rebuildRefsDir, `r${String(ri + 1).padStart(2, "0")}_p${String(rp.page).padStart(2, "0")}.png`);
-        if (rp.refPath && existsSync(rp.refPath)) await fs.copyFile(rp.refPath, dst);
+        const gOut = path.join(rebuildGridsDir, `r${String(ri + 1).padStart(2, "0")}_p${String(rp.page).padStart(2, "0")}_grid.png`);
+        if (rp.refPath && existsSync(rp.refPath)) {
+          await fs.copyFile(rp.refPath, dst);
+          gridItems.push({ refPath: dst, gridOut: gOut });
+        }
         rebuildEntries.push({
           rebuiltSlide: ri + 1,
           pdfPage: rp.page,
           pdfKind: rp.pdfKind,
           refPath: dst,
+          gridPath: toolchain.hasPillow ? gOut : null,
           batch: Math.floor(ri / 4) + 1,
           hasTextRuler: (rp.texts?.length || 0) > 0,
         });
+      }
+      let hasRebuildGrids = false;
+      if (toolchain.hasPillow && gridItems.length > 0) {
+        try {
+          runVisionKernel("render-grids", { items: gridItems }, toolchain.python3);
+          hasRebuildGrids = true;
+        } catch {
+          for (const e of rebuildEntries) e.gridPath = null;
+        }
       }
 
       const compiledVec = await compilePdfVectorSpecToMasterPptx({
@@ -702,6 +757,7 @@ async function main() {
             refDir: refsDir,
             vectorRefDir: vectorRefsDir,
             rebuildRefDir: rebuildRefsDir,
+            rebuildGridDir: hasRebuildGrids ? rebuildGridsDir : null,
             rebuildManifestPath,
             assemblePlanPath,
             placeholdersDir: compiledVec.placeholdersDir,
@@ -986,6 +1042,17 @@ async function main() {
     const avgEdgeSimilarityPct = multi?.pairs?.length
       ? Number((multi.pairs.reduce((acc, x) => acc + x.edgeSimilarityPct, 0) / multi.pairs.length).toFixed(1))
       : null;
+    const lowestPages = multi?.pairs?.length
+      ? [...multi.pairs]
+          .sort((a, b) => a.edgeSimilarityPct - b.edgeSimilarityPct)
+          .slice(0, 5)
+          .map((x) => ({
+            slide: x.slide,
+            ref: x.refName,
+            edgeSimilarityPct: x.edgeSimilarityPct,
+            similarityPct: x.similarityPct,
+          }))
+      : [];
     const manifestPath = path.join(outDir, "master_verified.json");
     const passed =
       validation.passed &&
@@ -1001,6 +1068,7 @@ async function main() {
       masterSha256: validation.sha256,
       masterCount: renderedPngs.length,
       avgEdgeSimilarityPct,
+      lowestPages,
       angleAuditPassed: angleMismatches.length === 0,
       angleMismatches,
       photoSlotAuditPassed: missingPhotoSlotIssues.length === 0,

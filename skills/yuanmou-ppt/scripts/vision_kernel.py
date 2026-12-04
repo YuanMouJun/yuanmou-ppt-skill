@@ -1120,8 +1120,50 @@ def cmd_pdf_extract_master(cfg):
     return {"available": True, "pageCount": total_pages, "pages": out_pages}
 
 
-def cmd_inspect_ref(cfg):
+def render_grid_1280x720(im_rgb, grid_out):
     from PIL import Image, ImageDraw
+
+    im = im_rgb.resize((1280, 720), Image.Resampling.LANCZOS) if im_rgb.size != (1280, 720) else im_rgb
+    grid_im = im.convert("RGBA")
+    overlay = Image.new("RGBA", (1280, 720), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(overlay)
+    for gx in range(100, 1280, 100):
+        draw.line([(gx, 0), (gx, 720)], fill=(37, 99, 235, 110), width=1)
+        draw.rectangle([gx + 2, 2, gx + 36, 16], fill=(15, 23, 42, 185))
+        draw.text((gx + 4, 3), str(gx), fill=(255, 255, 255, 240))
+    for gy in range(100, 720, 100):
+        draw.line([(0, gy), (1280, gy)], fill=(37, 99, 235, 110), width=1)
+        draw.rectangle([2, gy + 2, 34, gy + 16], fill=(15, 23, 42, 185))
+        draw.text((4, gy + 3), str(gy), fill=(255, 255, 255, 240))
+    draw.rectangle([0, 694, 540, 720], fill=(15, 23, 42, 200))
+    draw.text(
+        (10, 700),
+        "1280x720 GRID | OOXML rotation: +deg = CW right-lean (\\), -deg = CCW left-lean (/)",
+        fill=(250, 204, 21, 255),
+    )
+    os.makedirs(os.path.dirname(os.path.abspath(grid_out)), exist_ok=True)
+    Image.alpha_composite(grid_im, overlay).convert("RGB").save(grid_out, quality=92)
+    return grid_out
+
+
+def cmd_render_grids(cfg):
+    from PIL import Image
+
+    items = cfg.get("items") or []
+    grids = []
+    for item in items:
+        ref_path = item.get("refPath")
+        grid_out = item.get("gridOut")
+        if not ref_path or not grid_out or not os.path.exists(ref_path):
+            continue
+        im = Image.open(ref_path).convert("RGB")
+        render_grid_1280x720(im, grid_out)
+        grids.append({"refPath": ref_path, "gridPath": grid_out})
+    return {"count": len(grids), "grids": grids}
+
+
+def cmd_inspect_ref(cfg):
+    from PIL import Image
 
     ref_path = cfg["refPath"]
     out_dir = cfg["outDir"]
@@ -1161,25 +1203,7 @@ def cmd_inspect_ref(cfg):
             return None
         return [x0 + min_x, y0 + min_y, max_x - min_x + step, max_y - min_y + step]
 
-    grid_im = im.convert("RGBA")
-    overlay = Image.new("RGBA", (1280, 720), (0, 0, 0, 0))
-    draw = ImageDraw.Draw(overlay)
-    for gx in range(100, 1280, 100):
-        draw.line([(gx, 0), (gx, 720)], fill=(37, 99, 235, 110), width=1)
-        draw.rectangle([gx + 2, 2, gx + 36, 16], fill=(15, 23, 42, 185))
-        draw.text((gx + 4, 3), str(gx), fill=(255, 255, 255, 240))
-    for gy in range(100, 720, 100):
-        draw.line([(0, gy), (1280, gy)], fill=(37, 99, 235, 110), width=1)
-        draw.rectangle([2, gy + 2, 34, gy + 16], fill=(15, 23, 42, 185))
-        draw.text((4, gy + 3), str(gy), fill=(255, 255, 255, 240))
-    draw.rectangle([0, 694, 540, 720], fill=(15, 23, 42, 200))
-    draw.text(
-        (10, 700),
-        "1280x720 GRID | OOXML rotation: +deg = CW right-lean (\\), -deg = CCW left-lean (/)",
-        fill=(250, 204, 21, 255),
-    )
-    grid_out = os.path.join(out_dir, "ref_grid_1280x720.png")
-    Image.alpha_composite(grid_im, overlay).convert("RGB").save(grid_out, quality=92)
+    grid_out = render_grid_1280x720(im, os.path.join(out_dir, "ref_grid_1280x720.png"))
 
     corner_px = [im.getpixel((8, 8)), im.getpixel((1271, 8)), im.getpixel((8, 711)), im.getpixel((1271, 711))]
     slide_bg = median_rgb(corner_px)
@@ -1554,6 +1578,7 @@ COMMANDS = {
     "pdf-probe": cmd_pdf_probe,
     "pdf-extract-master": cmd_pdf_extract_master,
     "inspect-ref": cmd_inspect_ref,
+    "render-grids": cmd_render_grids,
     "ref-diversity": cmd_ref_diversity,
     "diff": cmd_diff,
     "contact-sheet": cmd_contact_sheet,

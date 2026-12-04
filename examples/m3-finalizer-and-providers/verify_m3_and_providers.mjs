@@ -15,6 +15,7 @@ import {
   Presentation,
   fixed,
   fr,
+  buildRoundedTrapezoidPath,
   SlideSourceProvider,
   SLIDE_INDEX_DDL,
   listSourceProviders,
@@ -35,9 +36,13 @@ import {
   checkSkillUpdate,
   selfUpdateSkill,
   ORTHO_ARCHETYPES,
+  PAGE_ROLES_V3,
+  BUSINESS_TOPICS_V3,
   normalizeArchetype,
   normalizePurposeTerms,
   normalizeCapacityTier,
+  normalizePageRole,
+  resolvePrimaryBusinessTopic,
   clearSlideIndexCache,
   querySlideIndexDb,
   queryDecksByFilename,
@@ -3564,6 +3569,527 @@ doc.save(${JSON.stringify(mixPdf)})
   }
 }
 
+async function testSelectionEngine21CascadeAnd3DOrthogonal() {
+  console.log("\n=== [13/13] Testing Selection Engine 2.1 (3D Orthogonal Intent×Role×Archetype, Quality-Gated Cascade, Reverse Structural Refinement & v3 Rubric Priority) ===");
+  assert.equal(PAGE_ROLES_V3.length, 6);
+  assert.ok(BUSINESS_TOPICS_V3.length >= 20);
+
+  // 1) Bilingual 3D orthogonal resolution + Strategy vs Execution SOP split + single primary intent disambiguation
+  assert.equal(normalizePageRole("", "小红书 KFS 协同策略模型"), "策略规划");
+  assert.equal(normalizePageRole("", "小红书 KFS 选词测文与白名单投流实操 SOP"), "实操执行");
+  assert.equal(normalizePageRole("execution"), "实操执行");
+  assert.equal(normalizePageRole("strategy"), "策略规划");
+
+  const tGantt = resolvePrimaryBusinessTopic({
+    pageTitle: "大促媒介投流与波段排期",
+    archetype: "swimlane_gantt",
+  });
+  assert.equal(tGantt?.id, "campaign_timeline", "Gantt title with media+timeline must resolve uniquely to campaign_timeline");
+  const tKfs = resolvePrimaryBusinessTopic({ pageTitle: "小红书 KFS 种草策略与链路", archetype: "process_pipeline" });
+  assert.equal(tKfs?.id, "seeding_kfs");
+  const tEnKol = resolvePrimaryBusinessTopic({ pageTitle: "Creator & KOL Tiering Strategy", archetype: "pyramid_layers" });
+  assert.equal(tEnKol?.id, "kol_strategy");
+  const tEnFlight = resolvePrimaryBusinessTopic({ pageTitle: "Q4 Paid Media Flighting Calendar", archetype: "swimlane_gantt" });
+  assert.equal(tEnFlight?.id, "campaign_timeline");
+
+  // 2) Build synthetic SQLite pages DB exercising every v3.0 Selection Engine 2.1 invariant
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "ym_sel21_"));
+  try {
+    const dbPath = path.join(tmpDir, "ppt-index-trial.db");
+    const db = new DatabaseSync(dbPath);
+    db.exec(`
+      CREATE TABLE pages (
+        content_page_id TEXT PRIMARY KEY,
+        preview_file TEXT,
+        preview_sha256 TEXT,
+        full_sha256 TEXT,
+        file_name TEXT,
+        physical_page INTEGER,
+        page_status TEXT,
+        business_purpose TEXT,
+        business_topic TEXT,
+        page_type TEXT,
+        layout TEXT,
+        logic TEXT,
+        local_graphics TEXT,
+        visual_traits TEXT,
+        background TEXT,
+        stage_count INTEGER,
+        result_slots INTEGER,
+        independent_results_area INTEGER,
+        mature_case INTEGER,
+        white_background INTEGER,
+        text_slots INTEGER,
+        image_slots INTEGER,
+        raw_title TEXT,
+        raw_layout TEXT,
+        raw_visual TEXT,
+        result_form TEXT,
+        restore_note TEXT,
+        field_basis TEXT,
+        diagram_family TEXT,
+        diagram_labels TEXT,
+        search_text TEXT,
+        archetype TEXT,
+        transferability TEXT,
+        capacity_tier TEXT,
+        aesthetic_tier INTEGER,
+        tone_chrome TEXT
+      );
+    `);
+
+    const ins = db.prepare(`
+      INSERT INTO pages VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+    `);
+    const addRow = (row) => {
+      const cid = row.cid;
+      ins.run(
+        cid, `${cid}.png`, `sha_${cid}`, row.deck || `deck_${cid}`, `${row.deck || cid}.pptx`, 1,
+        "正常", row.purpose, row.topic, "正文页", row.layout, row.logic || "", row.lg || "",
+        row.vis || "现代克制", "白底", 3, row.results || 0, row.indRes || 0, row.mature || 0, 1,
+        row.txt ?? 6, row.img ?? 0, row.rawTitle || "", row.rawLayout || row.layout, row.vis || "现代克制",
+        "", "", row.fieldBasis || "", row.diagFam || null, "", `${row.topic} ${row.layout} ${row.purpose}`,
+        row.arch, row.tr || "universal", row.cap || "compact", row.aes, row.tone || "light:frameless"
+      );
+    };
+
+    // --- Scenario A: KFS Strategy vs KFS Execution SOP + Reverse Structural Refinement (Slot #2) ---
+    // Exact Strategy match (process_pipeline, 5★, v3 certified)
+    addRow({
+      cid: "CP_KFS_STRAT_PIPE",
+      purpose: "策略规划",
+      topic: "种草与KFS",
+      layout: "KFS三段种草转化链路与搜索闭环模型",
+      arch: "process_pipeline",
+      aes: 5,
+      fieldBasis: "[v3_rubric] 真5星KFS策略模型",
+      diagFam: "flow",
+      tr: "universal",
+      img: 0,
+    });
+    // Breakthrough Strategy match (matrix_grid, 5★, v3 certified — different archetype, SAME topic + SAME role!)
+    addRow({
+      cid: "CP_KFS_STRAT_MATRIX",
+      purpose: "策略规划",
+      topic: "种草与KFS",
+      layout: "KFS内容种草与词根搜索三柱结构化配比矩阵",
+      arch: "matrix_grid",
+      aes: 5,
+      fieldBasis: "[v3_rubric] 真5星KFS三柱占比矩阵",
+      tr: "universal",
+      img: 0,
+    });
+    // KFS Execution SOP (process_pipeline, 5★ — DIFFERENT role: 实操执行! Must NOT beat Strategy on Strategy page, MUST win on SOP page!)
+    addRow({
+      cid: "CP_KFS_SOP_STEPS",
+      purpose: "实操执行",
+      topic: "种草与KFS",
+      layout: "KFS选词测文与白名单投流五步实操SOP流程",
+      arch: "process_pipeline",
+      aes: 5,
+      fieldBasis: "[v3_rubric] 真5星KFS实操SOP",
+      diagFam: "flow",
+      tr: "universal",
+      img: 0,
+    });
+    // Trap 1: KFS Recap with result_slots=4 (MUST be blocked from Slot #2 on planning slide!)
+    addRow({
+      cid: "CP_KFS_RECAP_TRAP",
+      purpose: "结案复盘",
+      topic: "种草与KFS",
+      layout: "KFS种草总曝光与ROI结案战报四卡",
+      arch: "kpi_scorecard",
+      aes: 5,
+      results: 4,
+      indRes: 1,
+      mature: 1,
+      fieldBasis: "[v3_rubric] 真5星战报",
+      tr: "universal",
+      img: 0,
+    });
+    // Trap 2: KFS 10-photo screenshot wall (MUST be blocked from Slot #2 by 3-tier image gate!)
+    addRow({
+      cid: "CP_KFS_WALL_TRAP",
+      purpose: "策略规划",
+      topic: "种草与KFS",
+      layout: "KFS小红书笔记爆文墙十宫格",
+      arch: "evidence_showcase",
+      aes: 5,
+      tr: "scene_specific",
+      img: 10,
+    });
+    // Pure Universal high-aesthetic fallback for process_pipeline (Slot #3)
+    addRow({
+      cid: "CP_PURE_PIPE_5S",
+      purpose: "策略规划",
+      topic: "品牌定位与主张",
+      layout: "极简四步战略递进箭头架构",
+      arch: "process_pipeline",
+      aes: 5,
+      fieldBasis: "[v3_rubric] 纯净高定5星",
+      diagFam: "flow",
+      tr: "universal",
+      img: 0,
+    });
+
+    // --- Scenario B: Quality-Gated Fallback (ONLY low-aesthetic 3★ exists for KOL; MUST fall back to pure 5★ pyramid!) ---
+    addRow({
+      cid: "CP_KOL_UGLY_3S",
+      purpose: "策略规划",
+      topic: "达人KOL/KOC",
+      layout: "头腰尾达人KOL金字塔粗糙红绿通案",
+      arch: "pyramid_layers",
+      aes: 3,
+      fieldBasis: "[v3_rubric] 红绿通案封顶3星",
+      tr: "universal",
+      img: 0,
+    });
+    // Legacy uncertified 5★ inserted BEFORE v3-certified 5★ (tests anti-table-order & v3 priority!)
+    addRow({
+      cid: "CP_AAA_LEGACY_PYR_5S",
+      purpose: "策略规划",
+      topic: "技术与B2B方案",
+      layout: "三层通用金字塔结构框架",
+      arch: "pyramid_layers",
+      aes: 5,
+      fieldBasis: "legacy uncertified",
+      tr: "universal",
+      img: 0,
+    });
+    addRow({
+      cid: "CP_ZZZ_V3_PYR_5S",
+      purpose: "策略规划",
+      topic: "技术与B2B方案",
+      layout: "三层通用金字塔结构框架",
+      arch: "pyramid_layers",
+      aes: 5,
+      fieldBasis: "[v3_rubric] 严审真5星纯净骨架",
+      tr: "universal",
+      img: 0,
+    });
+    db.close();
+
+    // Test 2.1: KFS Strategy in interactive Cascade mode -> Slot #1 Exact, Slot #2 Breakthrough (Matrix, traps blocked!), Slot #3 Pure Universal
+    const kfsStrat = await querySlideIndexDb(dbPath, {
+      pageTitle: "小红书 KFS 种草策略模型",
+      pageRole: "策略规划",
+      archetype: "process_pipeline",
+      capacityTier: "compact",
+      targetResults: 0,
+      cascadeSelection: true,
+      limit: 3,
+    });
+    assert.equal(kfsStrat.length, 3);
+    assert.equal(kfsStrat[0].contentPageId, "CP_KFS_STRAT_PIPE", "Slot #1 must pick KFS Strategy pipeline (not SOP!)");
+    assert.equal(kfsStrat[0].selectionSlotRole, "exact_intent");
+    assert.equal(kfsStrat[0].v3RubricCertified, true);
+    assert.equal(kfsStrat[1].contentPageId, "CP_KFS_STRAT_MATRIX", "Slot #2 must pick KFS Strategy breakthrough matrix (blocking recap/wall traps)");
+    assert.equal(kfsStrat[1].selectionSlotRole, "breakthrough_structure");
+    assert.equal(kfsStrat[1].structureRefinementSuggested, true);
+    assert.equal(kfsStrat[2].contentPageId, "CP_PURE_PIPE_5S", "Slot #3 must pick Pure Universal 5★ fallback");
+    assert.equal(kfsStrat[2].selectionSlotRole, "pure_universal");
+
+    // Test 2.2: KFS Execution SOP -> MUST prioritize SOP over Strategy!
+    const kfsSop = await querySlideIndexDb(dbPath, {
+      pageTitle: "小红书 KFS 选词测文与白名单投流实操 SOP",
+      pageRole: "实操执行",
+      archetype: "process_pipeline",
+      capacityTier: "compact",
+      targetResults: 0,
+      limit: 2,
+    });
+    assert.equal(kfsSop[0].contentPageId, "CP_KFS_SOP_STEPS", "Execution SOP slide must rank KFS SOP #1 over KFS Strategy");
+
+    // Test 2.3: Quality-Gated Fallback + v3 Rubric Priority (KOL only has 3★ ugly slide -> MUST fall back to v3-certified 5★ pyramid, NEVER surface 3★!)
+    const kolFallback = await querySlideIndexDb(dbPath, {
+      pageTitle: "达人 KOL 分层策略",
+      pageRole: "策略规划",
+      archetype: "pyramid_layers",
+      capacityTier: "compact",
+      targetResults: 0,
+      cascadeSelection: true,
+      limit: 3,
+    });
+    assert.equal(kolFallback[0].contentPageId, "CP_ZZZ_V3_PYR_5S", "Must drop 3★ ugly KOL slide & prefer [v3_rubric] certified 5★ over legacy table-order row!");
+    assert.equal(kolFallback[0].selectionSlotRole, "fallback_structure");
+    assert.ok(!kolFallback.slice(0, 2).some((x) => x.contentPageId === "CP_KOL_UGLY_3S"), "3★ ugly domain slide must not beat 5★ clean skeletons");
+
+    // Test 2.4: `preserve` policy MUST disable breakthrough switching
+    const kfsPreserve = await querySlideIndexDb(dbPath, {
+      pageTitle: "小红书 KFS 种草策略模型",
+      pageRole: "策略规划",
+      archetype: "process_pipeline",
+      copyPolicy: "preserve",
+      cascadeSelection: true,
+      limit: 3,
+    });
+    assert.ok(!kfsPreserve.some((x) => x.selectionSlotRole === "breakthrough_structure"), "preserve policy must never inject breakthrough_structure");
+
+    // Test 2.5: CLI end-to-end (`batch-search` board badges + `build-blueprint` `structureRefinementRequired: true` when Slot #2 picked!)
+    const cliPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../skills/yuanmou-ppt/scripts/provider_cli.mjs");
+    const planPath = path.join(tmpDir, "plan21.json");
+    const boardPath = path.join(tmpDir, "board21.html");
+    const picksPath = path.join(tmpDir, "picks21.json");
+    const bpPath = path.join(tmpDir, "bp21.json");
+    await fs.writeFile(
+      planPath,
+      JSON.stringify({
+        deck: { title: "2026 种草策略案", copyPolicy: "distill", bodyTone: "light" },
+        pages: [
+          {
+            pageId: "p1",
+            pageBadge: "P1",
+            pageTitle: "小红书 KFS 种草策略模型",
+            pageRole: "策略规划",
+            archetype: "process_pipeline",
+            capacityTier: "compact",
+            targetResults: 0,
+            sourceMarkdown: "- K: 优质内容\n- F: 信息流放大\n- S: 搜索承接",
+          },
+        ],
+      }),
+      "utf8"
+    );
+    // Write dummy PNGs so board renders cleanly without network
+    for (const cid of ["CP_KFS_STRAT_PIPE", "CP_KFS_STRAT_MATRIX", "CP_PURE_PIPE_5S"]) {
+      await fs.writeFile(path.join(tmpDir, `${cid}.png`), Buffer.from("89504e470d0a1a0a", "hex"));
+    }
+    const bsRes = spawnSync(
+      process.execPath,
+      [cliPath, "batch-search", "--provider", "local", "--plan", planPath, "--out", boardPath, "--limit", "3"],
+      { encoding: "utf8", env: { ...process.env, YUANMOU_LOCAL_DIR: tmpDir, YUANMOU_OFFLINE: "1" } }
+    );
+    assert.equal(bsRes.status, 0, `batch-search failed:\n${bsRes.stderr}`);
+    const bsJson = JSON.parse(bsRes.stdout);
+    assert.equal(bsJson.sections[0].candidates[1].selectionSlotRole, "breakthrough_structure");
+    const boardHtml = await fs.readFile(boardPath, "utf8");
+    assert.ok(boardHtml.includes("反向优化结构"), "Selection board HTML must display breakthrough badge");
+    assert.ok(boardHtml.includes("v3严审"), "Selection board HTML must display v3 rubric badge");
+
+    // Simulate user picking Slot #2 (breakthrough matrix) -> build-blueprint must emit `structureRefinementRequired: true`!
+    await fs.writeFile(picksPath, JSON.stringify({ p1: "CP_KFS_STRAT_MATRIX" }), "utf8");
+    const bpRes = spawnSync(
+      process.execPath,
+      [cliPath, "build-blueprint", "--provider", "local", "--plan", planPath, "--picks", picksPath, "--out", bpPath],
+      { encoding: "utf8", env: { ...process.env, YUANMOU_LOCAL_DIR: tmpDir, YUANMOU_OFFLINE: "1" } }
+    );
+    assert.equal(bpRes.status, 0, `build-blueprint failed:\n${bpRes.stderr}`);
+    const bpJson = JSON.parse(await fs.readFile(bpPath, "utf8"));
+    assert.equal(bpJson.pages[0].plannedArchetype, "process_pipeline");
+    assert.equal(bpJson.pages[0].selectedArchetype, "matrix_grid");
+    assert.equal(bpJson.pages[0].structureRefinementRequired, true);
+    assert.ok(bpJson.pages[0].refinementHint && bpJson.pages[0].refinementHint.includes("matrix_grid"));
+
+    console.log("  [PASS] Selection Engine 2.1 verified! (3D Orthogonal Intent×Role×Archetype, Strategy vs SOP split, Quality-Gated Fallback, Slot #2 Reverse Structural Refinement, v3_rubric priority & blueprint handoff)");
+  } finally {
+    clearSlideIndexCache();
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+}
+
+async function testDecoupledShellGraftChromeDedupAndGrids() {
+  console.log("\n=== [14/14] Testing Master-Chrome Dedup Collapse Audit, Multi-Textbox Card Exemption, Phase-2 bodyFrom Graft, Batch Grids & verify-master lowestPages ===");
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "yuanmou-v072-decouple-"));
+  const deckCliPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../skills/yuanmou-ppt/scripts/deck_cli.mjs");
+  try {
+    // 1) Multi-textbox design card (>=2 independent child textboxes inside one painted card) MUST pass `nested_textbox_in_shape`,
+    //    while 1:1 button box + single transparent textbox (`areaRatio = 1.89`) MUST STILL FAIL!
+    const cardDeck = Presentation.create({ title: "Multi-Textbox Card Exemption" });
+    const cs1 = cardDeck.slides.add({ background: "#FFFFFF" });
+    cs1.shapes.add({ name: "kpi_card", geometry: "roundRect", borderRadius: 12, left: 100, top: 120, width: 320, height: 180, fill: "#FFF0F2", line: { color: "#FF2442", width: 1.5 } });
+    cs1.shapes.add({ name: "kpi_num", geometry: "textbox", left: 120, top: 136, width: 280, height: 76, text: "+98.9%", textStyle: { fontSize: 38, bold: true, color: "#FF2442" } });
+    cs1.shapes.add({ name: "kpi_cap", geometry: "textbox", left: 120, top: 224, width: 280, height: 48, text: "曝光环比增长", textStyle: { fontSize: 14, color: "#27272A" } });
+    const cardVal = await validateDeckBuffer(cardDeck.toPptxBuffer(), { antiSlop: "off" });
+    assert.equal(cardVal.passed, true, `Multi-textbox KPI card must NOT trigger nested_textbox_in_shape: ${JSON.stringify(cardVal.issues)}`);
+
+    const badBtnDeck = Presentation.create({ title: "1to1 Button Still Fails" });
+    const bs1 = badBtnDeck.slides.add({ background: "#FFFFFF" });
+    bs1.shapes.add({ name: "btn_bg", geometry: "roundRect", borderRadius: 18, left: 100, top: 100, width: 260, height: 64, fill: "#FF2442", line: { fill: "none" } });
+    bs1.shapes.add({ name: "btn_txt", geometry: "textbox", left: 120, top: 112, width: 220, height: 40, text: "必须拦截单套框", textStyle: { fontSize: 16, color: "#FFFFFF" } });
+    const badBtnVal = await validateDeckBuffer(badBtnDeck.toPptxBuffer(), { antiSlop: "off" });
+    assert.equal(badBtnVal.passed, false);
+    assert.ok(badBtnVal.issues.some((i) => i.code === "nested_textbox_in_shape"), "1:1 textbox over painted button must still fail nested_textbox_in_shape");
+
+    // 2) `auditStructuralCollapse` repeating-master-chrome deduplication:
+    //    8 slides all cloning the SAME template background `<a:custGeom>` + footer `<p:cxnSp>` while only drawing cookie-cutter `roundRect` cards
+    //    MUST NOT cheat `diagramGeomSlideRatio` and MUST FAIL `template_collapse_detected`!
+    const chromeDeck = Presentation.create({ title: "Chrome Bypass Collapse Test" });
+    for (let i = 0; i < 8; i++) {
+      const s = chromeDeck.slides.add({ background: "#FFFFFF" });
+      // Identical repeating master chrome on 8/8 slides (100% >= 60%)
+      s.shapes.add({
+        name: "任意多边形 13",
+        svgPath: "M 0 0 L 1280 0 L 1280 120 Q 640 200 0 120 Z",
+        viewBox: [0, 0, 1280, 200],
+        left: 0,
+        top: 0,
+        width: 1280,
+        height: 200,
+        fill: "#FFF5F7",
+        line: { fill: "none" },
+      });
+      s.shapes.add({
+        name: "直接连接符 12",
+        geometry: "connector",
+        kind: "straight",
+        startPoint: { x: 40, y: 664 },
+        endPoint: { x: 1240, y: 664 },
+        line: { color: "#E4E4E7", width: 1 },
+      });
+      // Identical cookie-cutter roundRect body grid across all 8 slides
+      for (let c = 0; c < 3; c++) {
+        s.shapes.add({
+          name: `slot:card_${c + 1}`,
+          geometry: "roundRect",
+          borderRadius: 10,
+          left: 48 + c * 400,
+          top: 160,
+          width: 380,
+          height: 460,
+          fill: "#F7F8FA",
+          line: { color: "#E4E4E7", width: 1 },
+          text: `卡片 ${c + 1} 内容占位`,
+          textStyle: { fontSize: 14, color: "#18181B" },
+        });
+      }
+      // Even if 2/8 slides add a token chevron (75% still pure rect + IoU = 1.0), severeCookieCutterCollapse catches it!
+      if (i < 2) {
+        s.shapes.add({
+          name: `slot:chev_${i}`,
+          geometry: "chevron",
+          left: 560,
+          top: 90,
+          width: 140,
+          height: 44,
+          fill: "#FF2442",
+          line: { fill: "none" },
+          text: "步骤",
+          textStyle: { fontSize: 13, color: "#FFFFFF", alignment: "center" },
+        });
+      }
+    }
+    const fakeDiverseRefs = { refCount: 8, avgPairwiseEdgeSimPct: 35.0, diverseRefs: true, nonOrthoRefCount: 7 };
+    const chromeCollapse = auditStructuralCollapse(chromeDeck.toPptxBuffer(), { refDiversity: fakeDiverseRefs });
+    assert.equal(chromeCollapse.passed, false, `Repeated template chrome must NOT bypass auditStructuralCollapse: ${JSON.stringify(chromeCollapse.metrics)}`);
+    assert.ok(chromeCollapse.metrics.excludedMasterChromeCount >= 16, "Expected 8 custGeom + 8 cxnSp chrome elements excluded");
+    assert.ok(chromeCollapse.issues.some((i) => i.code === "template_collapse_detected"));
+
+    // 3) Phase-2 `assembleDeck` `bodyFrom` grafting onto user-provided `.pptx` master template + brand recolor + `auditMasterSlotIntegrity`!
+    const tplImgPath = path.join(tmpDir, "tpl_logo.png");
+    const bodyImgPath = path.join(tmpDir, "body_slot.png");
+    await makeNeutralPlaceholderPng(tplImgPath, 160, 40);
+    await makeNeutralPlaceholderPng(bodyImgPath, 320, 220);
+
+    const userTpl = Presentation.create({ title: "User Master Template" });
+    const utCover = userTpl.slides.add({ background: "#111827" });
+    utCover.shapes.add({ name: "cover_title", geometry: "textbox", left: 80, top: 260, width: 900, height: 100, text: "USER MASTER COVER", textStyle: { fontSize: 42, bold: true, color: "#FFFFFF" } });
+    const utInterior = userTpl.slides.add({ background: "#FFFFFF" });
+    utInterior.images.add({ name: "tpl_brand_logo", path: tplImgPath, left: 1080, top: 18, width: 160, height: 40, fit: "contain" });
+    utInterior.shapes.add({ name: "Dummy Shell Text", geometry: "textbox", left: 60, top: 200, width: 400, height: 60, text: "Delete me", textStyle: { fontSize: 16, color: "#999999" } });
+    utInterior.shapes.add({ name: "tpl_footer_line", geometry: "connector", kind: "straight", startPoint: { x: 40, y: 672 }, endPoint: { x: 1240, y: 672 }, line: { color: "#E4E4E7", width: 1 } });
+    const userTplPath = path.join(tmpDir, "user_template.pptx");
+    await userTpl.save(userTplPath);
+
+    const p1Master = Presentation.create({ title: "Phase-1 Pure 1:1 Master" });
+    const pm1 = p1Master.slides.add({ background: "#FFFFFF" });
+    pm1.shapes.add({ name: "decor:header_foreign", geometry: "rect", left: 0, top: 0, width: 1280, height: 40, fill: "#2563EB", line: { fill: "none" } });
+    pm1.shapes.add({
+      name: "slot:title",
+      geometry: "textbox",
+      left: 60,
+      top: 72,
+      width: 920,
+      height: 44,
+      text: "标题占位示例文案",
+      textStyle: { fontSize: 24, bold: true, color: "#2563EB" },
+    });
+    pm1.shapes.add({
+      name: "slot:funnel_1",
+      customPaths: [buildRoundedTrapezoidPath({ width: 320, height: 80, topInset: 0, bottomInset: 28, radius: 10 })],
+      left: 80,
+      top: 180,
+      width: 320,
+      height: 80,
+      fill: "#2563EB",
+      line: { fill: "none" },
+      text: "漏斗顶层占位文字",
+      textStyle: { fontSize: 15, bold: true, color: "#FFFFFF", alignment: "center", verticalAlignment: "middle" },
+    });
+    pm1.images.add({ name: "slot:diagram_img", path: bodyImgPath, left: 480, top: 180, width: 320, height: 220, fit: "cover" });
+    const p1MasterPath = path.join(tmpDir, "p1_master.pptx");
+    await p1Master.save(p1MasterPath);
+
+    const assembled = await assembleDeck({
+      base: userTplPath,
+      sources: { tpl: userTplPath, masters: p1MasterPath },
+      slides: [
+        { from: "tpl", slide: 1 },
+        {
+          from: "tpl",
+          slide: 2,
+          bodyFrom: {
+            from: "masters",
+            slide: 1,
+            stripShellNames: ["Dummy Shell Text"],
+            bodyTop: 50,
+            bodyBottom: 660,
+            recolor: { "#2563EB": "#FF2442" },
+          },
+        },
+      ],
+    });
+    const graftedSlide = assembled.slides.getItem(1);
+    assert.equal(graftedSlide.shapes.getByName("Dummy Shell Text"), null, "stripShellNames must remove dummy template placeholder");
+    assert.equal(graftedSlide.shapes.getByName("decor:header_foreign"), null, "decor:header_* must be excluded during bodyFrom graft");
+    assert.ok(graftedSlide.getSlot("slot:title"), "Grafted slot:title must exist on assembled interior slide");
+    assert.ok(graftedSlide.getSlot("slot:funnel_1"), "Grafted slot:funnel_1 must exist on assembled interior slide");
+    assert.ok(graftedSlide.getSlot("slot:diagram_img"), "Grafted slot:diagram_img must exist on assembled interior slide");
+    assert.ok(graftedSlide._xml.includes('val="FF2442"') && !graftedSlide._xml.includes('val="2563EB"'), "bodyFrom.recolor must swap foreign blue #2563EB -> brand red #FF2442");
+    graftedSlide.getSlot("slot:title").text.set("品牌全域增长核心结论");
+    graftedSlide.getSlot("slot:funnel_1").text.set("核心高潜人群破圈");
+    const graftedOutPath = path.join(tmpDir, "phase2_grafted.pptx");
+    await assembled.save(graftedOutPath);
+
+    const graftVal = await validateDeckBuffer(await fs.readFile(graftedOutPath), { antiSlop: "fail" });
+    assert.equal(graftVal.passed, true, `Grafted Phase-2 deck must pass all OOXML gates: ${JSON.stringify(graftVal.issues)}`);
+    const graftSlotAudit = await auditMasterSlotIntegrity({
+      masterPptxPath: p1MasterPath,
+      finalPptxPath: graftedOutPath,
+      slideMap: [{ slide: 2, masterSlide: 1 }],
+    });
+    assert.equal(graftSlotAudit.passed, true, `Grafted Phase-2 slide must pass auditMasterSlotIntegrity: ${JSON.stringify(graftSlotAudit.issues)}`);
+
+    // 4) Batch `inspect-ref --ref-dir` ruler grids + `verify-master` `lowestPages` (while preserving default `xrayBatches: []`)
+    const refsDir = path.join(tmpDir, "refs_dir");
+    const gridsDir = path.join(tmpDir, "grids_dir");
+    await fs.mkdir(refsDir, { recursive: true });
+    await fs.copyFile(bodyImgPath, path.join(refsDir, "p01.png"));
+    const gridCli = spawnSync(process.execPath, [deckCliPath, "inspect-ref", "--ref-dir", refsDir, "--out", gridsDir], { encoding: "utf8" });
+    if (gridCli.status === 0) {
+      const gridJson = JSON.parse(gridCli.stdout);
+      assert.equal(gridJson.mode, "batch-grid");
+      assert.equal(gridJson.count, 1);
+      assert.ok((await fs.stat(gridJson.grids[0].gridPath)).size > 1000, "Batch inspect-ref must emit 1280x720 ruler grid PNG");
+    }
+
+    const vmDir = path.join(tmpDir, "qa_vm");
+    const vmRes = spawnSync(
+      process.execPath,
+      [deckCliPath, "verify-master", "--pptx", p1MasterPath, "--ref-dir", refsDir, "--out", vmDir],
+      { encoding: "utf8" }
+    );
+    const vmJson = JSON.parse(vmRes.stdout);
+    if (vmJson.verificationMode === "full-visual") {
+      assert.ok(Array.isArray(vmJson.lowestPages) && vmJson.lowestPages.length === 1, "verify-master must expose lowestPages in full-visual mode");
+      assert.equal(vmJson.xrayBatches.length, 0, "verify-master must keep xrayBatches empty by default (--xray manual trigger)");
+    }
+
+    console.log("  [PASS] Master-chrome dedup collapse audit, multi-textbox card exemption, Phase-2 bodyFrom shell+recolor graft, batch ruler grids & verify-master lowestPages verified!");
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+}
+
 async function main() {
   await testPluggableProviders();
   await testM3Finalizer();
@@ -3577,7 +4103,9 @@ async function main() {
   await testImportedNotesUnchangedSlotAndNarrowOrphan();
   await testCrossLingualI18nAndSpecExtractor();
   await testDiagramFidelityAndMixedPdfV071();
-  console.log("\nALL 12 PROVIDER SPI + M3 FINALIZER + SKILL UPDATER + SELECTION ENGINE 2.0 + CROSS-LINGUAL I18N + DIAGRAM FIDELITY ARCHITECTURE TESTS PASSED!");
+  await testSelectionEngine21CascadeAnd3DOrthogonal();
+  await testDecoupledShellGraftChromeDedupAndGrids();
+  console.log("\nALL 14 PROVIDER SPI + M3 FINALIZER + SKILL UPDATER + SELECTION ENGINE 2.1 + CROSS-LINGUAL I18N + DIAGRAM FIDELITY ARCHITECTURE TESTS PASSED!");
 }
 
 main().catch((err) => {

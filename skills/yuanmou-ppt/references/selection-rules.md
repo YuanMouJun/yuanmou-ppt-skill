@@ -1,28 +1,37 @@
-# Yuanmou Selection Engine 2.0 · Taxonomy & Bidirectional Layout Matching Rules
+# Yuanmou Selection Engine 2.1 · 3D Orthogonal Taxonomy & Quality-Gated Cascade Rules
 
-> Drives `<SKILL_DIR>/scripts/provider_cli.mjs` bidirectional layout matching (**Brief Fingerprint ⇄ `13,000+` Orthogonal Slide Index**) across **Marketing Campaigns (IMC), Brand Strategy, Product Launches (GTM), Creator/KOL Seeding, Agency Pitch Decks**, as well as Executive Reviews, B2B Solutions, Investor Decks, Training, and Research—handing off cleanly into Channel B via `deck_blueprint.json`.
+> Drives `<SKILL_DIR>/scripts/provider_cli.mjs` bidirectional layout matching (**3D Orthogonal Brief Fingerprint: Business Topic × Page Role × Archetype ⇄ `13,000+` Curated Slide Index**) across **Marketing Campaigns (IMC), Brand Strategy, Product Launches (GTM), Creator/KOL Seeding, Agency Pitch Decks**, as well as Executive Reviews, B2B Solutions, Investor Decks, Training, and Research—handing off cleanly into Channel B via `deck_blueprint.json`.
 
 ---
 
-## 1. Mandatory Pre-Search Content Triage (Strategy & Archetype First, Never Raw Character Counts)
+## 1. Mandatory Pre-Search Content Triage (3D Orthogonal Intent + High-Aesthetic Cascade)
 
-Before running `batch-search`, lock 4 deck- and slide-level fingerprints:
+Before running `batch-search`, lock 5 deck- and slide-level fingerprints:
 
 1. **Delivery Mode & Cover/Body Tone Decoupling**
    - `deliveryMode`: `presenting` (keynote screen: bold visual anchors, concise copy) vs `reading` (leave-behind PDF / pitch doc: conclusion-first Action Titles, self-contained evidence).
    - **Always decouple cover tone from body tone**: `deck.coverTone` may be `dark` or `photo`, while `deck.bodyTone` defaults to `light` (set `bodyTone: "dark"` only for full dark-mode hardware/tech keynotes).
-2. **Copy Policy (`copyPolicy`) × Capacity Tier (`capacityTier`)**
+2. **3D Orthogonal Slide Coordinates (`intent` × `pageRole` × `archetype`)**
+   - **Business Topic (`intent` / `topic`, 20 clean domains)**: Purely what business topic the slide discusses (e.g., `seeding_kfs`, `kol_strategy`, `media_paid_ads`, `campaign_timeline`, `audience_insight`, `brand_strategy`, `product_gtm`, `offline_event`, `b2b_tech_solution`). Automatically resolved as a **single primary intent** from `intent` / `topic` / `pageTitle` (+ `archetype` disambiguation, both ZH & EN) so multi-keyword briefs never cross-talk.
+   - **Page Role (`pageRole`, 6 orthogonal roles — strictly separates Strategy vs Execution SOP)**:
+     - `洞察诊断` (`insight`) · `策略规划` (`strategy`) · `实操执行` (`execution` / SOP / flighting / screening criteria) · `内容示例` (`creative` / mockup) · `案例与资源` (`case` / resource) · `结案复盘` (`recap` / ROI).
+   - **Structural Archetype (`archetype`, 16 canonical enums)**: Geometric skeleton topology (Section 2).
+3. **Quality-Gated 3-Slot Cascade (`Selection Engine 2.1` Interactive Boards)**
+   - **Zero Low-Aesthetic Compromise**: Body slides lacking true visual logic structure are capped at `<= 3★` and **never** receive domain-matching boosts. When a domain lacks qualified `>= 4★` high-craft templates, the engine **cleanly falls back to high-craft structural skeletons** rather than surfacing cluttered low-aesthetic decks.
+   - **3-Slot Interactive Portfolio (auto-enabled in `batch-search` interactive `distill` mode when `!crossDomain` & `limit >= 3`; automatically disabled in `preserve` / `--auto-pick` / `crossDomain`)**:
+     - **Slot #1 (`exact_intent` / `fallback_structure`)**: Same Business Topic + Same Page Role + **Same Archetype** + `>= 4★` (falls back cleanly to pure high-craft same-structure skeleton if domain supply is weak).
+     - **Slot #2 (`breakthrough_structure` 💡 Reverse Structural Refinement)**: Locks **Same Business Topic + Same Page Role + `>= 4★` + strict factual/chart/image guards**, while **relaxing `archetype`** to surface a stronger 4A structural framing. If the user selects Slot #2, `deck_blueprint.json` flags **`structureRefinementRequired: true`** — refine the slide's analytical dimensions to fit the chosen superior skeleton (never fabricate data) before Phase-1 redraw.
+     - **Slot #3 (`pure_universal`)**: Same Page Role + Same Archetype + `universal` high-craft skeleton (zero cross-category visual baggage).
+   - **`[v3_rubric]` Priority & Anti-Table-Order Bias**: High-aesthetic slides certified under the v3 visual rubric rank ahead of uncertified legacy rows; tie-breaking uses a deterministic hash instead of raw DB row order.
+4. **Copy Policy (`copyPolicy`) × Capacity Tier (`capacityTier`)**
    - `copyPolicy: "distill"` (**Default for agency pitches, brand strategy, launches, investor & executive decks**): **Layout-first -> distill and sharpen copy to fit the chosen layout's rhythm**. Prefer `compact` / `headline` 4–5★ skeletons instead of letting verbose raw notes drag the deck into dense text walls.
-   - `copyPolicy: "preserve"` (**High-retention mode for campaign execution manuals, event rundowns, tender specs, ablation tables, or faithful slide refreshes**): **Information-first -> target `rich` / `tabular`** (automatically penalizes sparse `headline` posters). When a single slide packs `>=2` independent complex structures, proactively **split into two slides** (e.g., campaign mechanic flow + budget/owner matrix) rather than shrinking fonts.
-3. **Marketing Showcase Unlock (`allowSceneSpecific`) vs Cross-Domain Skeletons (`crossDomain`)**
-   - **Marketing, Creator Seeding & Lookbook Decks**: Approximately `90%+` of the `13,000+`-slide index originates from real 4A advertising, brand strategy, IMC, KOL seeding, and product launch proposals. Keep `crossDomain: false` for social/IMC campaigns, or pass `allowSceneSpecific: true` (e.g., for brand visual lookbooks, creator mockup walls, or design portfolios) to unlock high-craft `scene_specific` showcase slides (`25.7%` of the index).
-   - **Executive, B2B, Academic & Non-Social Decks**: Pass `crossDomain: true`. The engine prioritizes `transferability = universal` (`38.5%`) and `adaptable` (`35.7%`) clean structural skeletons while automatically isolating social-media phone-frame walls (`scene_specific`).
-   - **Dual-Level Visual De-Duplication**: Automatically deduplicates near-identical layouts both within a single slide's candidates and across slides in `batch-search` (`preview_sha256` + structural layout fingerprint).
-   - **Bidirectional Statistical Chart Isolation**: Pass `archetype: "dual_chart_insight"` or `hasChart: true` (or include English/CJK chart subtype keywords such as `bar`, `column`, `line`, `pie`, `donut`, `funnel`) when a slide contains quantitative chart series; omit `hasChart` on non-chart slides so chart templates never bleed into pure conceptual pages (`kpi_scorecard` supports chartless big-number cards; `comparison_table` unlocks table+chart splits when `hasChart: true`).
-4. **Two-Tier Selection Workflow (Default Interactive Board With Mandatory Left-Side Source Context)**
-   - **Interactive Selection Board (Default Standard Route)**: Generates a `<20KB` instant HTML board (`selection_board.html`, auto-switching between English and Chinese UI chrome based on `pages.json`; add `--portable` when sending externally). For `>12`-slide proposals, confirm **3 anchor slides** first (cover + 1 core strategy slide + 1 diagram/showcase slide) before batching the rest. Every candidate card displays `Img N · Text M` slot counts—wait for user confirmation before starting Phase-1 redraw.
-   - **Mandatory Left-Side Source Context**: Every page in `pages.json` **must** include its source reference for side-by-side comparison: pass `sourceImagePath` (rendered slide PNG) when the input is `.pptx` / `.pdf`, or pass `sourceMarkdown` (or `sourceMarkdownFile`) when working from briefs, docs, or one-sentence outlines (also supported on single-slide `search-slides --out` via `--source-image` / `--source-md` / `--source-md-file`). If `missingSourcePages` is returned, populate and regenerate before presenting to the user.
-   - **Silent Auto-Pick (`--auto-pick`, Explicit Opt-In Only)**: Use only when the user explicitly asks to skip manual layout selection (`<0.3s` full-deck selection + anti-collision + `deck_blueprint.json` output).
+   - `copyPolicy: "preserve"` (**High-retention mode for campaign execution manuals, event rundowns, tender specs, ablation tables, or faithful slide refreshes**): **Information-first -> target `rich` / `tabular`** (automatically penalizes sparse `headline` posters and disables Slot #2 structure switching). When a single slide packs `>=2` independent complex structures, proactively **split into two slides** rather than shrinking fonts.
+5. **Marketing Showcase Unlock (`allowSceneSpecific`) vs Cross-Domain Skeletons (`crossDomain`) & Interactive Board**
+   - **Marketing, Creator Seeding & Lookbook Decks**: Keep `crossDomain: false` for social/IMC campaigns, or pass `allowSceneSpecific: true` for brand visual lookbooks or creator mockup walls.
+   - **Executive, B2B, Academic & Non-Social Decks**: Pass `crossDomain: true` to prioritize `universal` skeletons while isolating platform-specific screenshot walls.
+   - **Dual-Level Visual De-Duplication & Bidirectional Chart Isolation**: Automatically deduplicates identical slides via `preview_sha256`/fingerprint, and isolates statistical charts (`dual_chart_insight` / `hasChart: true`) from conceptual slides.
+   - **Interactive Selection Board (Default Standard Route — Mandatory Left-Side Source Context)**: Generates a `<20KB` instant HTML board (`selection_board.html`, auto-switching EN/ZH UI; add `--portable` when sharing externally) with Slot Role badges (`🎯 Domain Match`, `💡 Structure Upgrade`, `✨ Pure Universal`, `✓ v3 Curated`). Every page in `pages.json` **must** pass `sourceImagePath` or `sourceMarkdown` / `sourceMarkdownFile`. Wait for user confirmation before Phase-1 redraw.
+   - **Silent Auto-Pick (`--auto-pick`, Explicit Opt-In Only)**: Use only when explicitly instructed (`<0.3s` deterministic `#1` anchor pick without cross-structure switching).
 
 ---
 

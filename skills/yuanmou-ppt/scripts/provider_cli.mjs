@@ -363,6 +363,28 @@ async function buildMultiPageSelectionBoardHtml(sections, outHtmlPath, options =
       const toneTag = c.toneChrome
         ? `<span class="chip wb">${isEn ? (isDarkTone ? "Dark" : "Light") : (isDarkTone ? "暗底" : "浅底")}</span>`
         : "";
+      const slotRoleTag =
+        c.selectionSlotRole === "breakthrough_structure"
+          ? `<span class="chip slot-bt">${
+              isEn
+                ? `💡 Structure Upgrade (${escapeHtml(c.plannedArchetype || "base")} → ${escapeHtml(c.archetype || "")})`
+                : `💡 反向优化结构（${escapeHtml(c.plannedArchetype || "原结构")} → ${escapeHtml(c.archetype || "")}）`
+            }</span>`
+          : c.selectionSlotRole === "exact_intent"
+            ? `<span class="chip slot-exact">${
+                isEn
+                  ? `🎯 Domain Match${c.matchedTopic ? ` · ${escapeHtml(c.matchedTopic)}` : ""}`
+                  : `🎯 同业务精准${c.matchedTopic ? ` · ${escapeHtml(c.matchedTopic)}` : ""}`
+              }</span>`
+            : c.selectionSlotRole === "pure_universal"
+              ? `<span class="chip slot-pure">${isEn ? "✨ Pure Universal" : "✨ 跨行高定兜底"}</span>`
+              : c.selectionSlotRole === "fallback_structure"
+                ? `<span class="chip slot-fb">${isEn ? "📐 High-Craft Fallback" : "📐 高星结构降级"}</span>`
+                : "";
+      const v3Tag = c.v3RubricCertified
+        ? `<span class="chip v3-cert">${isEn ? "✓ v3 Curated" : "✓ v3严审"}</span>`
+        : "";
+      const cardExtraClass = c.selectionSlotRole === "breakthrough_structure" ? " breakthrough" : "";
       const reasons = isEn
         ? c.matchScore !== undefined
           ? `<div class="reason-line">Match Score ${escapeHtml(c.matchScore)}${c.diagramFamily ? ` · ${escapeHtml(c.diagramFamily)}` : ""}</div>`
@@ -383,9 +405,10 @@ async function buildMultiPageSelectionBoardHtml(sections, outHtmlPath, options =
         : truncateText(c.deckTitle || cid, 24);
 
       cards.push(`
-        <div class="card" data-page="${escapeHtml(pageId)}" data-cid="${escapeHtml(cid)}" data-note="${escapeHtml(noteAttr)}">
+        <div class="card${cardExtraClass}" data-page="${escapeHtml(pageId)}" data-cid="${escapeHtml(cid)}" data-note="${escapeHtml(noteAttr)}">
           ${imgHtml}
           <div class="card-body">
+            ${slotRoleTag || v3Tag ? `<div class="slot-role-row">${slotRoleTag}${v3Tag}</div>` : ""}
             <div class="meta-row">
               <span class="chip idx">#${i + 1}</span>
               <span class="chip cid">${escapeHtml(cid)}</span>
@@ -523,7 +546,14 @@ async function buildMultiPageSelectionBoardHtml(sections, outHtmlPath, options =
     .src-md { margin: 0; white-space: pre-wrap; word-break: break-word; font-family: inherit; font-size: 12px; color: #CBD5E1; max-height: 360px; overflow-y: auto; line-height: 1.5; }
     .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(270px, 1fr)); gap: 14px; }
     .card { background: #18253C; border: 2px solid #2A3A55; border-radius: 10px; overflow: hidden; display: flex; flex-direction: column; transition: border-color .15s, background .15s; }
+    .card.breakthrough { border-color: #D97706; background: #1F2437; }
     .card.selected { border-color: #38BDF8; background: #162E52; }
+    .slot-role-row { display: flex; gap: 5px; flex-wrap: wrap; margin-bottom: 6px; }
+    .chip.slot-bt { background: #92400E; color: #FDE68A; }
+    .chip.slot-exact { background: #1D4ED8; color: #DBEAFE; }
+    .chip.slot-pure { background: #0F766E; color: #CCFBF1; }
+    .chip.slot-fb { background: #334155; color: #E2E8F0; }
+    .chip.v3-cert { background: #166534; color: #BBF7D0; }
     .thumb { width: 100%; aspect-ratio: 16/9; background: #080E1A; display: flex; align-items: center; justify-content: center; cursor: zoom-in; border-bottom: 1px solid #24324A; }
     .thumb.empty { cursor: default; color: #64748B; font-size: 12.5px; }
     .thumb img { width: 100%; height: 100%; object-fit: contain; display: block; }
@@ -765,7 +795,20 @@ function buildDeckBlueprint({ mode, deckMeta = {}, sections = [], chromePolicy =
       chromeAction = "unify_header_footer_strip_l1";
     }
 
-    const reqArch = normalizeArchetype(sec.archetype) || pick?.archetype || "editorial_freeform";
+    const plannedArchetype = normalizeArchetype(sec.archetype) || null;
+    const selectedArchetype = pick?.archetype || plannedArchetype || "editorial_freeform";
+    const reqArch = selectedArchetype;
+    const structureRefinementRequired = Boolean(
+      sec.copyPolicy !== "preserve" &&
+        pick &&
+        (pick.selectionSlotRole === "breakthrough_structure" ||
+          (plannedArchetype && pick.archetype && plannedArchetype !== pick.archetype))
+    );
+    const refinementHint = structureRefinementRequired
+      ? isEn
+        ? `User selected a cross-structure breakthrough template (${plannedArchetype || "planned"} -> ${selectedArchetype}). Before Phase 1 redraw, re-frame this slide's analytical dimensions to match the selected skeleton cleanly (never fabricate facts or metrics).`
+        : `本页选中了异构破框参考模板（原定 ${plannedArchetype || "初版结构"} → 改用 ${selectedArchetype}）。进 Phase 1 锁母版前，请先按新模板骨架反向升级本页信息维度（严禁编造假数据），再原位填槽。`
+      : null;
     const fallbackRecommended = Boolean(sec.fallbackRecommended || !pick || pick.fallbackRecommended);
 
     const chromeRules = isEn
@@ -803,6 +846,12 @@ function buildDeckBlueprint({ mode, deckMeta = {}, sections = [], chromePolicy =
       pageTitle: sec.pageTitle,
       brief: sec.brief || "",
       archetype: reqArch,
+      plannedArchetype: plannedArchetype || reqArch,
+      selectedArchetype,
+      selectionSlotRole: pick?.selectionSlotRole || null,
+      structureRefinementRequired: structureRefinementRequired || undefined,
+      refinementHint: refinementHint || undefined,
+      v3RubricCertified: pick?.v3RubricCertified || undefined,
       capacityTier: normalizeCapacityTier(sec.capacityTier) || pick?.capacityTier || "compact",
       copyPolicy: sec.copyPolicy === "preserve" ? "preserve" : "distill",
       tone: sec.tone || toneChrome.split(":")[0] || "light",
@@ -864,7 +913,10 @@ async function main() {
       "cache-dir": { type: "string" },
       lang: { type: "string" },
       purpose: { type: "string" },
+      "page-role": { type: "string" },
+      intent: { type: "string" },
       topic: { type: "string" },
+      cascade: { type: "boolean" },
       "page-type": { type: "string" },
       "include-non-body": { type: "boolean" },
       "diagram-family": { type: "string" },
@@ -960,7 +1012,12 @@ async function main() {
     const t0 = performance.now();
     const filter = {
       purpose: values.purpose,
+      pageRole: values["page-role"],
+      intent: values.intent,
       topic: values.topic,
+      brief: values.brief,
+      pageTitle: values["slide-label"],
+      cascadeSelection: Boolean(values.cascade),
       pageType: values["page-type"],
       includeNonBody: Boolean(values["include-non-body"]),
       diagramFamily: values["diagram-family"],
@@ -1088,6 +1145,7 @@ async function main() {
     const sections = [];
     const previewQueue = [];
     let prevTopLayoutSig = null;
+    let prevBreakthroughArch = "";
 
     const resolvePlanAssetPath = (p) => {
       if (!p) return undefined;
@@ -1118,9 +1176,20 @@ async function main() {
             ? Boolean(deckMeta.crossDomain)
             : Boolean(values["cross-domain"]);
 
+      const pageLimit = autoPick ? 1 : (specFilter.limit || defaultLimit);
+      const enableCascade =
+        specFilter.cascadeSelection !== undefined
+          ? Boolean(specFilter.cascadeSelection)
+          : !autoPick && pageCopyPolicy !== "preserve" && !pageCrossDomain && pageLimit >= 3;
+
       const items = await provider.searchSlides({
         purpose: specFilter.purpose,
+        pageRole: specFilter.pageRole || spec.pageRole,
+        intent: specFilter.intent || spec.intent,
         topic: specFilter.topic ?? deckMeta.topic,
+        brief: spec.brief || spec.coreMessage || "",
+        cascadeSelection: enableCascade,
+        avoidBreakthroughArchetype: prevBreakthroughArch,
         pageType: specFilter.pageType,
         includeNonBody: Boolean(specFilter.includeNonBody),
         diagramFamily: specFilter.diagramFamily,
@@ -1151,11 +1220,13 @@ async function main() {
         hasTable: specFilter.hasTable,
         hasChart: specFilter.hasChart,
         pageTitle: spec.pageTitle,
-        limit: autoPick ? 1 : (specFilter.limit || defaultLimit),
+        limit: pageLimit,
       });
 
       const picked = items[0] || null;
       if (picked?.layoutSignature) prevTopLayoutSig = picked.layoutSignature;
+      const btItem = items.find((it) => it.selectionSlotRole === "breakthrough_structure");
+      if (btItem?.archetype) prevBreakthroughArch = btItem.archetype;
 
       for (const it of items) {
         if (it.contentPageId) globalExclude.add(it.contentPageId);
@@ -1273,6 +1344,11 @@ async function main() {
               transferability: c.transferability,
               aestheticTier: c.aestheticTier,
               toneChrome: c.toneChrome,
+              selectionSlotRole: c.selectionSlotRole,
+              matchedTopic: c.matchedTopic,
+              matchedPageRole: c.matchedPageRole,
+              v3RubricCertified: c.v3RubricCertified,
+              structureRefinementSuggested: c.structureRefinementSuggested,
               diagramFamily: c.diagramFamily,
               matchScore: c.matchScore,
               matchReasons: c.matchReasons,

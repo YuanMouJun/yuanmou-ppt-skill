@@ -1279,25 +1279,33 @@ function runGates2And4GeometryAndText(
     );
     for (const bg of emptyPaintedShapes) {
       const bgArea = Math.max(1, bg.aabb.width * bg.aabb.height);
+      const containedCandidates = [];
       for (const tb of transparentTextShapes) {
         if (bg.zIndex > tb.zIndex) continue; // Only flag painted container drawn BEHIND textbox
         const tbArea = Math.max(1, tb.aabb.width * tb.aabb.height);
         const { ix, iy, area: interArea } = aabbIntersectionArea(bg.aabb, tb.aabb);
         if (ix <= 4 || iy <= 4) continue;
         const tbContainedRatio = interArea / tbArea;
-        const areaRatio = Math.max(bgArea, tbArea) / Math.min(bgArea, tbArea);
-        // Only flag when the textbox is actually nested inside a container large enough to host it (exempts shorter editorial highlighter strips behind giant display titles)
-        const containerCanHoldText = bg.aabb.height >= tb.aabb.height * 0.78 && bg.aabb.width >= tb.aabb.width * 0.78;
-        if (tbContainedRatio >= 0.7 && areaRatio <= 2.4 && containerCanHoldText) {
-          issues.push({
-            gate: "layout_geometry",
-            severity: strictInShape ? "fail" : "warn",
-            code: "nested_textbox_in_shape",
-            slide: slideNo,
-            elements: [bg.name, tb.name],
-            message: `Slide ${slideNo} overlays textbox "${tb.name}" ("${tb.plainText.slice(0, 18)}") on empty colored shape "${bg.name}" — put fill + text on a single <p:sp> instead`,
-          });
+        if (tbContainedRatio >= 0.7) {
+          containedCandidates.push({ tb, tbArea, tbContainedRatio });
         }
+      }
+      // Exempt genuine multi-textbox design cards (>=2 independent transparent textboxes inside one painted card,
+      // e.g. giant KPI number + small caption, which physically cannot merge into a single `<p:sp>`).
+      if (containedCandidates.length !== 1) continue;
+      const { tb, tbArea } = containedCandidates[0];
+      const areaRatio = Math.max(bgArea, tbArea) / Math.min(bgArea, tbArea);
+      // Only flag when the textbox is actually nested inside a container large enough to host it (exempts shorter editorial highlighter strips behind giant display titles)
+      const containerCanHoldText = bg.aabb.height >= tb.aabb.height * 0.78 && bg.aabb.width >= tb.aabb.width * 0.78;
+      if (areaRatio <= 2.4 && containerCanHoldText) {
+        issues.push({
+          gate: "layout_geometry",
+          severity: strictInShape ? "fail" : "warn",
+          code: "nested_textbox_in_shape",
+          slide: slideNo,
+          elements: [bg.name, tb.name],
+          message: `Slide ${slideNo} overlays textbox "${tb.name}" ("${tb.plainText.slice(0, 18)}") on empty colored shape "${bg.name}" — put fill + text on a single <p:sp> instead`,
+        });
       }
     }
 
@@ -1952,21 +1960,82 @@ export function auditStructuralCollapse(pptxBuffer, { refDiversity = null } = {}
   const bodyBot = slideH * 0.94;
   const contentSlides = [];
 
-  for (const partName of slideParts) {
+  // Pass 1: Fingerprint diagram-like geometries across all slides so repeating master-template chrome
+  // (e.g. a background curve `<a:custGeom>` or footer divider `<p:cxnSp>` cloned across >=60% of slides)
+  // is NEVER falsely credited as per-slide diagram geometry!
+  const extractDiagramGeomEntries = (xml) => {
+    const entries = [];
+    const blockRe = /<(p:cxnSp|p:sp)\b[\s\S]*?<\/\1>/g;
+    for (const bm of xml.matchAll(blockRe)) {
+      const tag = bm[1];
+      const blk = bm[0];
+      let geomKind = null;
+      if (tag === "p:cxnSp") {
+        geomKind = "cxnSp";
+      } else if (/<a:custGeom\b/.test(blk)) {
+        geomKind = "custGeom";
+      } else {
+        const pm = blk.match(/<a:prstGeom\b[^>]*\bprst="([^"]+)"/);
+        if (pm && pm[1] !== "rect" && pm[1] !== "roundRect") {
+          geomKind = `prst:${pm[1]}`;
+        }
+      }
+      if (!geomKind) continue;
+      const offM = blk.match(/<a:off\b[^>]*\bx="(-?\d+)"[^>]*\by="(-?\d+)"/);
+      const extM = blk.match(/<a:ext\b[^>]*\bcx="(-?\d+)"[^>]*\bcy="(-?\d+)"/);
+      const qx = offM ? Math.round(emuToPx(Number.parseInt(offM[1], 10)) / 8) : 0;
+      const qy = offM ? Math.round(emuToPx(Number.parseInt(offM[2], 10)) / 8) : 0;
+      const qw = extM ? Math.round(emuToPx(Number.parseInt(extM[1], 10)) / 8) : 0;
+      const qh = extM ? Math.round(emuToPx(Number.parseInt(extM[2], 10)) / 8) : 0;
+      entries.push({
+        geomKind,
+        sig: `${geomKind}@${qx},${qy},${qw},${qh}`,
+      });
+    }
+    return entries;
+  };
+
+  const slideParsed = slideParts.map((partName) => {
     const slideNo = Number(partName.match(/\d+/)[0]);
     const xml = zipMap.get(partName).toString("utf8");
+    return { partName, slideNo, xml, geomEntries: extractDiagramGeomEntries(xml) };
+  });
+
+  const sigSlideCounts = new Map();
+  for (const sp of slideParsed) {
+    const seen = new Set();
+    for (const g of sp.geomEntries) {
+      if (seen.has(g.sig)) continue;
+      seen.add(g.sig);
+      sigSlideCounts.set(g.sig, (sigSlideCounts.get(g.sig) || 0) + 1);
+    }
+  }
+  const repeatedChromeSigs = new Set();
+  const chromeThreshold = Math.max(4, Math.ceil(slideParsed.length * 0.6));
+  if (slideParsed.length >= 4) {
+    for (const [sig, count] of sigSlideCounts.entries()) {
+      if (count >= chromeThreshold) repeatedChromeSigs.add(sig);
+    }
+  }
+
+  let excludedMasterChromeCount = 0;
+
+  for (const { slideNo, xml, geomEntries } of slideParsed) {
     const items = extractTopLevelShapeBoxes(xml);
-    const connectorCount = (xml.match(/<p:cxnSp\b/g) || []).length;
-    const customGeomCount = (xml.match(/<a:custGeom\b/g) || []).length;
     const tableCount = (xml.match(/<a:tbl\b/g) || []).length;
     const chartCount = items.filter((it) => it.isChart).length;
 
+    let connectorCount = 0;
+    let customGeomCount = 0;
     let nonRectPresetCount = 0;
-    for (const pm of xml.matchAll(/<a:prstGeom\b[^>]*\bprst="([^"]+)"/g)) {
-      const prst = pm[1];
-      if (prst !== "rect" && prst !== "roundRect") {
-        nonRectPresetCount++;
+    for (const g of geomEntries) {
+      if (repeatedChromeSigs.has(g.sig)) {
+        excludedMasterChromeCount++;
+        continue;
       }
+      if (g.geomKind === "cxnSp") connectorCount++;
+      else if (g.geomKind === "custGeom") customGeomCount++;
+      else nonRectPresetCount++;
     }
 
     const namedSlots = items.filter((it) => /^slot[:_-]/i.test(it.name || ""));
@@ -2058,6 +2127,8 @@ export function auditStructuralCollapse(pptxBuffer, { refDiversity = null } = {}
     avgDiagramGeomPerSlide,
     rectOnlySlideRatio,
     avgBodyGridIoU,
+    excludedMasterChromeCount,
+    repeatedChromePatterns: repeatedChromeSigs.size,
     refDiversity: refDiversity || null,
   };
 
@@ -2069,19 +2140,21 @@ export function auditStructuralCollapse(pptxBuffer, { refDiversity = null } = {}
       Number(refDiversity.nonOrthoRefCount || 0) >= Math.ceil(Number(refDiversity.refCount) * 0.3)
   );
 
-  if (
-    n >= 6 &&
-    hasDiverseNonOrthoRefs &&
+  const severeGeometricCollapse =
     diagramGeomSlideRatio < 0.18 &&
     avgDiagramGeomPerSlide < 0.35 &&
-    (rectOnlySlideRatio >= 0.82 || avgBodyGridIoU >= 0.45)
-  ) {
+    (rectOnlySlideRatio >= 0.82 || avgBodyGridIoU >= 0.45);
+  const severeCookieCutterCollapse =
+    (avgBodyGridIoU >= 0.72 && rectOnlySlideRatio >= 0.6) ||
+    (avgBodyGridIoU >= 0.8 && rectOnlySlideRatio >= 0.5);
+
+  if (n >= 6 && hasDiverseNonOrthoRefs && (severeGeometricCollapse || severeCookieCutterCollapse)) {
     issues.push({
       gate: "structural_fidelity",
       severity: "fail",
       code: "template_collapse_detected",
       metrics,
-      message: `Structural collapse detected across ${n} content slides: reference deck has diverse non-rectangular diagrams (${refDiversity.nonOrthoRefCount}/${refDiversity.refCount} slides, pairwise ref edge sim ${refDiversity.avgPairwiseEdgeSimPct}%), but generated OOXML flattened ${Math.round(rectOnlySlideRatio * 100)}% of slides into plain rect/roundRect/table blocks (only ${slidesWithDiagramGeom}/${n} slides use connectors/arrows/non-rect/custom geometries; total=${totalDiagramGeom}) — rebuild each page's actual visual components (arrows, funnels, triangles, ellipses, connectors, custom paths) in 3–4 slide batches instead of a generic card wrapper`,
+      message: `Structural collapse detected across ${n} content slides: reference deck has diverse non-rectangular diagrams (${refDiversity.nonOrthoRefCount}/${refDiversity.refCount} slides, pairwise ref edge sim ${refDiversity.avgPairwiseEdgeSimPct}%), but generated OOXML flattened ${Math.round(rectOnlySlideRatio * 100)}% of slides into plain rect/roundRect/table blocks with ${Math.round(avgBodyGridIoU * 100)}% body-grid uniformity (only ${slidesWithDiagramGeom}/${n} slides use non-chrome connectors/arrows/non-rect/custom geometries; total=${totalDiagramGeom}, excludedMasterChrome=${excludedMasterChromeCount}) — rebuild each page's actual visual components (arrows, funnels, triangles, ellipses, connectors, custom paths) in 3–4 slide batches instead of a generic card wrapper`,
     });
   }
 

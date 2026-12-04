@@ -2261,79 +2261,157 @@ export async function assembleDeck({
     return srcDeck._readText(masterPath).match(/<p:bg\b[\s\S]*?<\/p:bg>/)?.[0] || "";
   };
 
-  // Build sequential slides `slide1.xml .. slideN.xml`
-  slides.forEach((spec, idx) => {
-    const newNo = idx + 1;
-    const fromKey = spec.from || baseKey;
-    const srcSlideNo = Number(spec.slide);
-    if (!Number.isInteger(srcSlideNo) || srcSlideNo < 1) {
-      throw new Error(`assembleDeck slide entry #${newNo} requires a positive integer \`slide\` (got ${spec.slide})`);
+  const applySrgbRecolorMap = (xmlStr, colorMap) => {
+    if (!colorMap || typeof colorMap !== "object") return xmlStr;
+    const entries = Object.entries(colorMap)
+      .map(([fromHex, toHex]) => [
+        String(fromHex || "").replace(/^#/, "").trim().toUpperCase(),
+        String(toHex || "").replace(/^#/, "").trim().toUpperCase(),
+      ])
+      .filter(([a, b]) => /^[0-9A-F]{6}$/.test(a) && /^[0-9A-F]{6}$/.test(b) && a !== b);
+    if (entries.length === 0) return xmlStr;
+    let out = xmlStr;
+    entries.forEach(([fromHex], i) => {
+      out = out.replace(new RegExp(`(<a:srgbClr\\b[^>]*\\bval=")${fromHex}(")`, "gi"), `$1__YM_BCLR_${i}__$2`);
+    });
+    entries.forEach(([, toHex], i) => {
+      out = out.replace(new RegExp(`__YM_BCLR_${i}__`, "g"), toHex);
+    });
+    return out;
+  };
+
+  /**
+   * Phase-2 Shell-Body Graft (`bodyFrom`):
+   * Transplants interior elements from an already-verified Phase-1 master slide onto a
+   * user-provided `.pptx` template slide (shell), stripping optional dummy shell placeholders
+   * and optional foreign chrome outside `[bodyTop, bodyBottom]`, remapping all media/chart
+   * relationships and OOXML shape IDs collision-free, while keeping every grafted `slot:*`
+   * name, coordinate, and rotation 1:1 intact for `auditMasterSlotIntegrity`.
+   */
+  const graftBodyIntoShell = ({ shellXml, shellRels, bodyFrom, newNo }) => {
+    const bFromKey = bodyFrom.from;
+    const bSlideNo = Number(bodyFrom.slide);
+    if (!bFromKey || !Number.isInteger(bSlideNo) || bSlideNo < 1) {
+      throw new Error(`assembleDeck slide #${newNo} bodyFrom requires \`{ from, slide }\``);
+    }
+    const bDeck = loadedSources.get(bFromKey);
+    if (!bDeck) throw new Error(`assembleDeck bodyFrom: unknown source key "${bFromKey}"`);
+    const bSlide = bDeck._slides[bSlideNo - 1];
+    if (!bSlide) {
+      throw new Error(`assembleDeck bodyFrom: source "${bFromKey}" has no slide ${bSlideNo}`);
     }
 
-    if (fromKey === baseKey) {
-      const snap = baseSlideSnapshots.get(srcSlideNo);
-      if (!snap) {
-        throw new Error(`assembleDeck: base source "${baseKey}" has no slide ${srcSlideNo}`);
-      }
-      baseDeck._writeText(`ppt/slides/slide${newNo}.xml`, snap.xml);
-      baseDeck._writeText(`ppt/slides/_rels/slide${newNo}.xml.rels`, serializeRelsMap(snap.rels));
-      return;
-    }
-
-    const srcDeck = loadedSources.get(fromKey);
-    if (!srcDeck) {
-      throw new Error(`assembleDeck: unknown source key "${fromKey}"`);
-    }
-    const srcSlide = srcDeck._slides[srcSlideNo - 1];
-    if (!srcSlide) {
-      throw new Error(`assembleDeck: source "${fromKey}" has no slide ${srcSlideNo} (has ${srcDeck._slides.length})`);
-    }
-
-    // Aspect-ratio guard & automatic same-aspect canvas scaling (e.g. legacy 10x5.625in -> 13.333x7.5in)
     const baseCx = baseDeck.slideSize.cxEmu;
     const baseCy = baseDeck.slideSize.cyEmu;
-    const srcCx = srcDeck.slideSize.cxEmu;
-    const srcCy = srcDeck.slideSize.cyEmu;
+    const bCx = bDeck.slideSize.cxEmu;
+    const bCy = bDeck.slideSize.cyEmu;
     const baseAspect = baseCx / Math.max(1, baseCy);
-    const srcAspect = srcCx / Math.max(1, srcCy);
-    if (Math.abs(srcAspect - baseAspect) / baseAspect > 0.03) {
+    const bAspect = bCx / Math.max(1, bCy);
+    if (Math.abs(bAspect - baseAspect) / baseAspect > 0.03) {
       throw new Error(
-        `assembleDeck: incompatible slide aspect ratio between base (${baseDeck.slideSize.width}x${baseDeck.slideSize.height}, ${baseAspect.toFixed(2)}:1) and source "${fromKey}" (${srcDeck.slideSize.width}x${srcDeck.slideSize.height}, ${srcAspect.toFixed(2)}:1)`
+        `assembleDeck bodyFrom: incompatible aspect ratio between base (${baseAspect.toFixed(2)}:1) and "${bFromKey}" (${bAspect.toFixed(2)}:1)`
       );
     }
 
-    let slideXml = srcSlide._xml;
-    const inheritedBg = extractInheritedBgXml(srcDeck, srcSlide);
-    if (inheritedBg && !/<p:bg\b/.test(slideXml)) {
-      slideXml = slideXml.replace(/<p:cSld\b([^>]*)>/, `<p:cSld$1>${inheritedBg}`);
-    }
-    if (Math.abs(srcCx - baseCx) / baseCx > 0.01 || Math.abs(srcCy - baseCy) / baseCy > 0.01) {
-      slideXml = scaleSlideXmlCoordinates(slideXml, baseCx / srcCx, baseCy / srcCy);
-    }
-    // Materialize foreign theme `<a:schemeClr>` into concrete `<a:srgbClr>` so cross-theme merges never shift colors
-    const foreignColorMap = extractThemeColorMap(srcDeck, srcSlide);
-    if (foreignColorMap) {
-      slideXml = resolveForeignSchemeColors(slideXml, foreignColorMap);
+    // 1) Optionally strip named dummy placeholders from the template shell
+    let nextShellXml = shellXml;
+    const stripSet = new Set(Array.isArray(bodyFrom.stripShellNames) ? bodyFrom.stripShellNames : []);
+    if (stripSet.size > 0) {
+      const shellSpTrees = findTopLevelTagBlocks(nextShellXml, ["p:spTree"]);
+      if (shellSpTrees.length > 0) {
+        const spTree = shellSpTrees[0];
+        const { header, body, footer } = extractInnerSpTreeContent(spTree.xml, "p:spTree");
+        const shellBlocks = findTopLevelTagBlocks(body, ["p:sp", "p:pic", "p:graphicFrame", "p:cxnSp", "p:grpSp"]);
+        const keptShellBlocks = shellBlocks.filter((blk) => {
+          const cNvPr = blk.xml.match(/<p:cNvPr\b[^>]*>/)?.[0] || "";
+          const nm = getAttr(cNvPr, "name") || "";
+          return !stripSet.has(nm);
+        });
+        const rebuiltSpTree = `${header}${keptShellBlocks.map((b) => b.xml).join("")}${footer}`;
+        nextShellXml = nextShellXml.slice(0, spTree.start) + rebuiltSpTree + nextShellXml.slice(spTree.end);
+      }
     }
 
-    const remappedRels = [];
-    let hasLayoutRel = false;
-    for (const r of srcSlide._rels) {
+    // 2) Prepare normalized body source XML (scale to base canvas + materialize scheme colors + optional body-only recolor)
+    let bXml = bSlide._xml;
+    if (Math.abs(bCx - baseCx) / baseCx > 0.01 || Math.abs(bCy - baseCy) / baseCy > 0.01) {
+      bXml = scaleSlideXmlCoordinates(bXml, baseCx / bCx, baseCy / bCy);
+    }
+    const bThemeColors = extractThemeColorMap(bDeck, bSlide);
+    if (bThemeColors) {
+      bXml = resolveForeignSchemeColors(bXml, bThemeColors);
+    }
+    if (bodyFrom.recolor) {
+      bXml = applySrgbRecolorMap(bXml, bodyFrom.recolor);
+    }
+
+    const bSpTrees = findTopLevelTagBlocks(bXml, ["p:spTree"]);
+    if (bSpTrees.length === 0) return { xml: nextShellXml, rels: shellRels };
+    const { body: bTreeBody } = extractInnerSpTreeContent(bSpTrees[0].xml, "p:spTree");
+    const bBlocks = findTopLevelTagBlocks(bTreeBody, ["p:sp", "p:pic", "p:graphicFrame", "p:cxnSp", "p:grpSp"]);
+
+    const excludeSet = new Set(Array.isArray(bodyFrom.excludeNames) ? bodyFrom.excludeNames : []);
+    const hasTopFilter = typeof bodyFrom.bodyTop === "number" && Number.isFinite(bodyFrom.bodyTop);
+    const hasBotFilter = typeof bodyFrom.bodyBottom === "number" && Number.isFinite(bodyFrom.bodyBottom);
+    const keptBodyBlocks = [];
+    for (const blk of bBlocks) {
+      const cNvPr = blk.xml.match(/<p:cNvPr\b[^>]*>/)?.[0] || "";
+      const nm = getAttr(cNvPr, "name") || "";
+      if (excludeSet.has(nm) || /^decor:(?:chrome|header|footer|logo|bg_chrome)(?:[:_-]|$)/i.test(nm)) {
+        continue;
+      }
+      if (hasTopFilter || hasBotFilter) {
+        const box = parseXfrmEmu(blk.xml);
+        if (box) {
+          const cyPx = emuToPx(box.y + box.cy * 0.5);
+          if (hasTopFilter && cyPx < bodyFrom.bodyTop) continue;
+          if (hasBotFilter && cyPx > bodyFrom.bodyBottom) continue;
+        }
+      }
+      keptBodyBlocks.push(blk.xml);
+    }
+    if (keptBodyBlocks.length === 0) return { xml: nextShellXml, rels: shellRels };
+
+    let graftedXml = keptBodyBlocks.join("");
+
+    // 3) Find max existing shape id & rel id on shell so grafted shapes & rels never collide
+    let maxShapeId = 1;
+    for (const m of nextShellXml.matchAll(/<p:cNvPr\b[^>]*\bid="(\d+)"/g)) {
+      maxShapeId = Math.max(maxShapeId, Number.parseInt(m[1], 10) || 1);
+    }
+    graftedXml = graftedXml.replace(/(<p:cNvPr\b[^>]*\bid=")(\d+)(")/g, (_, pre, _oldId, post) => {
+      maxShapeId += 1;
+      return `${pre}${maxShapeId}${post}`;
+    });
+
+    const nextRels = shellRels.map((r) => ({ ...r }));
+    let maxRelId = 0;
+    for (const r of nextRels) {
+      const m = String(r.id || "").match(/^rId(\d+)$/);
+      if (m) maxRelId = Math.max(maxRelId, Number.parseInt(m[1], 10));
+    }
+
+    // Collect only relationship IDs actually referenced inside the grafted body blocks
+    const referencedRids = new Set();
+    for (const rm of graftedXml.matchAll(/\br:(?:embed|id|link)="(rId\d+)"/g)) {
+      referencedRids.add(rm[1]);
+    }
+    const bRelById = new Map(bSlide._rels.map((r) => [r.id, r]));
+    const ridRemap = [];
+    for (const oldRid of referencedRids) {
+      const r = bRelById.get(oldRid);
+      if (!r) continue;
       const type = String(r.type || "");
-      if (type.endsWith("/notesSlide") || type.endsWith("/comments")) continue;
-      if (type.endsWith("/slideLayout")) {
-        remappedRels.push({ ...r, target: defaultLayoutTarget });
-        hasLayoutRel = true;
-        continue;
-      }
+      if (type.endsWith("/slideLayout") || type.endsWith("/notesSlide") || type.endsWith("/comments")) continue;
+      const newRid = `rId${++maxRelId}`;
       if (r.targetMode === "External") {
-        remappedRels.push({ ...r });
+        nextRels.push({ ...r, id: newRid });
+        ridRemap.push([oldRid, newRid]);
         continue;
       }
-
-      const resolvedPart = resolvePosixPart(srcSlide.partPath, r.target);
+      const resolvedPart = resolvePosixPart(bSlide.partPath, r.target);
       if (type.endsWith("/image") || type.endsWith("/media") || type.endsWith("/audio") || type.endsWith("/video")) {
-        const mediaBuf = srcDeck._files.get(resolvedPart);
+        const mediaBuf = bDeck._files.get(resolvedPart);
         if (!mediaBuf) continue;
         const ext = path.posix.extname(resolvedPart).replace(/^\./, "").toLowerCase() || "png";
         const sha = `${ext}:${createHash("sha256").update(mediaBuf).digest("hex")}`;
@@ -2346,42 +2424,179 @@ export async function assembleDeck({
           });
           importedMediaBySha.set(sha, newMediaFile);
         }
-        remappedRels.push({ ...r, target: `../media/${newMediaFile}` });
-        continue;
-      }
-
-      if (type.endsWith("/chart")) {
-        const newChartTarget = importForeignChart(srcDeck, resolvedPart);
+        nextRels.push({ ...r, id: newRid, target: `../media/${newMediaFile}` });
+        ridRemap.push([oldRid, newRid]);
+      } else if (type.endsWith("/chart")) {
+        const newChartTarget = importForeignChart(bDeck, resolvedPart);
         if (newChartTarget) {
-          remappedRels.push({ ...r, target: newChartTarget });
+          nextRels.push({ ...r, id: newRid, target: newChartTarget });
+          ridRemap.push([oldRid, newRid]);
         }
-        continue;
-      }
-
-      // Copy any other referenced internal binary/xml part cleanly to prevent dangling rels
-      const otherBuf = srcDeck._files.get(resolvedPart);
-      if (otherBuf) {
-        const ext = path.posix.extname(resolvedPart).replace(/^\./, "").toLowerCase() || "xml";
-        const dirName = path.posix.dirname(resolvedPart);
-        const auxName = `ym_asm_${newNo}_${foreignPartSeq++}.${ext}`;
-        const newPart = path.posix.join(dirName, auxName);
-        baseDeck._files.set(newPart, Buffer.from(otherBuf));
-        const relTarget = path.posix.relative("ppt/slides", newPart);
-        remappedRels.push({ ...r, target: relTarget });
+      } else {
+        const otherBuf = bDeck._files.get(resolvedPart);
+        if (otherBuf) {
+          const ext = path.posix.extname(resolvedPart).replace(/^\./, "").toLowerCase() || "xml";
+          const dirName = path.posix.dirname(resolvedPart);
+          const auxName = `ym_asm_b_${newNo}_${foreignPartSeq++}.${ext}`;
+          const newPart = path.posix.join(dirName, auxName);
+          baseDeck._files.set(newPart, Buffer.from(otherBuf));
+          nextRels.push({ ...r, id: newRid, target: path.posix.relative("ppt/slides", newPart) });
+          ridRemap.push([oldRid, newRid]);
+        }
       }
     }
 
-    if (!hasLayoutRel) {
-      let maxR = 0;
-      for (const rr of remappedRels) {
-        const mm = String(rr.id || "").match(/^rId(\d+)$/);
-        if (mm) maxR = Math.max(maxR, Number.parseInt(mm[1], 10));
+    // Two-pass sentinel rId replacement avoids `rId2 -> rId5` colliding with `rId5 -> rId8`
+    ridRemap.forEach(([oldRid], i) => {
+      graftedXml = graftedXml.replace(
+        new RegExp(`(\\br:(?:embed|id|link)=")${oldRid}(")`, "g"),
+        `$1__YM_BRID_${i}__$2`
+      );
+    });
+    ridRemap.forEach(([, newRid], i) => {
+      graftedXml = graftedXml.replace(new RegExp(`__YM_BRID_${i}__`, "g"), newRid);
+    });
+
+    const closeIdx = nextShellXml.lastIndexOf("</p:spTree>");
+    if (closeIdx >= 0) {
+      nextShellXml = nextShellXml.slice(0, closeIdx) + graftedXml + nextShellXml.slice(closeIdx);
+    }
+    return { xml: nextShellXml, rels: nextRels };
+  };
+
+  // Build sequential slides `slide1.xml .. slideN.xml`
+  slides.forEach((spec, idx) => {
+    const newNo = idx + 1;
+    const fromKey = spec.from || baseKey;
+    const srcSlideNo = Number(spec.slide);
+    if (!Number.isInteger(srcSlideNo) || srcSlideNo < 1) {
+      throw new Error(`assembleDeck slide entry #${newNo} requires a positive integer \`slide\` (got ${spec.slide})`);
+    }
+
+    let slideXml = "";
+    let remappedRels = [];
+
+    if (fromKey === baseKey) {
+      const snap = baseSlideSnapshots.get(srcSlideNo);
+      if (!snap) {
+        throw new Error(`assembleDeck: base source "${baseKey}" has no slide ${srcSlideNo}`);
       }
-      remappedRels.push({
-        id: `rId${maxR + 1}`,
-        type: `${NS_R}/slideLayout`,
-        target: defaultLayoutTarget,
+      slideXml = snap.xml;
+      remappedRels = snap.rels.map((r) => ({ ...r }));
+    } else {
+      const srcDeck = loadedSources.get(fromKey);
+      if (!srcDeck) {
+        throw new Error(`assembleDeck: unknown source key "${fromKey}"`);
+      }
+      const srcSlide = srcDeck._slides[srcSlideNo - 1];
+      if (!srcSlide) {
+        throw new Error(`assembleDeck: source "${fromKey}" has no slide ${srcSlideNo} (has ${srcDeck._slides.length})`);
+      }
+
+      // Aspect-ratio guard & automatic same-aspect canvas scaling (e.g. legacy 10x5.625in -> 13.333x7.5in)
+      const baseCx = baseDeck.slideSize.cxEmu;
+      const baseCy = baseDeck.slideSize.cyEmu;
+      const srcCx = srcDeck.slideSize.cxEmu;
+      const srcCy = srcDeck.slideSize.cyEmu;
+      const baseAspect = baseCx / Math.max(1, baseCy);
+      const srcAspect = srcCx / Math.max(1, srcCy);
+      if (Math.abs(srcAspect - baseAspect) / baseAspect > 0.03) {
+        throw new Error(
+          `assembleDeck: incompatible slide aspect ratio between base (${baseDeck.slideSize.width}x${baseDeck.slideSize.height}, ${baseAspect.toFixed(2)}:1) and source "${fromKey}" (${srcDeck.slideSize.width}x${srcDeck.slideSize.height}, ${srcAspect.toFixed(2)}:1)`
+        );
+      }
+
+      slideXml = srcSlide._xml;
+      const inheritedBg = extractInheritedBgXml(srcDeck, srcSlide);
+      if (inheritedBg && !/<p:bg\b/.test(slideXml)) {
+        slideXml = slideXml.replace(/<p:cSld\b([^>]*)>/, `<p:cSld$1>${inheritedBg}`);
+      }
+      if (Math.abs(srcCx - baseCx) / baseCx > 0.01 || Math.abs(srcCy - baseCy) / baseCy > 0.01) {
+        slideXml = scaleSlideXmlCoordinates(slideXml, baseCx / srcCx, baseCy / srcCy);
+      }
+      // Materialize foreign theme `<a:schemeClr>` into concrete `<a:srgbClr>` so cross-theme merges never shift colors
+      const foreignColorMap = extractThemeColorMap(srcDeck, srcSlide);
+      if (foreignColorMap) {
+        slideXml = resolveForeignSchemeColors(slideXml, foreignColorMap);
+      }
+
+      let hasLayoutRel = false;
+      for (const r of srcSlide._rels) {
+        const type = String(r.type || "");
+        if (type.endsWith("/notesSlide") || type.endsWith("/comments")) continue;
+        if (type.endsWith("/slideLayout")) {
+          remappedRels.push({ ...r, target: defaultLayoutTarget });
+          hasLayoutRel = true;
+          continue;
+        }
+        if (r.targetMode === "External") {
+          remappedRels.push({ ...r });
+          continue;
+        }
+
+        const resolvedPart = resolvePosixPart(srcSlide.partPath, r.target);
+        if (type.endsWith("/image") || type.endsWith("/media") || type.endsWith("/audio") || type.endsWith("/video")) {
+          const mediaBuf = srcDeck._files.get(resolvedPart);
+          if (!mediaBuf) continue;
+          const ext = path.posix.extname(resolvedPart).replace(/^\./, "").toLowerCase() || "png";
+          const sha = `${ext}:${createHash("sha256").update(mediaBuf).digest("hex")}`;
+          let newMediaFile = importedMediaBySha.get(sha);
+          if (!newMediaFile) {
+            newMediaFile = baseDeck._allocatePackageMedia({
+              bytes: mediaBuf,
+              ext: `.${ext}`,
+              contentType: guessMimeFromExt(ext),
+            });
+            importedMediaBySha.set(sha, newMediaFile);
+          }
+          remappedRels.push({ ...r, target: `../media/${newMediaFile}` });
+          continue;
+        }
+
+        if (type.endsWith("/chart")) {
+          const newChartTarget = importForeignChart(srcDeck, resolvedPart);
+          if (newChartTarget) {
+            remappedRels.push({ ...r, target: newChartTarget });
+          }
+          continue;
+        }
+
+        // Copy any other referenced internal binary/xml part cleanly to prevent dangling rels
+        const otherBuf = srcDeck._files.get(resolvedPart);
+        if (otherBuf) {
+          const ext = path.posix.extname(resolvedPart).replace(/^\./, "").toLowerCase() || "xml";
+          const dirName = path.posix.dirname(resolvedPart);
+          const auxName = `ym_asm_${newNo}_${foreignPartSeq++}.${ext}`;
+          const newPart = path.posix.join(dirName, auxName);
+          baseDeck._files.set(newPart, Buffer.from(otherBuf));
+          const relTarget = path.posix.relative("ppt/slides", newPart);
+          remappedRels.push({ ...r, target: relTarget });
+        }
+      }
+
+      if (!hasLayoutRel) {
+        let maxR = 0;
+        for (const rr of remappedRels) {
+          const mm = String(rr.id || "").match(/^rId(\d+)$/);
+          if (mm) maxR = Math.max(maxR, Number.parseInt(mm[1], 10));
+        }
+        remappedRels.push({
+          id: `rId${maxR + 1}`,
+          type: `${NS_R}/slideLayout`,
+          target: defaultLayoutTarget,
+        });
+      }
+    }
+
+    if (spec.bodyFrom) {
+      const grafted = graftBodyIntoShell({
+        shellXml: slideXml,
+        shellRels: remappedRels,
+        bodyFrom: spec.bodyFrom,
+        newNo,
       });
+      slideXml = grafted.xml;
+      remappedRels = grafted.rels;
     }
 
     baseDeck._writeText(`ppt/slides/slide${newNo}.xml`, slideXml);
