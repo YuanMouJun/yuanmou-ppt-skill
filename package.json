@@ -1,7 +1,7 @@
 {
   "name": "@yuanmou/pptx-kit",
-  "version": "0.7.1",
-  "latestHighlights": "Diagram fidelity & mixed-PDF compiler upgrade: hollow dashed-frame recovery, png_heavy_diagram mixed_split scaffolding, compact pill default insets, exact non-rect collision, 4-guardrail template_collapse_detected & two-stage anti-bypass gate | 升级版式保真与混合 PDF 编译引擎：虚线空心框还原、伪矢量 PNG 叠层自动分流合流、紧凑胶囊智能边距、非矩形精确几何碰撞、无渲染器也生效的 4 护栏反压扁与两阶段防跳步硬门禁",
+  "version": "0.7.2",
+  "latestHighlights": "Slim English SKILL.md (36KB->19.7KB) with cross-lingual.md progressive disclosure, Phase-2 assembleDeck bodyFrom template-shell+recolor grafting, master-chrome deduplication in auditStructuralCollapse, multi-textbox card exemption, rebuild_grids 1280x720 rulers, verify-master lowestPages & Selection Engine 2.1 3D orthogonal cascade | 极简瘦身英文 SKILL.md（36KB→19.7KB）抽离跨语言文档、新增 Phase 2 assembleDeck bodyFrom 母版套壳换色嫁接、修复反压扁门禁母版底纹去重与多子文本卡片放行、补齐 1280×720 标尺网格与 verify-master 最差页清单并合入 Selection Engine 2.1 三维正交选版",
   "description": "Agency-grade Editable PPTX Generator, 1:1 Screenshot/PDF Layout Compiler & Cross-Lingual ZH↔EN Deck Engine for Marketing Campaigns (IMC), Brand Strategy, Product Launches, and Executive Pitch Decks — 13,000+ commercial layouts, live .xlsx Excel charts, lossless .pptx surgery, zero npm dependencies",
   "keywords": [
     "ppt-generator",

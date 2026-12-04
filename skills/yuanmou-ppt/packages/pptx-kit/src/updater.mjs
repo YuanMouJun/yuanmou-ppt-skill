@@ -7,7 +7,7 @@ import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { atomicReplaceFile, defaultCacheRoot } from "./providers/base-provider.mjs";
 
-export const KIT_VERSION = "0.7.1";
+export const KIT_VERSION = "0.7.2";
 export const GITHUB_REPO = "YuanMouJun/yuanmou-ppt-skill";
 
 // Flipped to `true` automatically by `pack_workbuddy_marketplace.mjs` so platform-hosted packages
