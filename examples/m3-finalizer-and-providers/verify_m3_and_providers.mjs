@@ -2185,7 +2185,7 @@ async function testRedBlueHardeningV060() {
     {
       const envCheck = spawnSync(process.execPath, [deckCliPath, "check-env", "--no-update-check"], { encoding: "utf8" });
       const envJson = envCheck.status === 0 ? JSON.parse(envCheck.stdout) : null;
-      if (envJson?.mode === "full-visual" && envJson?.toolchain?.hasPillow) {
+      if ((envJson?.mode === "full-visual" || envJson?.mode === "ooxml-preview") && envJson?.toolchain?.hasPillow) {
         const dDir = path.join(tmpDir, "dummy_photo_gate");
         const dRefs = path.join(dDir, "refs");
         await fs.mkdir(dRefs, { recursive: true });
@@ -4608,6 +4608,452 @@ async function testV080ZeroLibreOfficeAndUnifiedSceneUpgrades() {
   }
 }
 
+async function testV090NativeRendererAndDefaultEngine() {
+  console.log("[17/17] Testing v0.9.0 Default Zero-LibreOffice Native OOXML Renderer (M1-M5 + Option A)...");
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "ym-v090-native-"));
+  const deckCliPath = path.join(REPO_ROOT, "skills", "yuanmou-ppt", "scripts", "deck_cli.mjs");
+  const visionKernelPath = path.join(REPO_ROOT, "skills", "yuanmou-ppt", "scripts", "vision_kernel.py");
+  const ooxmlRendererPath = path.join(REPO_ROOT, "skills", "yuanmou-ppt", "scripts", "ooxml_renderer.py");
+
+  try {
+    // M1: Modular sibling layout inside scripts/ (<=2 levels deep for marketplace flat packaging)
+    const [vkSrc, rrSrc] = await Promise.all([
+      fs.readFile(visionKernelPath, "utf8"),
+      fs.readFile(ooxmlRendererPath, "utf8"),
+    ]);
+    assert.ok(vkSrc.includes("from ooxml_renderer import render_ooxml_preview"), "vision_kernel.py must delegate to ooxml_renderer.py");
+    assert.ok(vkSrc.split("\n").length < 2000, "vision_kernel.py must remain modular (<2000 lines)");
+    assert.ok(rrSrc.includes("def render_emf_bytes("), "ooxml_renderer.py must expose render_emf_bytes");
+
+    // Option A: Default check-env selects ooxml-preview with missingRenderDeps: [] whenever Pillow exists
+    const cleanEnv = { ...process.env };
+    delete cleanEnv.YUANMOU_FORCE_PREVIEW_ENGINE;
+    const envCheck = spawnSync(process.execPath, [deckCliPath, "check-env", "--no-update-check"], {
+      env: cleanEnv,
+      encoding: "utf8",
+    });
+    assert.equal(envCheck.status, 0, `check-env failed: ${envCheck.stderr}`);
+    const envJson = JSON.parse(envCheck.stdout);
+    assert.equal(typeof envJson.libreofficeAvailable, "boolean");
+
+    if (envJson?.toolchain?.python3 && envJson?.toolchain?.hasPillow) {
+      assert.equal(envJson.previewEngine, "ooxml-preview", "Option A: default engine must be ooxml-preview when Pillow exists");
+      assert.equal(envJson.mode, "ooxml-preview");
+      assert.deepEqual(envJson.missingRenderDeps, [], "Option A: missingRenderDeps must be empty when ooxml-preview is ready");
+      assert.equal(envJson.installHint, null);
+
+      // Helper: build a genuine GDI EMF binary with NEGATIVE bounds (-200.. -100, 100..200),
+      // 3:1 Window/Viewport scaling, and opposite-winding square-with-hollow-center in #FF2442!
+      const buildHollowRedSquareEmf = () => {
+        const recs = [];
+        const addRec = (type, payloadBuf) => {
+          const rsize = 8 + payloadBuf.length;
+          const b = Buffer.alloc(rsize);
+          b.writeUInt32LE(type, 0);
+          b.writeUInt32LE(rsize, 4);
+          payloadBuf.copy(b, 8);
+          recs.push(b);
+        };
+        // Header placeholder (88 bytes)
+        const hdr = Buffer.alloc(88);
+        hdr.writeUInt32LE(1, 0); // EMR_HEADER
+        hdr.writeUInt32LE(88, 4);
+        hdr.writeInt32LE(-200, 8);  // rclBounds.left (negative X!)
+        hdr.writeInt32LE(100, 12);  // rclBounds.top
+        hdr.writeInt32LE(-100, 16); // rclBounds.right
+        hdr.writeInt32LE(200, 20);  // rclBounds.bottom
+        hdr.writeUInt32LE(0x464d4520, 40); // " EMF"
+        hdr.writeUInt32LE(0x00010000, 44);
+        recs.push(hdr);
+
+        const twoI32 = (a, b) => { const buf = Buffer.alloc(8); buf.writeInt32LE(a, 0); buf.writeInt32LE(b, 4); return buf; };
+        addRec(9, twoI32(300, 300));  // SETWINDOWEXTEX
+        addRec(11, twoI32(100, 100)); // SETVIEWPORTEXTEX
+        // SETPOLYFILLMODE = WINDING (2)
+        const pfm = Buffer.alloc(4); pfm.writeUInt32LE(2, 0); addRec(19, pfm);
+        // CREATEBRUSHINDIRECT ih=1, style=0 (solid), COLORREF #FF2442 -> 0x004224FF
+        const br = Buffer.alloc(16); br.writeUInt32LE(1, 0); br.writeUInt32LE(0, 4); br.writeUInt32LE(0x004224ff, 8); addRec(39, br);
+        const sel = Buffer.alloc(4); sel.writeUInt32LE(1, 0); addRec(37, sel); // SELECTOBJECT 1
+        addRec(59, Buffer.alloc(0)); // BEGINPATH
+        // Outer square (CW in logical coords = 3x device coords: -600..-300, 300..600)
+        addRec(27, twoI32(-600, 300)); // MOVETOEX
+        const polyLine16 = (pts) => {
+          const buf = Buffer.alloc(20 + pts.length * 4);
+          buf.writeUInt32LE(pts.length, 16);
+          pts.forEach(([px, py], i) => { buf.writeInt16LE(px, 20 + i * 4); buf.writeInt16LE(py, 22 + i * 4); });
+          return buf;
+        };
+        addRec(89, polyLine16([[-300, 300], [-300, 600], [-600, 600], [-600, 300]])); // POLYLINETO16
+        addRec(61, Buffer.alloc(0)); // CLOSEFIGURE
+        // Inner counter hole (CCW opposite winding: -510..-390, 390..510)
+        addRec(27, twoI32(-510, 390));
+        addRec(89, polyLine16([[-510, 510], [-390, 510], [-390, 390], [-510, 390]]));
+        addRec(61, Buffer.alloc(0)); // CLOSEFIGURE
+        addRec(60, Buffer.alloc(0)); // ENDPATH
+        addRec(62, Buffer.alloc(16)); // FILLPATH
+        addRec(14, Buffer.alloc(12)); // EMR_EOF
+
+        const out = Buffer.concat(recs);
+        out.writeUInt32LE(out.length, 48); // nBytes
+        out.writeUInt32LE(recs.length, 52); // nRecords
+        return out;
+      };
+
+      const emfBuf = buildHollowRedSquareEmf();
+      // Solid green PNG for OLE snapshot & solid blue PNG for bordered/shadowed/translucent <p:pic>
+      const mkSolidPng = (w, h, r, g, b) => {
+        const rgba = new Uint8Array(w * h * 4);
+        for (let i = 0; i < w * h; i++) { rgba[i * 4] = r; rgba[i * 4 + 1] = g; rgba[i * 4 + 2] = b; rgba[i * 4 + 3] = 255; }
+        return encodeRgbaPng(w, h, rgba);
+      };
+      const olePng = mkSolidPng(120, 80, 22, 163, 74);
+      const picPng = mkSolidPng(160, 100, 37, 99, 235);
+      const EMU = 9525;
+
+      const chartComboXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+  <c:spPr><a:solidFill><a:srgbClr val="FFFFFF"/></a:solidFill></c:spPr>
+  <c:chart><c:plotArea>
+    <c:barChart><c:barDir val="col"/><c:grouping val="clustered"/>
+      <c:ser><c:idx val="0"/><c:order val="0"/><c:tx><c:v>Rev</c:v></c:tx>
+        <c:spPr><a:solidFill><a:srgbClr val="FF2442"/></a:solidFill></c:spPr>
+        <c:cat><c:strRef><c:strCache><c:ptCount val="3"/><c:pt idx="0"><c:v>A</c:v></c:pt><c:pt idx="1"><c:v>B</c:v></c:pt><c:pt idx="2"><c:v>C</c:v></c:pt></c:strCache></c:strRef></c:cat>
+        <c:val><c:numRef><c:numCache><c:ptCount val="3"/><c:pt idx="0"><c:v>80</c:v></c:pt><c:pt idx="1"><c:v>100</c:v></c:pt><c:pt idx="2"><c:v>90</c:v></c:pt></c:numCache></c:numRef></c:val>
+      </c:ser>
+    </c:barChart>
+    <c:lineChart>
+      <c:ser><c:idx val="1"/><c:order val="1"/><c:tx><c:v>CTR</c:v></c:tx>
+        <c:spPr><a:ln w="25400"><a:solidFill><a:srgbClr val="1D4ED8"/></a:solidFill></a:ln></c:spPr>
+        <c:val><c:numRef><c:numCache><c:ptCount val="3"/><c:pt idx="0"><c:v>5</c:v></c:pt><c:pt idx="1"><c:v>9</c:v></c:pt><c:pt idx="2"><c:v>12</c:v></c:pt></c:numCache></c:numRef></c:val>
+      </c:ser>
+    </c:lineChart>
+  </c:plotArea><c:legend><c:legendPos val="b"/></c:legend></c:chart>
+</c:chartSpace>`;
+
+      const chartHBarXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+  <c:chart><c:plotArea><c:barChart><c:barDir val="bar"/><c:grouping val="stacked"/>
+    <c:ser><c:idx val="0"/><c:order val="0"/><c:tx><c:v>S1</c:v></c:tx><c:spPr><a:solidFill><a:srgbClr val="FF2442"/></a:solidFill></c:spPr>
+      <c:cat><c:strRef><c:strCache><c:ptCount val="2"/><c:pt idx="0"><c:v>X</c:v></c:pt><c:pt idx="1"><c:v>Y</c:v></c:pt></c:strCache></c:strRef></c:cat>
+      <c:val><c:numRef><c:numCache><c:ptCount val="2"/><c:pt idx="0"><c:v>60</c:v></c:pt><c:pt idx="1"><c:v>80</c:v></c:pt></c:numCache></c:numRef></c:val>
+    </c:ser>
+    <c:ser><c:idx val="1"/><c:order val="1"/><c:tx><c:v>S2</c:v></c:tx><c:spPr><a:solidFill><a:srgbClr val="0F172A"/></a:solidFill></c:spPr>
+      <c:val><c:numRef><c:numCache><c:ptCount val="2"/><c:pt idx="0"><c:v>40</c:v></c:pt><c:pt idx="1"><c:v>20</c:v></c:pt></c:numCache></c:numRef></c:val>
+    </c:ser>
+  </c:barChart></c:plotArea><c:legend><c:legendPos val="t"/></c:legend></c:chart>
+</c:chartSpace>`;
+
+      const chartPieXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+  <c:chart><c:plotArea><c:doughnutChart>
+    <c:ser><c:idx val="0"/><c:order val="0"/>
+      <c:dPt><c:idx val="0"/><c:spPr><a:solidFill><a:srgbClr val="FF2442"/></a:solidFill></c:spPr></c:dPt>
+      <c:dLbls><c:showPercent val="1"/></c:dLbls>
+      <c:cat><c:strRef><c:strCache><c:ptCount val="2"/><c:pt idx="0"><c:v>Core</c:v></c:pt><c:pt idx="1"><c:v>Rest</c:v></c:pt></c:strCache></c:strRef></c:cat>
+      <c:val><c:numRef><c:numCache><c:ptCount val="2"/><c:pt idx="0"><c:v>70</c:v></c:pt><c:pt idx="1"><c:v>30</c:v></c:pt></c:numCache></c:numRef></c:val>
+    </c:ser>
+  </c:doughnutChart></c:plotArea><c:legend><c:legendPos val="r"/></c:legend></c:chart>
+</c:chartSpace>`;
+
+      const masterXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sldMaster xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+  <p:cSld>
+    <p:bg><p:bgPr><a:solidFill><a:srgbClr val="FFFFFF"/></a:solidFill></p:bgPr></p:bg>
+    <p:spTree>
+      <p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/>
+      <p:sp><p:nvSpPr><p:cNvPr id="2" name="MasterNavyBar"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>
+        <p:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="${1280 * EMU}" cy="${56 * EMU}"/></a:xfrm><a:prstGeom prst="rect"/><a:solidFill><a:srgbClr val="0F172A"/></a:solidFill></p:spPr>
+      </p:sp>
+      <p:sp><p:nvSpPr><p:cNvPr id="3" name="MasterGhostPh"/><p:cNvSpPr/><p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr>
+        <p:spPr><a:xfrm><a:off x="${40 * EMU}" y="${620 * EMU}"/><a:ext cx="${300 * EMU}" cy="${60 * EMU}"/></a:xfrm><a:prstGeom prst="rect"/><a:solidFill><a:srgbClr val="EF4444"/></a:solidFill></p:spPr>
+        <p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>GHOST</a:t></a:r></a:p></p:txBody>
+      </p:sp>
+    </p:spTree>
+  </p:cSld>
+</p:sldMaster>`;
+
+      const layoutXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sldLayout xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+  <p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/></p:spTree></p:cSld>
+</p:sldLayout>`;
+
+      const slide1Xml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"
+       xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+       xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+       xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart"
+       xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006">
+  <p:cSld><p:spTree>
+    <p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/>
+    <!-- M2 EMF hollow red square at (40, 80, 120, 120) -->
+    <p:pic><p:nvPicPr><p:cNvPr id="10" name="EmfLogo"/><p:cNvPicPr/><p:nvPr/></p:nvPicPr>
+      <p:blipFill><a:blip r:embed="rId2"/><a:stretch><a:fillRect/></a:stretch></p:blipFill>
+      <p:spPr><a:xfrm><a:off x="${40 * EMU}" y="${80 * EMU}"/><a:ext cx="${120 * EMU}" cy="${120 * EMU}"/></a:xfrm><a:prstGeom prst="rect"/></p:spPr>
+    </p:pic>
+    <!-- M2 <mc:AlternateContent><p:oleObj><p:pic> green snapshot at (200, 80, 120, 80) -->
+    <mc:AlternateContent><mc:Choice Requires="v">
+      <p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id="11" name="OleObj"/><p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr>
+        <p:xfrm><a:off x="${200 * EMU}" y="${80 * EMU}"/><a:ext cx="${120 * EMU}" cy="${80 * EMU}"/></p:xfrm>
+        <a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/presentationml/2006/ole"><p:oleObj><p:pic>
+          <p:nvPicPr><p:cNvPr id="12" name="OleSnap"/><p:cNvPicPr/><p:nvPr/></p:nvPicPr>
+          <p:blipFill><a:blip r:embed="rId3"/><a:stretch><a:fillRect/></a:stretch></p:blipFill>
+          <p:spPr><a:xfrm><a:off x="${200 * EMU}" y="${80 * EMU}"/><a:ext cx="${120 * EMU}" cy="${80 * EMU}"/></a:xfrm><a:prstGeom prst="rect"/></p:spPr>
+        </p:pic></p:oleObj></a:graphicData></a:graphic>
+      </p:graphicFrame>
+    </mc:Choice><mc:Fallback/></mc:AlternateContent>
+    <!-- M5 Framed + Shadowed + Translucent <p:pic> at (360, 80, 160, 100) -->
+    <p:pic><p:nvPicPr><p:cNvPr id="13" name="FramedPic"/><p:cNvPicPr/><p:nvPr/></p:nvPicPr>
+      <p:blipFill><a:blip r:embed="rId4"><a:alphaModFix amt="60000"/></a:blip><a:stretch><a:fillRect/></a:stretch></p:blipFill>
+      <p:spPr><a:xfrm><a:off x="${360 * EMU}" y="${80 * EMU}"/><a:ext cx="${160 * EMU}" cy="${100 * EMU}"/></a:xfrm><a:prstGeom prst="rect"/>
+        <a:ln w="50800"><a:solidFill><a:srgbClr val="FF2442"/></a:solidFill></a:ln>
+        <a:effectLst><a:outerShdw blurRad="127000" dist="95250" dir="5400000"><a:srgbClr val="0F172A"><a:alpha val="60000"/></a:srgbClr></a:outerShdw></a:effectLst>
+      </p:spPr>
+    </p:pic>
+    <!-- M5 Charts: Combo, Horizontal Stacked, Doughnut -->
+    <p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id="14" name="Combo"/><p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr>
+      <p:xfrm><a:off x="${40 * EMU}" y="${240 * EMU}"/><a:ext cx="${360 * EMU}" cy="${260 * EMU}"/></p:xfrm>
+      <a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/chart"><c:chart r:id="rId5"/></a:graphicData></a:graphic>
+    </p:graphicFrame>
+    <p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id="15" name="HBar"/><p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr>
+      <p:xfrm><a:off x="${430 * EMU}" y="${240 * EMU}"/><a:ext cx="${360 * EMU}" cy="${260 * EMU}"/></p:xfrm>
+      <a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/chart"><c:chart r:id="rId6"/></a:graphicData></a:graphic>
+    </p:graphicFrame>
+    <p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id="16" name="Pie"/><p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr>
+      <p:xfrm><a:off x="${820 * EMU}" y="${240 * EMU}"/><a:ext cx="${360 * EMU}" cy="${260 * EMU}"/></p:xfrm>
+      <a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/chart"><c:chart r:id="rId7"/></a:graphicData></a:graphic>
+    </p:graphicFrame>
+    <!-- M4 normAutofit + vert="eaVert" + rotated 270deg text -->
+    <p:sp><p:nvSpPr><p:cNvPr id="17" name="Autofit"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>
+      <p:spPr><a:xfrm><a:off x="${560 * EMU}" y="${80 * EMU}"/><a:ext cx="${260 * EMU}" cy="${100 * EMU}"/></a:xfrm><a:prstGeom prst="rect"/><a:noFill/></p:spPr>
+      <p:txBody><a:bodyPr><a:normAutofit fontScale="65000"/></a:bodyPr><a:lstStyle/><a:p><a:r><a:rPr sz="2000" b="1"><a:solidFill><a:srgbClr val="0F172A"/></a:solidFill></a:rPr><a:t>AutoFit Test 缩放测试</a:t></a:r></a:p></p:txBody>
+    </p:sp>
+    <p:sp><p:nvSpPr><p:cNvPr id="18" name="VertText"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>
+      <p:spPr><a:xfrm><a:off x="${860 * EMU}" y="${80 * EMU}"/><a:ext cx="${60 * EMU}" cy="${140 * EMU}"/></a:xfrm><a:prstGeom prst="rect"/><a:noFill/></p:spPr>
+      <p:txBody><a:bodyPr vert="eaVert"/><a:lstStyle/><a:p><a:r><a:rPr sz="1400" b="1"><a:solidFill><a:srgbClr val="FF2442"/></a:solidFill></a:rPr><a:t>竖排测试</a:t></a:r></a:p></p:txBody>
+    </p:sp>
+    <p:sp><p:nvSpPr><p:cNvPr id="19" name="RotText"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>
+      <p:spPr><a:xfrm rot="16200000"><a:off x="${960 * EMU}" y="${110 * EMU}"/><a:ext cx="${160 * EMU}" cy="${36 * EMU}"/></a:xfrm><a:prstGeom prst="rect"/><a:noFill/></p:spPr>
+      <p:txBody><a:bodyPr anchor="ctr"/><a:lstStyle/><a:p><a:r><a:rPr sz="1400" b="1"><a:solidFill><a:srgbClr val="0F172A"/></a:solidFill></a:rPr><a:t>ROTATED</a:t></a:r></a:p></p:txBody>
+    </p:sp>
+  </p:spTree></p:cSld>
+</p:sld>`;
+
+      const slide2Xml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sld showMasterSp="0" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+  <p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/></p:spTree></p:cSld>
+</p:sld>`;
+
+      const pptxBuf = buildZipBuffer([
+        {
+          name: "ppt/presentation.xml",
+          data: Buffer.from(`<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <p:sldIdLst><p:sldId id="256" r:id="rId1"/><p:sldId id="257" r:id="rId2"/></p:sldIdLst>
+  <p:sldSz cx="${1280 * EMU}" cy="${720 * EMU}"/>
+</p:presentation>`),
+        },
+        {
+          name: "ppt/_rels/presentation.xml.rels",
+          data: Buffer.from(`<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide1.xml"/>
+  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide2.xml"/>
+</Relationships>`),
+        },
+        { name: "ppt/slideMasters/slideMaster1.xml", data: Buffer.from(masterXml) },
+        { name: "ppt/slideLayouts/slideLayout1.xml", data: Buffer.from(layoutXml) },
+        {
+          name: "ppt/slideLayouts/_rels/slideLayout1.xml.rels",
+          data: Buffer.from(`<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideMaster" Target="../slideMasters/slideMaster1.xml"/>
+</Relationships>`),
+        },
+        { name: "ppt/slides/slide1.xml", data: Buffer.from(slide1Xml) },
+        {
+          name: "ppt/slides/_rels/slide1.xml.rels",
+          data: Buffer.from(`<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="../slideLayouts/slideLayout1.xml"/>
+  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/logo.emf"/>
+  <Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/ole.png"/>
+  <Relationship Id="rId4" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/pic.png"/>
+  <Relationship Id="rId5" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/chart" Target="../charts/chart1.xml"/>
+  <Relationship Id="rId6" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/chart" Target="../charts/chart2.xml"/>
+  <Relationship Id="rId7" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/chart" Target="../charts/chart3.xml"/>
+</Relationships>`),
+        },
+        { name: "ppt/slides/slide2.xml", data: Buffer.from(slide2Xml) },
+        {
+          name: "ppt/slides/_rels/slide2.xml.rels",
+          data: Buffer.from(`<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="../slideLayouts/slideLayout1.xml"/>
+</Relationships>`),
+        },
+        { name: "ppt/media/logo.emf", data: emfBuf },
+        { name: "ppt/media/ole.png", data: olePng },
+        { name: "ppt/media/pic.png", data: picPng },
+        { name: "ppt/charts/chart1.xml", data: Buffer.from(chartComboXml) },
+        { name: "ppt/charts/chart2.xml", data: Buffer.from(chartHBarXml) },
+        { name: "ppt/charts/chart3.xml", data: Buffer.from(chartPieXml) },
+      ]);
+      const testPptx = path.join(tmpDir, "v090_all_features.pptx");
+      await fs.writeFile(testPptx, pptxBuf);
+
+      const renderOut = path.join(tmpDir, "rendered");
+      const rRes = spawnSync(process.execPath, [deckCliPath, "render", "--pptx", testPptx, "--out", renderOut], {
+        env: cleanEnv,
+        encoding: "utf8",
+      });
+      assert.equal(rRes.status, 0, `default render failed:\n${rRes.stderr}\n${rRes.stdout}`);
+      const rJson = JSON.parse(rRes.stdout);
+      assert.equal(rJson.renderer, "ooxml-preview");
+      assert.equal(rJson.pngFiles.length, 2);
+
+      const s1Png = decodePngToRgba(await fs.readFile(rJson.pngFiles[0]));
+      const s2Png = decodePngToRgba(await fs.readFile(rJson.pngFiles[1]));
+      const pxAt = (img, x, y) => {
+        const i = (y * img.width + x) * 4;
+        return [img.rgba[i], img.rgba[i + 1], img.rgba[i + 2]];
+      };
+
+      // M3: Slide 1 renders master dark navy bar at (60, 20); Slide 2 (showMasterSp="0") hides it!
+      const [m1r, m1g, m1b] = pxAt(s1Png, 60, 20);
+      assert.ok(m1r < 40 && m1g < 45 && m1b < 65, `M3: Slide 1 must inherit slideMaster navy bar (got rgb=${m1r},${m1g},${m1b})`);
+      const [m2r, m2g, m2b] = pxAt(s2Png, 60, 20);
+      assert.ok(m2r > 235 && m2g > 235 && m2b > 235, `M3: Slide 2 showMasterSp="0" must suppress master bar (got rgb=${m2r},${m2g},${m2b})`);
+      // M3: Master <p:ph> ghost prompt at (120, 650) must NOT render red!
+      const [ghr, ghg, ghb] = pxAt(s1Png, 120, 650);
+      assert.ok(ghr > 235 && ghg > 235 && ghb > 235, `M3: Master <p:ph> prompt must be skipped (got rgb=${ghr},${ghg},${ghb})`);
+
+      // M2: EMF hollow red square at (40..160, 80..200) -> outer rim (52, 92) is red, inner center (100, 140) is cut out white!
+      const [er, eg, eb] = pxAt(s1Png, 52, 92);
+      assert.ok(er > 210 && eg < 70 && eb < 90, `M2: EMF outer square must render #FF2442 red (got rgb=${er},${eg},${eb})`);
+      const [hr, hg, hb] = pxAt(s1Png, 100, 140);
+      assert.ok(hr > 235 && hg > 235 && hb > 235, `M2: EMF opposite-winding hole must be transparent/white (got rgb=${hr},${hg},${hb})`);
+
+      // M2: <mc:AlternateContent><p:oleObj><p:pic> green snapshot at (260, 120)
+      const [or, og, ob] = pxAt(s1Png, 260, 120);
+      assert.ok(og > 135 && or < 70 && ob < 110, `M2: OLE snapshot must render green (got rgb=${or},${og},${ob})`);
+
+      // M5: Framed + translucent <p:pic> at (360..520, 80..180): red border on edge (362, 130) & blended translucent blue interior (440, 130)
+      const [brR, brG] = pxAt(s1Png, 362, 130);
+      assert.ok(brR > 200 && brG < 90, `M5: Framed <p:pic> border must render red (got r=${brR},g=${brG})`);
+      const [inR, , inB] = pxAt(s1Png, 440, 130);
+      assert.ok(inB > 180 && inR >= 75 && inR < 180, `M5: Translucent alphaModFix=60% blue <p:pic> must blend (got r=${inR},b=${inB})`);
+      const [shR, shG, shB] = pxAt(s1Png, 440, 188);
+      assert.ok(shR < 245 && shG < 245 && shB < 248, `M5: <p:pic> outerShdw must cast visible shadow beneath bottom edge (got rgb=${shR},${shG},${shB})`);
+
+      // M5: Combo chart red bar pixels exist inside (40..400, 240..500)
+      let redChartPx = 0;
+      for (let y = 260; y < 480; y += 4) {
+        for (let x = 60; x < 380; x += 4) {
+          const [cr, cg, cb] = pxAt(s1Png, x, y);
+          if (cr > 210 && cg < 80 && cb < 100) redChartPx++;
+        }
+      }
+      assert.ok(redChartPx > 30, `M5: Combo chart must paint red bars (got ${redChartPx} sampled red px)`);
+
+      // Option A strict opt-in: when LibreOffice is absent, `--engine libreoffice` must block loudly
+      if (!envJson.libreofficeAvailable) {
+        const loFail = spawnSync(process.execPath, [deckCliPath, "render", "--pptx", testPptx, "--engine", "libreoffice", "--out", path.join(tmpDir, "lo_out")], {
+          env: cleanEnv,
+          encoding: "utf8",
+        });
+        assert.notEqual(loFail.status, 0, "--engine libreoffice must block when LibreOffice is not installed");
+        assert.match(`${loFail.stderr}\n${loFail.stdout}`, /ENV GATE BLOCKED/);
+      }
+
+      // Red-Team Fix #1: inspect-ref --crops local-background detection for white->pastel gradient shapes nested on colored panels
+      {
+        const cw = 1280, ch = 720;
+        const cRgba = new Uint8Array(cw * ch * 4);
+        cRgba.fill(255); // white slide bg
+        for (let y = 180; y < 460; y++) {
+          for (let x = 380; x < 820; x++) {
+            const off = (y * cw + x) * 4;
+            cRgba[off] = 250; cRgba[off + 1] = 217; cRgba[off + 2] = 223; cRgba[off + 3] = 255; // #FAD9DF pink panel
+          }
+        }
+        // Nested white->blush horizontal gradient arrow inside pink panel: x=500..640, y=290..330
+        for (let y = 290; y < 330; y++) {
+          for (let x = 500; x < 640; x++) {
+            const t = (x - 500) / 139.0;
+            const off = (y * cw + x) * 4;
+            cRgba[off] = Math.round(240 + (255 - 240) * t);
+            cRgba[off + 1] = Math.round(188 + (255 - 188) * t);
+            cRgba[off + 2] = Math.round(196 + (255 - 196) * t);
+            cRgba[off + 3] = 255;
+          }
+        }
+        const nestedRef = path.join(tmpDir, "nested_grad_ref.png");
+        await fs.writeFile(nestedRef, encodeRgbaPng(cw, ch, cRgba));
+        const nestedOut = path.join(tmpDir, "nested_inspect");
+        const irRes = spawnSync(
+          process.execPath,
+          [deckCliPath, "inspect-ref", "--ref", nestedRef, "--out", nestedOut, "--crops", "nestedArrow:470,265,200,90"],
+          { env: cleanEnv, encoding: "utf8" }
+        );
+        assert.equal(irRes.status, 0, `inspect-ref nested gradient failed: ${irRes.stderr}`);
+        const irJson = JSON.parse(irRes.stdout);
+        const crop = irJson.crops[0];
+        assert.equal(crop.localBackgroundHex, "#FAD9DF", "must detect nested pink panel as localBackgroundHex");
+        assert.ok(crop.contentBbox && crop.contentBbox[2] <= 155 && crop.contentBbox[3] <= 55, `contentBbox must tightly wrap nested bar (got ${JSON.stringify(crop.contentBbox)})`);
+        assert.ok(crop.gradientHint, "must detect white->pastel gradient on colored panel (not drop low-sat whites!)");
+        assert.equal(crop.gradientHint.axis, "left-to-right");
+      }
+
+      // Red-Team Fix #2: multi-compare 3x3 body-grid localHotspots catches local middle-center drift even when whole-slide edge > 65%
+      {
+        const hw = 640, hh = 360;
+        const mkGridSlide = (shiftCenter) => {
+          const buf = new Uint8Array(hw * hh * 4);
+          buf.fill(255);
+          const drawBox = (x0, y0, w0, h0, r, g, b) => {
+            for (let y = y0; y < y0 + h0; y++) {
+              for (let x = x0; x < x0 + w0; x++) {
+                if (x >= 0 && x < hw && y >= 0 && y < hh) {
+                  const o = (y * hw + x) * 4;
+                  buf[o] = r; buf[o + 1] = g; buf[o + 2] = b; buf[o + 3] = 255;
+                }
+              }
+            }
+          };
+          // 8 identical perimeter boxes across top/bottom/left/right
+          for (const [bx, by] of [[30, 65], [250, 65], [470, 65], [30, 155], [470, 155], [30, 245], [250, 245], [470, 245]]) {
+            drawBox(bx, by, 130, 56, 30, 41, 59);
+          }
+          // Center tile: intact in ref, erased/shifted out in gen
+          if (!shiftCenter) {
+            drawBox(250, 155, 130, 56, 220, 38, 38);
+          }
+          return encodeRgbaPng(hw, hh, buf);
+        };
+        const hRef = path.join(tmpDir, "hs_ref.png");
+        const hGen = path.join(tmpDir, "hs_gen.png");
+        await fs.writeFile(hRef, mkGridSlide(false));
+        await fs.writeFile(hGen, mkGridSlide(true));
+        const mcRes = spawnSync(
+          envJson.toolchain.python3,
+          [visionKernelPath, "multi-compare", JSON.stringify({ refs: [hRef], gens: [hGen], outDir: path.join(tmpDir, "hs_out"), batchSize: 4 })],
+          { encoding: "utf8" }
+        );
+        assert.equal(mcRes.status, 0, `multi-compare hotspot test failed: ${mcRes.stderr}`);
+        const mcJson = JSON.parse(mcRes.stdout);
+        assert.ok(mcJson.pairs[0].edgeSimilarityPct > 65, `whole-slide edge should stay high (${mcJson.pairs[0].edgeSimilarityPct}%)`);
+        assert.ok(mcJson.localHotspots.length === 1, `localHotspots must flag center mismatch (got ${JSON.stringify(mcJson.localHotspots)})`);
+        assert.equal(mcJson.localHotspots[0].region, "middle-center");
+        assert.equal(mcJson.localHotspots[0].isHotspot, true);
+      }
+    }
+
+    console.log("  [PASS] v0.9.0 Default Zero-LibreOffice Native OOXML Renderer (M1-M5 + Option A + Local-Bg Gradients + 3x3 Hotspots) verified!");
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+}
+
 async function main() {
   await testPluggableProviders();
   await testM3Finalizer();
@@ -4625,7 +5071,8 @@ async function main() {
   await testDecoupledShellGraftChromeDedupAndGrids();
   await testRedTeamFidelityAndReceiptHardeningV073();
   await testV080ZeroLibreOfficeAndUnifiedSceneUpgrades();
-  console.log("\nALL 16 PROVIDER SPI + M3 FINALIZER + SKILL UPDATER + SELECTION ENGINE 2.1 + CROSS-LINGUAL I18N + DIAGRAM FIDELITY + RED-TEAM + ZERO-LIBREOFFICE 3-TIER TESTS PASSED!");
+  await testV090NativeRendererAndDefaultEngine();
+  console.log("\nALL 17 PROVIDER SPI + M3 FINALIZER + SKILL UPDATER + SELECTION ENGINE 2.1 + CROSS-LINGUAL I18N + DIAGRAM FIDELITY + RED-TEAM + ZERO-LIBREOFFICE NATIVE RENDERER TESTS PASSED!");
 }
 
 main().catch((err) => {

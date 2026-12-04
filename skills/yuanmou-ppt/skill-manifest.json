@@ -1,10 +1,10 @@
 {
   "name": "yuanmou-ppt",
-  "version": "0.8.0",
-  "highlights": "Zero-LibreOffice 3-tier visual feedback loop (native ooxml-preview with W6 bold, 12.4deg italic, inline multi-color rich text, Gaussian drop shadows, transparent/colored charts & tables + pure-Node 64x36 fallback), inspect-ref gradientHint auto-measurement, unified scene collision/image-occlusion gates, 1-line gradient/shadow shorthands, and zero-error vector PDF compiler",
-  "fileCount": 36,
+  "version": "0.9.0",
+  "highlights": "默认零 LibreOffice 原生 OOXML 渲染引擎（ooxml_renderer.py）：纯 Python 3×超采样 .emf 矢量渲染、三层母版继承链、字重优先级本机字体匹配、连续相位 prstDash 点虚线、组合/堆叠/环形图与边框阴影图；inspect-ref 局部底色感知（支持彩底白渐变箭头）+ multi-compare 3×3 局部热区定位",
+  "fileCount": 37,
   "files": {
-    "SKILL.md": "db7cb8b4b57f9eae0df4ca90111c41c26488755975f151069c7af29c221bb1c5",
+    "SKILL.md": "b601725d3a138d20b9bf9c90902b50da8e91ee43335da1456b22572084c843a5",
     "agents/openai.yaml": "63317ba0fcbcc70c2aab55639ef480ee92a441473242165824c06e1cdb76e85f",
     "packages/pptx-kit/index.mjs": "5b2d0754b10b542c793e0c921b5932c7b166914aee69589b9ba5874a27fd789b",
     "packages/pptx-kit/src/brush-mask.mjs": "1321ab9a30fe30cf6516c74657b339a775e3922524c813ed7104c251f09ed897",
@@ -31,14 +31,15 @@
     "packages/pptx-kit/src/tables.mjs": "586d5948bb212c4a0bdbb02ea162d9067723985dc2fe0334613a914282169297",
     "packages/pptx-kit/src/tokens.mjs": "ca8eb7487cf3a3d0e29f7ec850f1d23afb52e9a882a77fa9365c235abcb09ec5",
     "packages/pptx-kit/src/units.mjs": "7aba5619a8858e27c7cbdbd89468d42a8590663adfa50b85668563986f8bafa9",
-    "packages/pptx-kit/src/updater.mjs": "b7987eb9c188e7d2628fa3ff57f2b0cfa2f8153994680435a25590b93d653dae",
+    "packages/pptx-kit/src/updater.mjs": "e35106eb57db9439a32bb607eef7d0e49ced9a8b5b8e8b45c9e96abb0237645e",
     "packages/pptx-kit/src/xml.mjs": "a9d0b5c5159ef3ffa4a5e281f412767fb7ab9c4a0ec2776126b17eb6f626a350",
     "references/cross-lingual.md": "02cebf7b65d506effc71a2b147ba1213828fd627287316b1aa3982375c56188d",
     "references/offline-layout-patterns.md": "3f4f37e6de611ceb5f443c3b7fba6cfbd0ea7caa1e3fa90522550843c6519b62",
     "references/selection-rules.md": "34a0675864a8d4c8529ab16bb85693ee9a6ed1c4880197d3c98b324f8cfb718f",
-    "scripts/deck_cli.mjs": "e4bf9adb7f44869c91ac0540631d071b10594181a6192740a4c78f113c233d75",
+    "scripts/deck_cli.mjs": "d472433845777bd9c73498e3e9f3b100711e161425b52cc7b888798d08f03b98",
     "scripts/kit.mjs": "8e6c2e8a738956d364c0df6b308007a8041d179359adccef1779ca37f46b7af3",
+    "scripts/ooxml_renderer.py": "8290d55096a7f7b1d3a264ce012a9062018c08808611653ea868f2173b66934e",
     "scripts/provider_cli.mjs": "9f14b16c63e5262e74dadc06abeac94ec6fd288ae40a923844955aadc3691198",
-    "scripts/vision_kernel.py": "4f11d99928e55b11ac1838567fa909541d26205d751765b49a22f924ffacaec9"
+    "scripts/vision_kernel.py": "111429b525e71f72eb2a7d79dd40dbe5c3f1214d3e9b3bf3894177c8312ee5d9"
   }
 }

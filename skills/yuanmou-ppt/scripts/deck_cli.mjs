@@ -39,56 +39,76 @@ const SKILL_DIR = path.resolve(SCRIPT_DIR, "..");
 const VISION_KERNEL_PATH = path.join(SCRIPT_DIR, "vision_kernel.py");
 
 const INSTALL_RENDER_HINT = [
-  "macOS:   brew install --cask libreoffice && brew install poppler",
-  "Ubuntu:  sudo apt update && sudo apt install -y libreoffice poppler-utils",
-  "Windows: winget install TheDocumentFoundation.LibreOffice (并安装 poppler 加入 PATH 或 pip install pypdfium2 pillow)",
+  "默认内置引擎（零 LibreOffice 依赖）：pip install pillow",
+  "可选 LibreOffice 引擎（仅 --engine libreoffice 需要）：macOS `brew install --cask libreoffice && brew install poppler` / Ubuntu `sudo apt install -y libreoffice poppler-utils`",
 ].join("\n  • ");
 
-function inspectRenderDeps() {
+function inspectRenderDeps({ engine = "", requireRender = false } = {}) {
   const toolchain = discoverRenderToolchain();
-  const missing = [];
-  if (!toolchain.soffice) missing.push("LibreOffice (soffice)");
-  if (!toolchain.pdftoppm && !toolchain.hasPypdfium2) missing.push("Poppler (pdftoppm) 或 pypdfium2");
+  const optionalLibreOfficeDeps = [];
+  if (!toolchain.soffice) optionalLibreOfficeDeps.push("LibreOffice (soffice)");
+  if (!toolchain.pdftoppm && !toolchain.hasPypdfium2) optionalLibreOfficeDeps.push("Poppler (pdftoppm) 或 pypdfium2");
   const canRenderLibreOffice = Boolean(toolchain.soffice && (toolchain.pdftoppm || toolchain.hasPypdfium2));
   const canOoxmlPreview = Boolean(toolchain.python3 && toolchain.hasPillow);
-  const forced = (process.env.YUANMOU_FORCE_PREVIEW_ENGINE || "").trim().toLowerCase();
+  const requested = (engine || process.env.YUANMOU_FORCE_PREVIEW_ENGINE || "").trim().toLowerCase();
+
   let previewEngine;
-  if (forced === "ooxml" && canOoxmlPreview) {
-    previewEngine = "ooxml-preview";
-  } else if (forced === "node") {
+  if (requested === "libreoffice" || requireRender) {
+    previewEngine = "libreoffice";
+  } else if (requested === "ooxml" || requested === "ooxml-preview") {
+    previewEngine = canOoxmlPreview ? "ooxml-preview" : "node-layout-audit";
+  } else if (requested === "node" || requested === "node-layout-audit") {
     previewEngine = "node-layout-audit";
+  } else if (canOoxmlPreview) {
+    // v0.9.0 Option A: Zero-LibreOffice native OOXML preview engine is the default Tier-1 visual renderer
+    previewEngine = "ooxml-preview";
   } else if (canRenderLibreOffice) {
     previewEngine = "libreoffice";
-  } else if (canOoxmlPreview) {
-    previewEngine = "ooxml-preview";
   } else {
     previewEngine = "node-layout-audit";
   }
-  const canRender = previewEngine === "libreoffice";
-  const canVisualPreview = previewEngine === "libreoffice" || previewEngine === "ooxml-preview";
+
+  const canRender = previewEngine === "libreoffice" && canRenderLibreOffice;
+  const canVisualPreview =
+    (previewEngine === "ooxml-preview" && canOoxmlPreview) ||
+    (previewEngine === "libreoffice" && canRenderLibreOffice);
+  const missing = canVisualPreview
+    ? []
+    : previewEngine === "libreoffice"
+      ? optionalLibreOfficeDeps
+      : ["Python 3 + Pillow (pip install pillow)"];
+
   return {
     toolchain,
     missing,
+    optionalLibreOfficeDeps,
+    canRenderLibreOffice,
     canRender,
     canOoxmlPreview,
     canVisualPreview,
     previewEngine,
-    installHint: INSTALL_RENDER_HINT,
+    installHint: missing.length > 0 ? INSTALL_RENDER_HINT : null,
   };
 }
 
 function assertRenderDeps(depInfo = inspectRenderDeps()) {
-  if (!depInfo.canRender) {
+  if (depInfo.previewEngine === "libreoffice" && !depInfo.canRenderLibreOffice) {
+    throw new Error(
+      `[ENV GATE BLOCKED] 已显式指定 LibreOffice 渲染（--engine libreoffice / --require-render），但缺少可选依赖：${depInfo.optionalLibreOfficeDeps.join("、")}。\n` +
+        `请安装 LibreOffice，或移除 --engine libreoffice / --require-render 以使用内置零依赖 ooxml-preview 引擎。\n  • ${INSTALL_RENDER_HINT}`
+    );
+  }
+  if (!depInfo.canVisualPreview) {
     throw new Error(
       `[ENV GATE BLOCKED] 缺少视觉渲染依赖：${depInfo.missing.join("、")}。\n` +
-        `请先安装以下环境后再执行真机渲染：\n  • ${depInfo.installHint}`
+        `请先安装 Pillow 即可零 LibreOffice 启用内置高清预览引擎：\n  • ${INSTALL_RENDER_HINT}`
     );
   }
   return depInfo.toolchain;
 }
 
 const OOXML_PREVIEW_NOTICE =
-  "Rendered via zero-LibreOffice native OOXML preview engine (vision_kernel.py). Layout topology, shapes, colors, collisions, and edge fidelity are visually verified; install LibreOffice for final PowerPoint font-metric parity.";
+  "Rendered via zero-LibreOffice native OOXML preview engine (ooxml_renderer.py: EMF vectors, 3-layer slideMaster/slideLayout inheritance, cached installed fonts, combo/stacked/pie charts, drop shadows). Pass --engine libreoffice for optional LibreOffice rendering.";
 
 async function renderSlidesForPreview(pptxPath, outDir, depInfo, dpi = 220) {
   if (depInfo.previewEngine === "libreoffice") {
@@ -430,6 +450,7 @@ async function main() {
       "font-policy": { type: "string" },
       "allow-full-bg-pic": { type: "boolean" },
       "require-render": { type: "boolean" },
+      engine: { type: "string" },
       xray: { type: "boolean" },
       ref: { type: "string" },
       "ref-dir": { type: "string" },
@@ -519,7 +540,10 @@ async function main() {
     return;
   }
 
-  const depInfo = inspectRenderDeps();
+  const depInfo = inspectRenderDeps({
+    engine: values.engine || "",
+    requireRender: Boolean(values["require-render"]),
+  });
   const toolchain = depInfo.toolchain;
   if (cmd === "check-env") {
     const updateInfo = values["no-update-check"]
@@ -537,9 +561,11 @@ async function main() {
               ? "ooxml-preview"
               : "code-gates-only",
           previewEngine: depInfo.previewEngine,
+          libreofficeAvailable: depInfo.canRenderLibreOffice,
           toolchain,
           missingRenderDeps: depInfo.missing,
-          installHint: depInfo.missing.length > 0 ? depInfo.installHint : null,
+          optionalLibreOfficeDeps: depInfo.optionalLibreOfficeDeps,
+          installHint: depInfo.installHint,
           update: updateInfo?.available ? updateInfo : null,
         },
         null,
@@ -1142,8 +1168,10 @@ async function main() {
         : null;
     const refCountAuditPassed = !refCountMismatch;
 
+    const wantStrictLibreOffice =
+      Boolean(values["require-render"]) || (values.engine || "").trim().toLowerCase() === "libreoffice";
     if (!depInfo.canVisualPreview) {
-      if (values["require-render"]) assertRenderDeps(depInfo);
+      if (wantStrictLibreOffice) assertRenderDeps(depInfo);
       const unslottedSlides = masterInventory.filter((m) => m.namedSlots.length === 0).map((m) => m.masterSlide);
       const enforceSlots = !Boolean(values["allow-unslotted"]);
       const slotContractPassed = unslottedSlides.length === 0;
@@ -1392,6 +1420,7 @@ async function main() {
       refCountMismatch,
       avgEdgeSimilarityPct,
       lowestPages,
+      localHotspots: multi?.localHotspots || [],
       fidelityAuditPassed,
       lowFidelityIssues,
       angleAuditPassed: angleMismatches.length === 0,
@@ -1640,9 +1669,11 @@ async function main() {
       }
     }
 
-    // 3) Render all slides via Tier-1 LibreOffice OR Tier-2 zero-LibreOffice native OOXML preview (Tier-3 code-gates/node-layout fallback if neither exists)
+    // 3) Render all slides via default zero-LibreOffice native OOXML preview OR optional LibreOffice (Tier-3 pure-Node fallback if neither exists)
+    const wantStrictLibreOffice =
+      Boolean(values["require-render"]) || (values.engine || "").trim().toLowerCase() === "libreoffice";
     if (!depInfo.canVisualPreview) {
-      if (values["require-render"]) {
+      if (wantStrictLibreOffice) {
         assertRenderDeps(depInfo);
       }
       let nodeLayoutAudit = null;
@@ -1770,6 +1801,7 @@ async function main() {
           (multi.pairs.reduce((acc, x) => acc + x.edgeSimilarityPct, 0) / Math.max(1, multi.pairs.length)).toFixed(1)
         ),
         angleMismatches: multi.angleMismatches || [],
+        localHotspots: multi.localHotspots || [],
         lowestPages: [...multi.pairs]
           .sort((a, b) => a.edgeSimilarityPct - b.edgeSimilarityPct)
           .slice(0, 5)

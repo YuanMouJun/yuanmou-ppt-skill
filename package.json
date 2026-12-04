@@ -1,7 +1,7 @@
 {
   "name": "@yuanmou/pptx-kit",
-  "version": "0.8.0",
-  "latestHighlights": "Zero-LibreOffice 3-tier visual feedback loop (native ooxml-preview with W6 bold, 12.4deg italic, inline multi-color rich text, Gaussian drop shadows, transparent/colored charts & tables + pure-Node 64x36 fallback), inspect-ref gradientHint auto-measurement, unified scene collision/image-occlusion gates, 1-line gradient/shadow shorthands, and zero-error vector PDF compiler",
+  "version": "0.9.0",
+  "latestHighlights": "默认零 LibreOffice 原生 OOXML 渲染引擎（ooxml_renderer.py）：纯 Python 3×超采样 .emf 矢量渲染、三层母版继承链、字重优先级本机字体匹配、连续相位 prstDash 点虚线、组合/堆叠/环形图与边框阴影图；inspect-ref 局部底色感知（支持彩底白渐变箭头）+ multi-compare 3×3 局部热区定位",
   "description": "Agency-grade Editable PPTX Generator, 1:1 Screenshot/PDF Layout Compiler & Cross-Lingual ZH↔EN Deck Engine for Marketing Campaigns (IMC), Brand Strategy, Product Launches, and Executive Pitch Decks — 13,000+ commercial layouts, live .xlsx Excel charts, lossless .pptx surgery, zero npm dependencies",
   "keywords": [
     "ppt-generator",
