@@ -1426,6 +1426,35 @@ function runGates2And4GeometryAndText(
       }
     }
 
+    // 3b) Z-Order Image-Slot Occlusion Check: a replaceable `slot:*` <p:pic> must not be buried (>=55%) under a later opaque shape
+    // (Translucent scrims have `isOpaqueOccluder === false`, and corner badges cover <45%; catches e.g. burying icon/photo slots under opaque header bars!)
+    for (let pi = 0; pi < items.length; pi++) {
+      const pic = items[pi];
+      if (!pic.isPic || pic.isBackgroundDecor || pic.width <= 12 || pic.height <= 12) continue;
+      if (!/^slot[:_-]/i.test(pic.name || "")) continue;
+      const picArea = Math.max(1, pic.aabb.width * pic.aabb.height);
+      if (picArea >= slideW * slideH * 0.55) continue; // Full-bleed background hero photos intentionally hold content cards above them
+      for (let oi = pi + 1; oi < items.length; oi++) {
+        const ov = items[oi];
+        if (!ov.isOpaqueOccluder) continue;
+        const { ix, iy, area } = estimateShapeIntersectionArea(pic, ov);
+        if (ix <= 6 || iy <= 6 || area <= 0) continue;
+        const covRatio = area / picArea;
+        if (covRatio >= 0.55) {
+          issues.push({
+            gate: "layout_geometry",
+            severity: "fail",
+            code: "z_order_image_occluded",
+            slide: slideNo,
+            elements: [pic.name, ov.name],
+            overlapPct: Math.round(covRatio * 100),
+            message: `Slide ${slideNo} foreground "${ov.name}" (drawn after "${pic.name}") buries ${Math.round(covRatio * 100)}% of image slot "${pic.name}" — separate coordinates or adjust z-order`,
+          });
+          break;
+        }
+      }
+    }
+
     // 4) Substantive Text-on-Text Collision Check (exact geometry for ellipse/triangle/diamond/trapezoid/rotated boxes)
     const textBoxes = items.filter(
       (x) => !x.isPic && x.plainText.length >= 2 && x.width > 12 && x.height > 12 && !x.isBackgroundDecor
@@ -1439,9 +1468,11 @@ function runGates2And4GeometryAndText(
         const aArea = Math.max(1, a.aabb.width * a.aabb.height);
         const bArea = Math.max(1, b.aabb.width * b.aabb.height);
         const minArea = Math.min(aArea, bArea);
-        // Ignore container-card vs inner label if one box is >4.5x larger than the other
+        // Ignore painted multi-line container card vs inner label ONLY when the larger shape actually has a visible fill/border
+        // and card-like height (>=96px); never exempt a flat title textbox crashing into a top-right chrome/logo pill!
+        const larger = aArea >= bArea ? a : b;
         const maxArea = Math.max(aArea, bArea);
-        if (maxArea / minArea > 4.5) continue;
+        if (maxArea / minArea > 4.5 && larger.hasVisibleFillOrBorder && larger.height >= 96) continue;
 
         if (interArea / minArea > 0.25) {
           issues.push({

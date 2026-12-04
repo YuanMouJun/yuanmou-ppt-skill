@@ -1,7 +1,7 @@
 {
   "name": "@yuanmou/pptx-kit",
-  "version": "0.7.3",
-  "latestHighlights": "Red-Team Hardening for Phase-1 verify-master & Receipts: strip FIND_EDGES border artifact (blank slide 48.6%->0%), enforce edge/pixel structural fidelity hard floors (>=32% slide / >=38% batch avg), close [20%,25%) tiny_dummy_photo_slot dead-zone with proportional <p:pic> area, block partial --ref-dir truncation and forged/uncompared master_verified.json receipts | 红蓝对抗升级 Phase-1 视觉门禁与签收链路：剥除 FIND_EDGES 四边假边框缺陷（纯白页虚高 48.6%→0%）、新增边缘/像素结构保真硬底线（单页>=32%/批次>=38%）、封堵 [20%,25%) 假图槽死区并按原图比例校验图片槽面积、拦截残缺 --ref-dir 截断及伪造/未比对签收回执",
+  "version": "0.8.0",
+  "latestHighlights": "Zero-LibreOffice 3-tier visual feedback loop (native ooxml-preview with W6 bold, 12.4deg italic, inline multi-color rich text, Gaussian drop shadows, transparent/colored charts & tables + pure-Node 64x36 fallback), inspect-ref gradientHint auto-measurement, unified scene collision/image-occlusion gates, 1-line gradient/shadow shorthands, and zero-error vector PDF compiler",
   "description": "Agency-grade Editable PPTX Generator, 1:1 Screenshot/PDF Layout Compiler & Cross-Lingual ZH↔EN Deck Engine for Marketing Campaigns (IMC), Brand Strategy, Product Launches, and Executive Pitch Decks — 13,000+ commercial layouts, live .xlsx Excel charts, lossless .pptx surgery, zero npm dependencies",
   "keywords": [
     "ppt-generator",

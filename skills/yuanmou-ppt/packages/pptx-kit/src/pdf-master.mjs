@@ -111,6 +111,19 @@ export function toNeutralPlaceholderText(rawText, options = {}) {
       out += ch;
     }
   }
+  if (options?.clampToMaxWidth && options?.maxWidthPx && options?.fontPt && !out.includes("\n")) {
+    const charPx = (Number(options.fontPt) / 0.75) * 1.06;
+    const maxUnits = Math.max(4, Math.floor(Number(options.maxWidthPx) / Math.max(8, charPx)));
+    let units = 0;
+    let trimmed = "";
+    for (const ch of out) {
+      const u = ch.codePointAt(0) > 0xff ? 1.0 : 0.56;
+      if (units + u > maxUnits) break;
+      trimmed += ch;
+      units += u;
+    }
+    if (trimmed.length >= 2) out = trimmed;
+  }
   return out;
 }
 
@@ -309,11 +322,11 @@ export async function makeNeutralPlaceholderPng(
   return outPath;
 }
 
-function inferFontStyle(pdfFontName = "", { isEn = false, latinFont = "Calibri", eaFont = "PingFang SC" } = {}) {
+function inferFontStyle(pdfFontName = "", { isEn = false, latinFont = "Calibri", eaFont = "PingFang SC", spanBold = false, spanItalic = false } = {}) {
   const f = String(pdfFontName || "");
   const isSerif = /song|serif|ming|kai|fangsong|times|georgia|garamond/i.test(f);
-  const bold = /bold|semibold|heavy|black|ees|zhonghei|zhongjianhei|demi|medium/i.test(f);
-  const italic = /italic|oblique/i.test(f);
+  const bold = Boolean(spanBold) || /bold|semibold|heavy|black|ees|zhonghei|zhongjianhei|zhongcu|cuhei|dahei|zch|chjw|dhjw|demi|medium|w[6-9]/i.test(f);
+  const italic = Boolean(spanItalic) || /italic|oblique|slant/i.test(f);
   if (isEn) {
     return {
       fontFamily: isSerif ? "Georgia" : latinFont || "Calibri",
@@ -557,7 +570,12 @@ export async function compilePdfVectorSpecToMasterPptx({
     const isEligibleFusionDrawing = (dr) => {
       const w = Number(dr.w) || 0;
       const h = Number(dr.h) || 0;
-      if (w < 20 || h < 16 || dr.isStrokePath || dr.isHollowFrame) return false;
+      if (w < 20 || h < 16 || dr.isStrokePath) return false;
+      if (dr.isHollowFrame) {
+        // Allow small single-card hollow frames to fuse with their sole interior text (avoids nested_textbox_in_shape),
+        // while keeping large structural frames (>=260px wide or >=130px tall) independent.
+        return w < 260 && h < 130;
+      }
       if (dr.x <= 2 && dr.y <= 2 && w >= 1270 && h >= 712 && dr.fill && (dr.fillOpacity ?? 1) >= 0.98 && !dr.stroke) {
         return false;
       }
@@ -596,7 +614,7 @@ export async function compilePdfVectorSpecToMasterPptx({
         const asHoriz = isHorizontalRegularText(t, tIdx);
         if (!asSpine && !asHoriz) continue;
         const tZ = typeof t.zOrder === "number" ? t.zOrder : 2000 + tIdx;
-        if (tZ < drZ - 1) continue;
+        if (!dr.isEllipse && tZ < drZ - 1) continue;
         const tw = Math.max(12, Number(t.w) || 24);
         const th = Math.max(12, Number(t.h) || 20);
         const ix = Math.max(0, Math.min(dr.x + dr.w, t.x + tw) - Math.max(dr.x, t.x));
@@ -606,11 +624,29 @@ export async function compilePdfVectorSpecToMasterPptx({
         const overlapMin = (ix * iy) / Math.min(drArea, tArea);
         const areaRatio = Math.max(drArea, tArea) / Math.min(drArea, tArea);
         const maxAreaRatio = asSpine || (drArea <= SLIDE_AREA * 0.16 && dr.h <= 150) ? 6.5 : 2.6;
-        if (overlapMin >= 0.7 && areaRatio <= maxAreaRatio && tw <= dr.w * 1.25 && th <= dr.h * 1.35) {
+        if (overlapMin >= 0.6 && areaRatio <= maxAreaRatio && tw <= dr.w * 1.4 && th <= dr.h * 1.4) {
           matched.push({ t, tIdx, tZ, asSpine });
         }
       }
       if (matched.length >= 1 && matched.length <= 2) {
+        // Never fuse a background banner/panel if another unclaimed text sits inside it — otherwise elevating
+        // dr's zOrder to matched's max zOrder steals the background out from under earlier sibling texts!
+        // (Exempt tiny recovered scatter bubbles <=44px, which fuse directly with their own centered label.)
+        const matchedIdxSet = new Set(matched.map((m) => m.tIdx));
+        const hasOtherInteriorText =
+          !(dr.isEllipse && dr.w <= 48 && dr.h <= 48) &&
+          rawTexts.some(({ t: ot, idx: oIdx }) => {
+            if (claimedTextIdx.has(oIdx) || matchedIdxSet.has(oIdx)) return false;
+            const otZ = typeof ot.zOrder === "number" ? ot.zOrder : 2000 + oIdx;
+            if (otZ < drZ - 1) return false;
+            const otw = Math.max(12, Number(ot.w) || 24);
+            const oth = Math.max(12, Number(ot.h) || 20);
+            const oix = Math.max(0, Math.min(dr.x + dr.w, ot.x + otw) - Math.max(dr.x, ot.x));
+            const oiy = Math.max(0, Math.min(dr.y + dr.h, ot.y + oth) - Math.max(dr.y, ot.y));
+            return (oix * oiy) / Math.max(1, otw * oth) >= 0.3;
+          });
+        if (hasOtherInteriorText) continue;
+
         matched.sort((a, b) => (Math.abs(a.t.y - b.t.y) > 8 ? a.t.y - b.t.y : a.t.x - b.t.x));
         claimedDrawingIdx.add(dIdx);
         for (const m of matched) claimedTextIdx.add(m.tIdx);
@@ -764,8 +800,8 @@ export async function compilePdfVectorSpecToMasterPptx({
         } else {
           s.shapes.add({
             name,
-            geometry: dr.isCapsule ? "roundRect" : "rect",
-            borderRadius: dr.isCapsule ? Math.round(Math.min(cw, ch) / 2) : undefined,
+            geometry: dr.isEllipse ? "ellipse" : dr.isCapsule ? "roundRect" : "rect",
+            borderRadius: !dr.isEllipse && dr.isCapsule ? Math.round(Math.min(cw, ch) / 2) : undefined,
             left: x,
             top: y,
             width: cw,
@@ -780,21 +816,32 @@ export async function compilePdfVectorSpecToMasterPptx({
       if (item.kind === "chip") {
         const { dr, dIdx, texts: chipTexts, isVerticalSpine } = item.data;
         let w = Math.max(20, Math.min(1280, Number(dr.w) || 24));
-        const h = Math.max(16, Math.min(720, Number(dr.h) || 16));
-        const left = clamp(dr.x, 0, Math.max(0, 1280 - w));
-        const top = clamp(dr.y, 0, Math.max(0, 720 - h));
-        const fillSpec = dr.fill
-          ? (dr.fillOpacity ?? 1) < 0.99
-            ? { color: dr.fill, opacity: dr.fillOpacity }
-            : dr.fill
-          : "none";
-        const lineSpec = dr.stroke && (dr.strokeW || 0) > 0 ? { fill: dr.stroke, width: Math.max(0.8, dr.strokeW) } : { fill: "none" };
+        let h = Math.max(16, Math.min(720, Number(dr.h) || 16));
+        let left = clamp(dr.x, 0, Math.max(0, 1280 - w));
+        let top = clamp(dr.y, 0, Math.max(0, 720 - h));
+        const isTinyBubble = Boolean(dr.isEllipse && w <= 46 && h <= 46);
+        const fillSpec = dr.isHollowFrame
+          ? "none"
+          : dr.fill
+            ? (dr.fillOpacity ?? 1) < 0.99
+              ? { color: dr.fill, opacity: dr.fillOpacity }
+              : dr.fill
+            : "none";
+        const lineSpec = dr.isHollowFrame
+          ? {
+              fill: dr.frameStroke || dr.stroke || "#CBD5E1",
+              width: Math.max(1.0, Number(dr.frameStrokeW) || 1.5),
+              style: dr.frameStyle === "dashed" ? "dashed" : "solid",
+            }
+          : dr.stroke && (dr.strokeW || 0) > 0
+            ? { fill: dr.stroke, width: Math.max(0.8, dr.strokeW) }
+            : { fill: "none" };
         const joinedRaw = chipTexts
           .map((ct) => String(ct.text || "").trim())
           .join(isVerticalSpine ? " " : chipTexts.length === 2 && Math.abs(chipTexts[0].y - chipTexts[1].y) <= 8 ? " " : "\n");
         const domT = chipTexts.reduce((best, cur) => (String(cur.text || "").length > String(best.text || "").length ? cur : best), chipTexts[0]);
         const fontPt = Math.min(120, scaleFontPtForTargetLang(domT.fontPt, joinedRaw, isEn));
-        const { fontFamily, bold, italic } = inferFontStyle(domT.font, { isEn, latinFont: effLatinFont, eaFont: effEaFont });
+        const { fontFamily, bold, italic } = inferFontStyle(domT.font, { isEn, latinFont: effLatinFont, eaFont: effEaFont, spanBold: domT.bold, spanItalic: domT.italic });
 
         if (!isVerticalSpine && isEn && w <= 115 && (joinedRaw.match(/[\u4e00-\u9fff]/g) || []).length >= 2 && !(dr.svgPath && !dr.isCapsule)) {
           const rightClear = computeRightClearancePx(left, top, w, h, -1, dIdx);
@@ -803,15 +850,25 @@ export async function compilePdfVectorSpecToMasterPptx({
           }
         }
 
-        const inlineMaxPx = isVerticalSpine ? h : w;
+        const inlineMaxPx = isVerticalSpine ? h : isTinyBubble ? Math.max(16, w * 0.72) : w;
+        if (isTinyBubble) {
+          // Preserve tiny scatter bubble center while ensuring inscribed box fits 9pt short labels without colliding adjacent bubbles
+          const minDim = Math.max(w, h, 32);
+          left = clamp(left - (minDim - w) / 2, 0, 1280 - minDim);
+          top = clamp(top - (minDim - h) / 2, 0, 720 - minDim);
+          w = minDim;
+          h = minDim;
+        }
+        const effFontPt = isTinyBubble ? Math.min(fontPt, 9) : fontPt;
         const content = keepText
           ? isVerticalSpine
             ? joinedRaw.replace(/\r?\n/g, " ")
             : joinedRaw
           : toNeutralPlaceholderText(isVerticalSpine ? joinedRaw.replace(/\r?\n/g, "") : joinedRaw, {
               targetLang: normLang,
-              maxWidthPx: inlineMaxPx,
-              fontPt,
+              maxWidthPx: isTinyBubble ? Math.max(16, w * 0.68) : inlineMaxPx,
+              fontPt: effFontPt,
+              clampToMaxWidth: isTinyBubble,
             });
         const tMidX = domT.x + (Number(domT.w) || 0) / 2;
         const drMidX = dr.x + w / 2;
@@ -835,11 +892,15 @@ export async function compilePdfVectorSpecToMasterPptx({
           height: h,
           fill: fillSpec,
           line: lineSpec,
-          insets: isVerticalSpine ? { left: 4, right: 4, top: 4, bottom: 4 } : { left: 3, right: 3, top: 1, bottom: 1 },
+          insets: isVerticalSpine
+            ? { left: 4, right: 4, top: 4, bottom: 4 }
+            : isTinyBubble
+              ? { left: 0, right: 0, top: 0, bottom: 0 }
+              : { left: 3, right: 3, top: 1, bottom: 1 },
           text: content,
           textStyle: {
             fontFamily,
-            fontSize: fontPt,
+            fontSize: effFontPt,
             bold,
             italic,
             color: domT.color || "#FFFFFF",
@@ -848,12 +909,16 @@ export async function compilePdfVectorSpecToMasterPptx({
             lineSpacing: 1.12,
           },
         };
-        if (dr.svgPath && !dr.isCapsule && dr.opCount >= 2 && dr.opCount <= 48) {
+        if (!dr.isHollowFrame && dr.svgPath && !dr.isCapsule && dr.opCount >= 2 && dr.opCount <= 48) {
           chipCfg.svgPath = dr.svgPath;
           chipCfg.viewBox = dr.viewBox || [dr.x, dr.y, w, h];
         } else {
-          chipCfg.geometry = dr.isCapsule ? "roundRect" : "rect";
-          if (dr.isCapsule) chipCfg.borderRadius = Math.round(Math.min(w, h) / 2);
+          chipCfg.geometry = dr.isEllipse ? "ellipse" : dr.isCapsule || dr.isRounded ? "roundRect" : "rect";
+          if (!dr.isEllipse && dr.isCapsule) {
+            chipCfg.borderRadius = Math.round(Math.min(w, h) / 2);
+          } else if (dr.isHollowFrame && dr.isRounded) {
+            chipCfg.borderRadius = Math.max(6, Math.min(18, Math.round(Math.min(w, h) * 0.16)));
+          }
         }
         s.shapes.add(chipCfg);
         continue;
@@ -915,7 +980,7 @@ export async function compilePdfVectorSpecToMasterPptx({
         const isRotated = Math.abs(rotDeg) >= 30;
         const isBackgroundWatermark = !isSpineSlot && (isRotated || rawFontPt >= 140);
         const fontPt = isBackgroundWatermark ? rawFontPt : scaleFontPtForTargetLang(rawFontPt, rawTxt, isEn);
-        const { fontFamily, bold, italic } = inferFontStyle(t.font, { isEn, latinFont: effLatinFont, eaFont: effEaFont });
+        const { fontFamily, bold, italic } = inferFontStyle(t.font, { isEn, latinFont: effLatinFont, eaFont: effEaFont, spanBold: t.bold, spanItalic: t.italic });
         const textColor =
           t.alpha !== undefined && Number(t.alpha) < 0.99
             ? { color: t.color || "#111827", opacity: Math.max(0.05, Number(t.alpha)) }
@@ -946,7 +1011,21 @@ export async function compilePdfVectorSpecToMasterPptx({
             height = Math.round(fontPt * 1.48);
           }
           const padW = Math.min(28, Math.max(8, Math.round(fontPt * 0.4)));
-          width = Math.min(1280, Math.min(1280 - Math.max(0, left), width + padW));
+          const baseRightClear = computeRightClearancePx(left, top, width, height, item.order, -1);
+          const safePadW = Math.min(padW, baseRightClear);
+          width = Math.min(1280, Math.min(1280 - Math.max(0, left), width + safePadW));
+          // Also clamp PDF trailing-glyph bbox overshoot against an adjacent same-row fused chip
+          let clampedAgainstChip = false;
+          for (const fc of fusedChips) {
+            const fdr = fc.dr;
+            if (fdr.x > left + 40 && fdr.x < left + width) {
+              const yOv = Math.min(top + height, fdr.y + fdr.h) - Math.max(top, fdr.y);
+              if (yOv > Math.min(height, fdr.h) * 0.45) {
+                width = Math.max(24, Math.floor(fdr.x - left - 4));
+                clampedAgainstChip = true;
+              }
+            }
+          }
           height = Math.min(720, Math.max(height, Math.round(fontPt * 1.38)));
           left = clamp(left, 0, Math.max(0, 1280 - width));
           top = clamp(top, 0, Math.max(0, 720 - height));
@@ -956,6 +1035,7 @@ export async function compilePdfVectorSpecToMasterPptx({
               width = Math.min(1280 - left, width + Math.min(Math.round(width * 0.45), Math.round(rightClear)));
             }
           }
+          t._clampedAgainstChip = clampedAgainstChip;
         }
 
         const cleanedRaw = isSpineSlot ? rawTxt.replace(/\r?\n/g, "") : rawTxt;
@@ -965,8 +1045,9 @@ export async function compilePdfVectorSpecToMasterPptx({
             : rawTxt
           : toNeutralPlaceholderText(cleanedRaw, {
               targetLang: isBackgroundWatermark ? "" : normLang,
-              maxWidthPx: isSpineSlot ? height : width,
+              maxWidthPx: isSpineSlot ? height : t._clampedAgainstChip ? Math.max(24, width - 16) : width,
               fontPt,
+              clampToMaxWidth: Boolean(t._clampedAgainstChip),
             });
 
         textCount++;

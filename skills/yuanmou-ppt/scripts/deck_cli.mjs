@@ -24,6 +24,7 @@ import {
   renderDeckToPngs,
   buildShowcaseGalleryHtml,
   discoverRenderToolchain,
+  decodePngToRgba,
   createBrushPng,
   applyAlphaMaskToImage,
   parsePageSelectionSpec,
@@ -48,8 +49,32 @@ function inspectRenderDeps() {
   const missing = [];
   if (!toolchain.soffice) missing.push("LibreOffice (soffice)");
   if (!toolchain.pdftoppm && !toolchain.hasPypdfium2) missing.push("Poppler (pdftoppm) 或 pypdfium2");
-  const canRender = Boolean(toolchain.soffice && (toolchain.pdftoppm || toolchain.hasPypdfium2));
-  return { toolchain, missing, canRender, installHint: INSTALL_RENDER_HINT };
+  const canRenderLibreOffice = Boolean(toolchain.soffice && (toolchain.pdftoppm || toolchain.hasPypdfium2));
+  const canOoxmlPreview = Boolean(toolchain.python3 && toolchain.hasPillow);
+  const forced = (process.env.YUANMOU_FORCE_PREVIEW_ENGINE || "").trim().toLowerCase();
+  let previewEngine;
+  if (forced === "ooxml" && canOoxmlPreview) {
+    previewEngine = "ooxml-preview";
+  } else if (forced === "node") {
+    previewEngine = "node-layout-audit";
+  } else if (canRenderLibreOffice) {
+    previewEngine = "libreoffice";
+  } else if (canOoxmlPreview) {
+    previewEngine = "ooxml-preview";
+  } else {
+    previewEngine = "node-layout-audit";
+  }
+  const canRender = previewEngine === "libreoffice";
+  const canVisualPreview = previewEngine === "libreoffice" || previewEngine === "ooxml-preview";
+  return {
+    toolchain,
+    missing,
+    canRender,
+    canOoxmlPreview,
+    canVisualPreview,
+    previewEngine,
+    installHint: INSTALL_RENDER_HINT,
+  };
 }
 
 function assertRenderDeps(depInfo = inspectRenderDeps()) {
@@ -60,6 +85,193 @@ function assertRenderDeps(depInfo = inspectRenderDeps()) {
     );
   }
   return depInfo.toolchain;
+}
+
+const OOXML_PREVIEW_NOTICE =
+  "Rendered via zero-LibreOffice native OOXML preview engine (vision_kernel.py). Layout topology, shapes, colors, collisions, and edge fidelity are visually verified; install LibreOffice for final PowerPoint font-metric parity.";
+
+async function renderSlidesForPreview(pptxPath, outDir, depInfo, dpi = 220) {
+  if (depInfo.previewEngine === "libreoffice") {
+    const renderRes = await renderDeckToPngs(pptxPath, { outDir, dpi });
+    return {
+      engine: "libreoffice",
+      pngFiles: numericSortPaths(renderRes.pngFiles || renderRes.pngPaths || []),
+      raw: renderRes,
+    };
+  }
+  if (depInfo.previewEngine === "ooxml-preview") {
+    await fs.mkdir(outDir, { recursive: true });
+    const res = runVisionKernel(
+      "render-ooxml-preview",
+      { pptxPath: path.resolve(pptxPath), outDir: path.resolve(outDir), width: 1280, height: 720 },
+      depInfo.toolchain.python3
+    );
+    return {
+      engine: "ooxml-preview",
+      pngFiles: numericSortPaths(res.pngFiles || []),
+      raw: res,
+    };
+  }
+  return null;
+}
+
+/**
+ * Tier-3 zero-Python/zero-LibreOffice fallback: projects reference PNG foreground mass and
+ * OOXML element bounding boxes onto a 64x36 spatial grid to block blank/abandoned layouts
+ * and giant table-imposter substitutions even in pure-Node sandboxes.
+ */
+async function runNodeCoarseLayoutAudit(inspection, refFiles) {
+  const GW = 64;
+  const GH = 36;
+  const slideW = Math.max(1, inspection.slideSize?.width || 1280);
+  const slideH = Math.max(1, inspection.slideSize?.height || 720);
+  const slideArea = slideW * slideH;
+  const count = Math.min(inspection.records.length, refFiles.length);
+  const pairs = [];
+  const issues = [];
+
+  for (let i = 0; i < count; i++) {
+    const rec = inspection.records[i];
+    const refPath = refFiles[i];
+    const refName = path.basename(refPath);
+    let raw;
+    try {
+      raw = await fs.readFile(refPath);
+    } catch {
+      continue;
+    }
+    // Pure-Node decoder handles PNG natively (89 50 4E 47)
+    if (raw.length < 8 || raw[0] !== 0x89 || raw[1] !== 0x50 || raw[2] !== 0x4e || raw[3] !== 0x47) {
+      continue;
+    }
+    let img;
+    try {
+      img = decodePngToRgba(raw);
+    } catch {
+      continue;
+    }
+    const { width, height, rgba: data } = img;
+    if (!data || width < 16 || height < 16) continue;
+
+    // Estimate canvas background RGB from border ring samples
+    let bgR = 0, bgG = 0, bgB = 0, bgN = 0;
+    const samplePx = (px, py) => {
+      const idx = (Math.min(height - 1, Math.max(0, py)) * width + Math.min(width - 1, Math.max(0, px))) * 4;
+      bgR += data[idx];
+      bgG += data[idx + 1];
+      bgB += data[idx + 2];
+      bgN++;
+    };
+    for (let s = 0; s < 12; s++) {
+      const rx = Math.round(((s + 0.5) / 12) * (width - 1));
+      const ry = Math.round(((s + 0.5) / 12) * (height - 1));
+      samplePx(rx, 2);
+      samplePx(rx, height - 3);
+      samplePx(2, ry);
+      samplePx(width - 3, ry);
+    }
+    bgR /= Math.max(1, bgN);
+    bgG /= Math.max(1, bgN);
+    bgB /= Math.max(1, bgN);
+
+    const refGrid = new Uint8Array(GW * GH);
+    let refActive = 0;
+    for (let gy = 0; gy < GH; gy++) {
+      const y0 = Math.floor((gy * height) / GH);
+      const y1 = Math.max(y0 + 1, Math.floor(((gy + 1) * height) / GH));
+      for (let gx = 0; gx < GW; gx++) {
+        const x0 = Math.floor((gx * width) / GW);
+        const x1 = Math.max(x0 + 1, Math.floor(((gx + 1) * width) / GW));
+        let distSum = 0;
+        let minL = 255;
+        let maxL = 0;
+        let samples = 0;
+        const stepY = Math.max(1, Math.floor((y1 - y0) / 3));
+        const stepX = Math.max(1, Math.floor((x1 - x0) / 3));
+        for (let py = y0; py < y1; py += stepY) {
+          for (let px = x0; px < x1; px += stepX) {
+            const idx = (py * width + px) * 4;
+            const r = data[idx], g = data[idx + 1], b = data[idx + 2];
+            distSum += (Math.abs(r - bgR) + Math.abs(g - bgG) + Math.abs(b - bgB)) / 3;
+            const l = 0.299 * r + 0.587 * g + 0.114 * b;
+            if (l < minL) minL = l;
+            if (l > maxL) maxL = l;
+            samples++;
+          }
+        }
+        const meanDist = distSum / Math.max(1, samples);
+        if (meanDist >= 24 || maxL - minL >= 28) {
+          refGrid[gy * GW + gx] = 1;
+          refActive++;
+        }
+      }
+    }
+
+    const genGrid = new Uint8Array(GW * GH);
+    let tableArea = 0;
+    let nonTableVisuals = 0;
+    for (const el of rec.elements || []) {
+      const pos = el.position;
+      if (!pos || pos.width <= 0 || pos.height <= 0) continue;
+      const area = pos.width * pos.height;
+      if (area >= slideArea * 0.88 && el.kind !== "table") continue;
+      if (el.kind === "table") {
+        tableArea += area;
+      } else {
+        nonTableVisuals++;
+      }
+      const ex = pos.left ?? pos.x ?? 0;
+      const ey = pos.top ?? pos.y ?? 0;
+      const gx0 = Math.max(0, Math.floor((ex / slideW) * GW));
+      const gy0 = Math.max(0, Math.floor((ey / slideH) * GH));
+      const gx1 = Math.min(GW - 1, Math.floor(((ex + pos.width) / slideW) * GW));
+      const gy1 = Math.min(GH - 1, Math.floor(((ey + pos.height) / slideH) * GH));
+      for (let gy = gy0; gy <= gy1; gy++) {
+        for (let gx = gx0; gx <= gx1; gx++) {
+          genGrid[gy * GW + gx] = 1;
+        }
+      }
+    }
+
+    let inter = 0, union = 0, genActive = 0;
+    for (let k = 0; k < GW * GH; k++) {
+      const r = refGrid[k], g = genGrid[k];
+      if (g) genActive++;
+      if (r && g) inter++;
+      if (r || g) union++;
+    }
+    const refMassPct = Number(((refActive * 100) / (GW * GH)).toFixed(1));
+    const genMassPct = Number(((genActive * 100) / (GW * GH)).toFixed(1));
+    const coarseIoUPct = union > 0 ? Number(((inter * 100) / union).toFixed(1)) : 100.0;
+    const tableAreaPct = Number(((tableArea * 100) / slideArea).toFixed(1));
+    pairs.push({ slide: rec.slide, refName, coarseIoUPct, refMassPct, genMassPct, tableAreaPct });
+
+    if (refMassPct >= 10.0 && coarseIoUPct < 22.0) {
+      issues.push({
+        code: "node_coarse_layout_drift",
+        slide: rec.slide,
+        refName,
+        coarseIoUPct,
+        refMassPct,
+        genMassPct,
+        message: `Slide ${rec.slide} ("${refName}") pure-Node 64x36 spatial block-mass IoU is ${coarseIoUPct}% (<22% floor; ref mass ${refMassPct}%, gen mass ${genMassPct}%) — layout topology abandoned or severely drifted`,
+      });
+    } else if (tableAreaPct >= 35.0 && (coarseIoUPct < 36.0 || nonTableVisuals <= 3)) {
+      issues.push({
+        code: "node_table_imposter",
+        slide: rec.slide,
+        refName,
+        tableAreaPct,
+        coarseIoUPct,
+        message: `Slide ${rec.slide} ("${refName}") replaced layout with a giant ${tableAreaPct}% table (coarse IoU ${coarseIoUPct}%) — rebuild the reference visual diagram instead of substituting a generic table`,
+      });
+    }
+  }
+
+  const avgCoarseIoUPct = pairs.length
+    ? Number((pairs.reduce((a, p) => a + p.coarseIoUPct, 0) / pairs.length).toFixed(1))
+    : null;
+  return { comparedCount: pairs.length, avgCoarseIoUPct, pairs, issues };
 }
 
 async function sha256File(filePath) {
@@ -319,7 +531,12 @@ async function main() {
           ok: true,
           version: KIT_VERSION,
           node: process.versions.node,
-          mode: depInfo.canRender ? "full-visual" : "code-gates-only",
+          mode: depInfo.canRender
+            ? "full-visual"
+            : depInfo.canVisualPreview
+              ? "ooxml-preview"
+              : "code-gates-only",
+          previewEngine: depInfo.previewEngine,
           toolchain,
           missingRenderDeps: depInfo.missing,
           installHint: depInfo.missing.length > 0 ? depInfo.installHint : null,
@@ -505,12 +722,29 @@ async function main() {
   }
 
   if (cmd === "render") {
-    assertRenderDeps(depInfo);
-    const res = await renderDeckToPngs(values.pptx || positionals[1], {
-      outDir: values.out,
-      dpi: values.dpi ? Number(values.dpi) : 220,
-    });
-    console.log(JSON.stringify(res, null, 2));
+    if (values["require-render"] || !depInfo.canVisualPreview) {
+      assertRenderDeps(depInfo);
+    }
+    const pptxTarget = path.resolve(values.pptx || positionals[1] || "");
+    const outDir = path.resolve(values.out || path.join(path.dirname(pptxTarget), "slides_png"));
+    const res = await renderSlidesForPreview(pptxTarget, outDir, depInfo, values.dpi ? Number(values.dpi) : 220);
+    if (res.engine === "libreoffice") {
+      console.log(JSON.stringify({ renderer: "libreoffice", ...res.raw }, null, 2));
+    } else {
+      console.log(
+        JSON.stringify(
+          {
+            renderer: "ooxml-preview",
+            outDir,
+            slideCount: res.pngFiles.length,
+            pngFiles: res.pngFiles,
+            notice: OOXML_PREVIEW_NOTICE,
+          },
+          null,
+          2
+        )
+      );
+    }
     return;
   }
 
@@ -908,26 +1142,31 @@ async function main() {
         : null;
     const refCountAuditPassed = !refCountMismatch;
 
-    if (!depInfo.canRender) {
+    if (!depInfo.canVisualPreview) {
       if (values["require-render"]) assertRenderDeps(depInfo);
       const unslottedSlides = masterInventory.filter((m) => m.namedSlots.length === 0).map((m) => m.masterSlide);
       const enforceSlots = !Boolean(values["allow-unslotted"]);
       const slotContractPassed = unslottedSlides.length === 0;
+      const nodeAudit = refFiles.length > 0 ? await runNodeCoarseLayoutAudit(inspection, refFiles) : null;
+      const lowFidelityIssues = nodeAudit?.issues || [];
+      const fidelityAuditPassed = lowFidelityIssues.length === 0;
       const passed =
         validation.passed &&
         refCountAuditPassed &&
+        fidelityAuditPassed &&
         (!enforceSlots || slotContractPassed) &&
         structuralCollapseAudit.passed;
       const manifestPath = path.join(outDir, "master_verified.json");
       const receipt = {
         schema: "yuanmou.master.verified/v1",
         passed,
-        verificationMode: "code-gates-only",
+        verificationMode: nodeAudit && nodeAudit.comparedCount > 0 ? "node-layout-audit" : "code-gates-only",
+        visualRenderer: "node-layout-audit",
         masterPptx: masterPath,
         masterSha256: validation.sha256,
         masterCount: masterInventory.length,
         refCount: refFiles.length,
-        comparedSlideCount: 0,
+        comparedSlideCount: nodeAudit?.comparedCount || 0,
         refCountAuditPassed,
         refCountMismatch,
         masterInventory,
@@ -935,8 +1174,9 @@ async function main() {
         unslottedSlides,
         structuralCollapsePassed: structuralCollapseAudit.passed,
         structuralCollapseAudit,
-        fidelityAuditPassed: true,
-        lowFidelityIssues: [],
+        nodeLayoutAudit: nodeAudit,
+        fidelityAuditPassed,
+        lowFidelityIssues,
         angleAuditPassed: true,
         angleMismatches: [],
       };
@@ -946,11 +1186,16 @@ async function main() {
       return;
     }
 
-    const renderRes = await renderDeckToPngs(masterPath, {
-      outDir: path.join(outDir, "master_slides_png"),
-      dpi: values.dpi ? Number(values.dpi) : 220,
-    });
-    const renderedPngs = numericSortPaths(renderRes.pngFiles || renderRes.pngPaths || []);
+    if (values["require-render"] && !depInfo.canRender) {
+      assertRenderDeps(depInfo);
+    }
+    const renderRes = await renderSlidesForPreview(
+      masterPath,
+      path.join(outDir, "master_slides_png"),
+      depInfo,
+      values.dpi ? Number(values.dpi) : 220
+    );
+    const renderedPngs = renderRes.pngFiles;
 
     let multi = null;
     let comparePdf = null;
@@ -1124,10 +1369,20 @@ async function main() {
       missingPhotoSlotIssues.length === 0 &&
       (!enforceSlots || slotContractPassed) &&
       structuralCollapseAudit.passed;
+    const verificationMode =
+      renderRes.engine === "libreoffice"
+        ? enableXray
+          ? "full-visual-xray"
+          : "full-visual"
+        : enableXray
+          ? "ooxml-preview-xray"
+          : "ooxml-preview";
     const receipt = {
       schema: "yuanmou.master.verified/v1",
       passed,
-      verificationMode: enableXray ? "full-visual-xray" : "full-visual",
+      verificationMode,
+      visualRenderer: renderRes.engine,
+      ...(renderRes.engine === "ooxml-preview" ? { previewNotice: OOXML_PREVIEW_NOTICE } : {}),
       masterPptx: masterPath,
       masterSha256: validation.sha256,
       masterCount: renderedPngs.length,
@@ -1259,12 +1514,14 @@ async function main() {
         }
         if (
           !values["allow-unverified-master"] &&
-          depInfo.canRender &&
+          depInfo.canVisualPreview &&
           (values["ref-dir"] || values.ref)
         ) {
           const expectedCompared = Math.max(1, Number(parsed.masterCount || 1));
           const actualCompared = Number(parsed.comparedSlideCount ?? 0);
-          if (parsed.verificationMode === "code-gates-only" || actualCompared < expectedCompared) {
+          const uncomparedMode =
+            parsed.verificationMode === "code-gates-only" || parsed.verificationMode === "node-layout-audit";
+          if (uncomparedMode || actualCompared < expectedCompared) {
             throw new Error(
               `[MASTER_RECEIPT_UNCOMPARED] Phase-1 receipt "${foundReceiptPath}" was NOT visually compared against references (mode=${parsed.verificationMode}, comparedSlideCount=${actualCompared}/${expectedCompared}) — re-run \`verify-master --pptx ... --ref-dir ...\` before Phase 2!`
             );
@@ -1383,23 +1640,41 @@ async function main() {
       }
     }
 
-    // 3) Render all slides via LibreOffice + Poppler/pypdfium2 (graceful code-gates-only fallback if render deps missing)
-    if (!depInfo.canRender) {
+    // 3) Render all slides via Tier-1 LibreOffice OR Tier-2 zero-LibreOffice native OOXML preview (Tier-3 code-gates/node-layout fallback if neither exists)
+    if (!depInfo.canVisualPreview) {
       if (values["require-render"]) {
         assertRenderDeps(depInfo);
+      }
+      let nodeLayoutAudit = null;
+      if (values["ref-dir"]) {
+        const refDirAbs = path.resolve(values["ref-dir"]);
+        if (existsSync(refDirAbs)) {
+          const refFilesNode = numericSortPaths(
+            (await fs.readdir(refDirAbs))
+              .filter((f) => /\.(png|jpe?g|webp)$/i.test(f))
+              .map((f) => path.join(refDirAbs, f))
+          );
+          if (refFilesNode.length > 0) {
+            const { inspection } = await inspectTemplateDeck({ pptxPath: targetPptx });
+            nodeLayoutAudit = await runNodeCoarseLayoutAudit(inspection, refFilesNode);
+          }
+        }
       }
       console.log(
         JSON.stringify(
           {
             passed: validation.passed,
-            verificationMode: "code-gates-only",
+            verificationMode:
+              nodeLayoutAudit && nodeLayoutAudit.comparedCount > 0 ? "node-layout-audit" : "code-gates-only",
             visualVerified: false,
+            visualRenderer: "node-layout-audit",
             pptx: targetPptx,
             archivedPreviousPptx,
             masterReceipt,
             masterAudit,
             twoStageAudit,
             structuralCollapseAudit,
+            nodeLayoutAudit,
             gates: validation.gates,
             failCount: validation.failCount,
             warnCount: validation.warnCount,
@@ -1410,7 +1685,7 @@ async function main() {
               missingDeps: depInfo.missing,
               installHint: depInfo.installHint,
               notice:
-                "All 6 static gate groups passed and PPTX was published, but visual rendering was skipped due to missing render dependencies. Report this truthfully and do NOT fabricate visual previews.",
+                "All 6 static gate groups passed and PPTX was published, but visual rendering was skipped due to missing LibreOffice and Python Pillow. Report this truthfully and do NOT fabricate visual previews.",
             },
             renderedSlides: [],
             qaSheetPng: null,
@@ -1426,14 +1701,15 @@ async function main() {
       return;
     }
 
+    if (values["require-render"] && !depInfo.canRender) {
+      assertRenderDeps(depInfo);
+    }
+
     const renderDir = path.join(outDir, "slides_png");
-    const renderRes = await renderDeckToPngs(targetPptx, {
-      outDir: renderDir,
-      dpi: values.dpi ? Number(values.dpi) : 220,
-    });
+    const renderRes = await renderSlidesForPreview(targetPptx, renderDir, depInfo, values.dpi ? Number(values.dpi) : 220);
 
     // 4) Stitch 1-image QA contact sheet ONLY when no `--ref-dir` compare batches exist (avoids redundant postage-stamp renders & token waste)
-    const renderedPngs = renderRes.pngFiles || renderRes.pngPaths || [];
+    const renderedPngs = renderRes.pngFiles;
     let qaSheet = null;
     if (renderedPngs.length > 0 && toolchain.hasPillow && !values["ref-dir"]) {
       qaSheet = runVisionKernel(
@@ -1567,8 +1843,20 @@ async function main() {
       JSON.stringify(
         {
           passed: validation.passed,
-          verificationMode: "full-visual",
+          verificationMode: renderRes.engine === "libreoffice" ? "full-visual" : "ooxml-preview",
           visualVerified: true,
+          visualRenderer: renderRes.engine,
+          ...(renderRes.engine === "ooxml-preview"
+            ? {
+                visualVerification: {
+                  status: "ooxml_preview",
+                  renderer: "ooxml-preview",
+                  missingDeps: depInfo.missing,
+                  installHint: depInfo.installHint,
+                  notice: OOXML_PREVIEW_NOTICE,
+                },
+              }
+            : {}),
           pptx: targetPptx,
           archivedPreviousPptx,
           archivedPreviousPdf,

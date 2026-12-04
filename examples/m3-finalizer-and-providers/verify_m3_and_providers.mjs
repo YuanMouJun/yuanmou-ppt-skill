@@ -4167,12 +4167,18 @@ async function testRedTeamFidelityAndReceiptHardeningV073() {
       assert.ok((rt4.stderr || "").includes("MASTER_RECEIPT_INVALID"), `Expected MASTER_RECEIPT_INVALID, got: ${rt4.stderr}`);
     }
 
-    // Full-visual Red-Team & Blue-Team tests (when LibreOffice + Pillow are installed)
+    // Visual Red-Team & Blue-Team tests (runs under BOTH Tier-1 full-visual AND Tier-2 zero-LibreOffice ooxml-preview!)
     const envCheck = spawnSync(process.execPath, [deckCliPath, "check-env", "--no-update-check"], { encoding: "utf8" });
     const envJson = envCheck.status === 0 ? JSON.parse(envCheck.stdout) : null;
-    if (envJson?.mode === "full-visual" && envJson?.toolchain?.hasPillow) {
-      // Render `good_master.pptx` to get an exact 1:1 ground-truth reference PNG
-      const renderedGood = await renderDeckToPngs(goodMasterPath, { outDir: path.join(tmpDir, "good_ref_render"), dpi: 150 });
+    if ((envJson?.mode === "full-visual" || envJson?.mode === "ooxml-preview") && envJson?.toolchain?.hasPillow) {
+      // Render `good_master.pptx` via deck_cli `render` (auto-routes LibreOffice OR ooxml-preview) for exact 1:1 ref PNG
+      const renderCli = spawnSync(
+        process.execPath,
+        [deckCliPath, "render", "--pptx", goodMasterPath, "--out", path.join(tmpDir, "good_ref_render"), "--dpi", "150"],
+        { encoding: "utf8" }
+      );
+      assert.equal(renderCli.status, 0, `deck_cli render failed:\n${renderCli.stderr}`);
+      const renderedGood = JSON.parse(renderCli.stdout);
       const goodRefPng = (renderedGood.pngFiles || renderedGood.pngPaths)[0];
       const goodRefDir = path.join(tmpDir, "good_refs");
       await fs.mkdir(goodRefDir, { recursive: true });
@@ -4302,6 +4308,306 @@ async function testRedTeamFidelityAndReceiptHardeningV073() {
   }
 }
 
+async function testV080ZeroLibreOfficeAndUnifiedSceneUpgrades() {
+  console.log("=== [P] Verifying v0.8.0 3-Tier Visual Preview, Unified Scene Collision/Image-Occlusion, Concise Gradients/Shadows & Vector PDF Compiler Fixes ===");
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "ym_v080_"));
+  const deckCliPath = path.join(REPO_ROOT, "skills/yuanmou-ppt/scripts/deck_cli.mjs");
+  try {
+    // P1: Concise 1-line `linear(135deg, #A, #B)` + `shadow: "card"|"sm"|"md"|"lg"` XML compilation
+    {
+      const d = Presentation.create({ title: "Concise Ergonomics" });
+      const s = d.slides.add({ background: "#FFFFFF" });
+      s.shapes.add({
+        name: "slot:card1",
+        geometry: "roundRect",
+        borderRadius: 14,
+        left: 80,
+        top: 120,
+        width: 340,
+        height: 180,
+        fill: "linear(135deg, #FF2442, #FF758F)",
+        shadow: "card",
+        text: "极简语法卡片",
+        textStyle: { fontSize: 18, bold: true, color: "#FFFFFF", alignment: "center", verticalAlignment: "middle" },
+      });
+      s.shapes.add({
+        name: "slot:card2",
+        geometry: "roundRect",
+        borderRadius: 14,
+        left: 480,
+        top: 120,
+        width: 340,
+        height: 180,
+        fill: "#0F172A",
+        shadow: "lg",
+        text: "阴影简写测试",
+        textStyle: { fontSize: 18, bold: true, color: "#FFFFFF", alignment: "center", verticalAlignment: "middle" },
+      });
+      const buf = d.toPptxBuffer();
+      const xml = readZipBuffer(buf).get("ppt/slides/slide1.xml").toString("utf8");
+      assert.ok(xml.includes("<a:gradFill"), "fill: linear(135deg, ...) must emit <a:gradFill>");
+      assert.ok(xml.includes("<a:outerShdw"), "shadow: card/lg must emit <a:outerShdw>");
+      const rep = await validateDeckBuffer(buf, { antiSlop: "fail" });
+      assert.equal(rep.passed, true, `Concise ergonomics slide must pass gates: ${JSON.stringify(rep.issues)}`);
+    }
+
+    // P2: Unified scene `text_box_collision` catching wide transparent title smashing small top-right chrome pill (S02 bug),
+    // while keeping genuine painted large cards with interior title intact!
+    {
+      const badS02 = Presentation.create({ title: "S02 Title Logo Smash" });
+      const s = badS02.slides.add({ background: "#FFFFFF" });
+      s.shapes.add({
+        name: "slot:title",
+        geometry: "textbox",
+        left: 60,
+        top: 30,
+        width: 1120,
+        height: 48,
+        text: "这是一个超宽标题直接横穿右上角品牌胶囊徽章",
+        textStyle: { fontSize: 24, bold: true, color: "#111827" },
+      });
+      s.shapes.add({
+        name: "chrome:brand_pill",
+        geometry: "roundRect",
+        borderRadius: 14,
+        left: 1090,
+        top: 32,
+        width: 130,
+        height: 36,
+        fill: "#FF2442",
+        text: "BRAND",
+        textStyle: { fontSize: 12, bold: true, color: "#FFFFFF", alignment: "center", verticalAlignment: "middle" },
+      });
+      const badRep = await validateDeckBuffer(badS02.toPptxBuffer(), { antiSlop: "fail" });
+      assert.equal(badRep.passed, false, "Wide transparent title colliding with smaller top-right chrome pill MUST FAIL");
+      assert.ok(badRep.issues.some((i) => i.code === "text_box_collision"), `Expected text_box_collision, got ${JSON.stringify(badRep.issues)}`);
+
+      const goodCard = Presentation.create({ title: "Painted Large Card Control" });
+      const gs = goodCard.slides.add({ background: "#F8FAFC" });
+      gs.shapes.add({
+        name: "decor:big_card",
+        geometry: "roundRect",
+        borderRadius: 12,
+        left: 80,
+        top: 120,
+        width: 520,
+        height: 260,
+        fill: "#FFFFFF",
+        line: { color: "#E2E8F0", width: 1 },
+      });
+      gs.shapes.add({
+        name: "slot:card_heading",
+        geometry: "textbox",
+        left: 104,
+        top: 140,
+        width: 300,
+        height: 40,
+        text: "卡片内嵌标题安全合法",
+        textStyle: { fontSize: 18, bold: true, color: "#0F172A" },
+      });
+      const goodRep = await validateDeckBuffer(goodCard.toPptxBuffer(), { antiSlop: "fail" });
+      assert.equal(goodRep.passed, true, `Painted large card with interior title must pass: ${JSON.stringify(goodRep.issues)}`);
+    }
+
+    // P3: Unified scene `z_order_image_occluded` (opaque foreground burying slot:* <p:pic> FAILS; translucent scrim & full-bleed PASS)
+    const dummyImg = path.join(tmpDir, "slot_photo.png");
+    await makeNeutralPlaceholderPng(dummyImg, 360, 240);
+    {
+      const badImg = Presentation.create({ title: "Buried Image Slot" });
+      const bs = badImg.slides.add({ background: "#FFFFFF" });
+      bs.images.add({ name: "slot:product_photo", path: dummyImg, left: 100, top: 140, width: 380, height: 260 });
+      bs.shapes.add({
+        name: "decor:opaque_blocker",
+        geometry: "rect",
+        left: 90,
+        top: 130,
+        width: 400,
+        height: 280,
+        fill: "#1E293B",
+        line: { fill: "none" },
+      });
+      const badImgRep = await validateDeckBuffer(badImg.toPptxBuffer(), { antiSlop: "fail" });
+      assert.equal(badImgRep.passed, false, "Opaque shape burying >=55% of slot:* image MUST FAIL z_order_image_occluded");
+      assert.ok(badImgRep.issues.some((i) => i.code === "z_order_image_occluded"), `Expected z_order_image_occluded, got ${JSON.stringify(badImgRep.issues)}`);
+
+      const scrimOk = Presentation.create({ title: "Translucent Scrim Over Photo OK" });
+      const okS = scrimOk.slides.add({ background: "#FFFFFF" });
+      okS.images.add({ name: "slot:product_photo", path: dummyImg, left: 100, top: 140, width: 380, height: 260 });
+      okS.shapes.add({
+        name: "decor:scrim",
+        geometry: "rect",
+        left: 100,
+        top: 140,
+        width: 380,
+        height: 260,
+        fill: { color: "#0B1120", opacity: 0.45 },
+        line: { fill: "none" },
+      });
+      const okScrimRep = await validateDeckBuffer(scrimOk.toPptxBuffer(), { antiSlop: "fail" });
+      assert.equal(okScrimRep.passed, true, `Translucent scrim over photo must pass: ${JSON.stringify(okScrimRep.issues)}`);
+    }
+
+    // P4: Vector PDF compiler fixes (multi-text banner non-fusion + small hollowFrame fusion + tiny ellipse bubble)
+    {
+      const synthPages = [
+        {
+          page: 1,
+          pdfKind: "vector",
+          slideBgHex: "#FFFFFF",
+          drawings: [
+            // Wide dark banner containing TWO distinct white text runs (must NOT fuse banner with text[0] and bury text[1]!)
+            { x: 60, y: 40, w: 1160, h: 72, fill: "#111827", fillOpacity: 1, stroke: null, strokeW: 0, isCapsule: false, zOrder: 1 },
+            // Small hollow dashed frame containing ONE short label (should fuse cleanly into slot:chip_* without nested_textbox_in_shape!)
+            { x: 100, y: 220, w: 210, h: 64, fill: null, fillOpacity: 0, stroke: "#DC2626", strokeW: 1.5, dashed: true, isHollowFrame: true, zOrder: 2 },
+            // Tiny recovered ellipse bubble from WPS scatter plot
+            { x: 420, y: 230, w: 34, h: 34, fill: "#E11D48", fillOpacity: 1, stroke: null, strokeW: 0, isEllipse: true, zOrder: 3 },
+          ],
+          texts: [
+            { x: 84, y: 54, w: 420, h: 44, text: "左侧大横幅标题文本", fontPt: 20, bold: true, color: "#FFFFFF", align: "left", zOrder: 10 },
+            { x: 740, y: 56, w: 440, h: 40, text: "右侧并列白色副标题", fontPt: 16, bold: false, color: "#FFFFFF", align: "right", zOrder: 11 },
+            { x: 116, y: 236, w: 178, h: 32, text: "虚线框标签", fontPt: 13, bold: true, color: "#DC2626", align: "center", zOrder: 12 },
+            { x: 424, y: 237, w: 26, h: 20, text: "88", fontPt: 10, bold: true, color: "#FFFFFF", align: "center", zOrder: 13 },
+          ],
+          images: [],
+        },
+      ];
+      const synthOut = path.join(tmpDir, "synth_pdf_master.pptx");
+      await compilePdfVectorSpecToMasterPptx({
+        pages: synthPages,
+        outPptxPath: synthOut,
+        placeholdersDir: path.join(tmpDir, "synth_ph"),
+      });
+      const synthBuf = await fs.readFile(synthOut);
+      const synthRep = await validateDeckBuffer(synthBuf, { masterMode: true, antiSlop: "off" });
+      assert.equal(synthRep.passed, true, `Vector PDF compiler regression must produce 0 errors: ${JSON.stringify(synthRep.issues)}`);
+      const sXml = readZipBuffer(synthBuf).get("ppt/slides/slide1.xml").toString("utf8");
+      assert.ok(sXml.includes('prst="ellipse"'), "Tiny recovered bubble must compile to native OOXML ellipse");
+    }
+
+    // P5 & P6: Tier-2 (`ooxml-preview`) AND Tier-3 (`node-layout-audit`) end-to-end verification!
+    {
+      const faithful = Presentation.create({ title: "Faithful 3-Tier Master" });
+      const fm = faithful.slides.add({ background: "#F8FAFC" });
+      fm.shapes.add({ name: "slot:title", left: 60, top: 36, width: 760, height: 48, text: "三层渲染回归测试", textStyle: { fontSize: 26, bold: true, color: "#0F172A" } });
+      fm.shapes.add({ name: "decor:circle", geometry: "ellipse", left: 100, top: 160, width: 280, height: 280, fill: "linear(135deg, #FF2442, #FF758F)", shadow: "card" });
+      fm.shapes.add({ name: "decor:chevron", geometry: "chevron", left: 460, top: 200, width: 260, height: 180, fill: "#1D4ED8" });
+      fm.shapes.add({ name: "slot:card", left: 800, top: 160, width: 380, height: 280, fill: "#FFFFFF", line: { color: "#CBD5E1", width: 1.5 }, text: "右侧要点占位内容", textStyle: { fontSize: 16, color: "#1E293B" } });
+      const fDir = path.join(tmpDir, "tier_test");
+      await fs.mkdir(fDir, { recursive: true });
+      const fMasterPath = path.join(fDir, "masters.pptx");
+      await faithful.save(fMasterPath);
+
+      const blankMaster = Presentation.create({ title: "Blank Master" });
+      blankMaster.slides.add({ background: "#FFFFFF" }).shapes.add({
+        name: "slot:title", left: 60, top: 36, width: 320, height: 40, text: "空壳页", textStyle: { fontSize: 20, color: "#111827" },
+      });
+      const blankPath = path.join(fDir, "blank.pptx");
+      await blankMaster.save(blankPath);
+
+      const tableImposter = Presentation.create({ title: "Giant Table Imposter" });
+      const ts = tableImposter.slides.add({ background: "#FFFFFF" });
+      ts.shapes.add({ name: "slot:title", left: 60, top: 36, width: 420, height: 40, text: "表格替代图解", textStyle: { fontSize: 20, color: "#111827" } });
+      ts.tables.add({
+        left: 80, top: 140, width: 1120, height: 480,
+        columnTracks: [fixed(180), fr(1), fr(1)],
+        values: [["维度", "指标A", "指标B"], ["行1", "10", "20"], ["行2", "30", "40"], ["行3", "50", "60"]],
+      });
+      const tableImpPath = path.join(fDir, "table_imposter.pptx");
+      await tableImposter.save(tableImpPath);
+
+      // Force Tier-2 ooxml-preview (when Pillow exists)
+      const pyCheck = spawnSync("python3", ["-c", "import PIL"], { encoding: "utf8" });
+      if (pyCheck.status === 0) {
+        const ooxmlEnv = { ...process.env, YUANMOU_FORCE_PREVIEW_ENGINE: "ooxml" };
+        const refRender = spawnSync(
+          process.execPath,
+          [deckCliPath, "render", "--pptx", fMasterPath, "--out", path.join(fDir, "ooxml_refs")],
+          { env: ooxmlEnv, encoding: "utf8" }
+        );
+        assert.equal(refRender.status, 0, `ooxml render failed:\n${refRender.stderr}`);
+        const refRenderJson = JSON.parse(refRender.stdout);
+        assert.equal(refRenderJson.renderer, "ooxml-preview");
+        assert.equal(refRenderJson.pngFiles.length, 1);
+
+        // Tier-2 verify-master PASS on faithful master
+        const vm2 = spawnSync(
+          process.execPath,
+          [deckCliPath, "verify-master", "--pptx", fMasterPath, "--ref-dir", path.join(fDir, "ooxml_refs"), "--out", path.join(fDir, "qa_master")],
+          { env: ooxmlEnv, encoding: "utf8" }
+        );
+        assert.equal(vm2.status, 0, `Tier-2 ooxml verify-master should pass faithful master:\n${vm2.stderr}\n${vm2.stdout}`);
+        const vm2Json = JSON.parse(vm2.stdout);
+        assert.equal(vm2Json.verificationMode, "ooxml-preview");
+        assert.equal(vm2Json.visualRenderer, "ooxml-preview");
+        const batch0Path = typeof vm2Json.compareBatches[0] === "string" ? vm2Json.compareBatches[0] : (vm2Json.compareBatches[0]?.jpgPath || vm2Json.compareBatches[0]?.path);
+        assert.ok(vm2Json.compareBatches.length === 1 && batch0Path && (await fs.stat(batch0Path)).size > 5000);
+
+        // Tier-2 verify-master FAIL on blank abandoned master
+        const vm2Bad = spawnSync(
+          process.execPath,
+          [deckCliPath, "verify-master", "--pptx", blankPath, "--ref-dir", path.join(fDir, "ooxml_refs"), "--out", path.join(fDir, "qa_blank")],
+          { env: ooxmlEnv, encoding: "utf8" }
+        );
+        assert.notEqual(vm2Bad.status, 0, "Tier-2 ooxml verify-master must block blank abandoned master");
+        assert.ok(JSON.parse(vm2Bad.stdout).lowFidelityIssues.some((i) => i.code === "low_edge_fidelity_slide"));
+
+        // Tier-2 Phase-2 verify --master accepts ooxml-preview receipt & emits visual compare_batch
+        const filled = Presentation.create({ title: "Filled 3-Tier Candidate" });
+        const fc = filled.slides.add({ background: "#F8FAFC" });
+        fc.shapes.add({ name: "slot:title", left: 60, top: 36, width: 760, height: 48, text: "正式业务标题：无LibreOffice三层渲染闭环", textStyle: { fontSize: 26, bold: true, color: "#0F172A" } });
+        fc.shapes.add({ name: "decor:circle", geometry: "ellipse", left: 100, top: 160, width: 280, height: 280, fill: "linear(135deg, #FF2442, #FF758F)", shadow: "card" });
+        fc.shapes.add({ name: "decor:chevron", geometry: "chevron", left: 460, top: 200, width: 260, height: 180, fill: "#1D4ED8" });
+        fc.shapes.add({ name: "slot:card", left: 800, top: 160, width: 380, height: 280, fill: "#FFFFFF", line: { color: "#CBD5E1", width: 1.5 }, text: "正式填充业务要点，完整保留母版槽位结构", textStyle: { fontSize: 16, color: "#1E293B" } });
+        const fCandPath = path.join(fDir, "candidate.pptx");
+        await filled.save(fCandPath);
+
+        const v2 = spawnSync(
+          process.execPath,
+          [deckCliPath, "verify", "--pptx", fCandPath, "--master", fMasterPath, "--ref-dir", path.join(fDir, "ooxml_refs"), "--out", path.join(fDir, "qa_verify")],
+          { env: ooxmlEnv, encoding: "utf8" }
+        );
+        assert.equal(v2.status, 0, `Tier-2 verify --master should accept ooxml-preview receipt:\n${v2.stderr}\n${v2.stdout}`);
+        const v2Json = JSON.parse(v2.stdout);
+        assert.equal(v2Json.verificationMode, "ooxml-preview");
+        assert.equal(v2Json.visualVerified, true);
+        assert.equal(v2Json.compareBatches.length, 1);
+
+        // Tier-3 pure-Node fallback (`YUANMOU_FORCE_PREVIEW_ENGINE=node`)
+        const nodeEnv = { ...process.env, YUANMOU_FORCE_PREVIEW_ENGINE: "node" };
+        const nOk = spawnSync(
+          process.execPath,
+          [deckCliPath, "verify-master", "--pptx", fMasterPath, "--ref-dir", path.join(fDir, "ooxml_refs"), "--out", path.join(fDir, "qa_node_ok")],
+          { env: nodeEnv, encoding: "utf8" }
+        );
+        assert.equal(nOk.status, 0, `Tier-3 node-layout-audit must pass faithful master:\n${nOk.stderr}\n${nOk.stdout}`);
+        const nOkJson = JSON.parse(nOk.stdout);
+        assert.equal(nOkJson.verificationMode, "node-layout-audit");
+        assert.ok(nOkJson.nodeLayoutAudit?.avgCoarseIoUPct >= 22);
+
+        const nBlank = spawnSync(
+          process.execPath,
+          [deckCliPath, "verify-master", "--pptx", blankPath, "--ref-dir", path.join(fDir, "ooxml_refs"), "--out", path.join(fDir, "qa_node_blank")],
+          { env: nodeEnv, encoding: "utf8" }
+        );
+        assert.notEqual(nBlank.status, 0, "Tier-3 node-layout-audit must reject blank abandoned master");
+        assert.ok(JSON.parse(nBlank.stdout).lowFidelityIssues.some((i) => i.code === "node_coarse_layout_drift"));
+
+        const nTbl = spawnSync(
+          process.execPath,
+          [deckCliPath, "verify-master", "--pptx", tableImpPath, "--ref-dir", path.join(fDir, "ooxml_refs"), "--out", path.join(fDir, "qa_node_tbl")],
+          { env: nodeEnv, encoding: "utf8" }
+        );
+        assert.notEqual(nTbl.status, 0, "Tier-3 node-layout-audit must reject giant table-imposter substitution");
+        assert.ok(JSON.parse(nTbl.stdout).lowFidelityIssues.some((i) => i.code === "node_table_imposter" || i.code === "node_coarse_layout_drift"));
+      }
+    }
+
+    console.log("  [PASS] v0.8.0 Zero-LibreOffice 3-Tier Visual Loop, Unified Scene Gates, Concise Shorthands & Vector PDF Fixes verified!");
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+}
+
 async function main() {
   await testPluggableProviders();
   await testM3Finalizer();
@@ -4318,7 +4624,8 @@ async function main() {
   await testSelectionEngine21CascadeAnd3DOrthogonal();
   await testDecoupledShellGraftChromeDedupAndGrids();
   await testRedTeamFidelityAndReceiptHardeningV073();
-  console.log("\nALL 15 PROVIDER SPI + M3 FINALIZER + SKILL UPDATER + SELECTION ENGINE 2.1 + CROSS-LINGUAL I18N + DIAGRAM FIDELITY + RED-TEAM HARDENING TESTS PASSED!");
+  await testV080ZeroLibreOfficeAndUnifiedSceneUpgrades();
+  console.log("\nALL 16 PROVIDER SPI + M3 FINALIZER + SKILL UPDATER + SELECTION ENGINE 2.1 + CROSS-LINGUAL I18N + DIAGRAM FIDELITY + RED-TEAM + ZERO-LIBREOFFICE 3-TIER TESTS PASSED!");
 }
 
 main().catch((err) => {

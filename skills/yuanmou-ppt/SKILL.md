@@ -1,6 +1,6 @@
 ---
 name: yuanmou-ppt
-version: 0.7.3
+version: 0.8.0
 description: All-in-One Editable PPTX Generator, 1:1 Screenshot/PDF Layout Replica & Cross-Lingual (ZH↔EN) Deck Skill — purpose-built for Marketing Campaigns (IMC), Brand Strategy, Product Launches (GTM), Agency Pitch Decks, and Data-Driven Business Presentations. Powered by zero-dependency native ECMA-376 OOXML engine @yuanmou/pptx-kit with 13,000+ 4A commercial & campaign layouts, two-stage 1:1 vector redraw, lossless .pptx template surgery, style-preserving cross-lingual reflow, embedded .xlsx spreadsheet charts, and 6 automated QA gate groups for coding agents.
 ---
 
@@ -9,7 +9,7 @@ description: All-in-One Editable PPTX Generator, 1:1 Screenshot/PDF Layout Repli
 > **Core Contract**:
 > - **100% Native Editable ECMA-376 OOXML**: Build all text, shapes, masks, `<a:tbl>` tables, speaker notes (`slide.setNotes()`), and embedded-`.xlsx` charts (`s.charts.add`) via `<SKILL_DIR>/scripts/{kit,deck_cli,provider_cli}.mjs`. Never paste full/tiled screenshots as fake slides, never use `python-pptx` or ad-hoc ZIP hacks, and never edit `<SKILL_DIR>` except via `deck_cli.mjs update` upon explicit user request.
 > - **Art Direction & Language**: Match reference `L3` geometry 1:1 while stripping foreign `L1` logos; never add unrequested ink brushes/borders to clean executive/tech slides. Match all copy, charts, notes, and Phase-1 neutral placeholders to the user's target language with dual-script font pairing (`latinFont` + `eaFont`).
-> - **100% Local-First & Honest Offline Fallback**: All compilation and QA run locally with zero upload of user files. If `LibreOffice`/`Poppler` are absent, **never silently download installers/fonts or fabricate preview renders**—`verify` finishes all 6 static code gates and atomically publishes `--final` (`verificationMode: "code-gates-only"`, `visualVerified: false`); state on line 1 that headless rendering was skipped (with `installHint` and `warnings`). Read `references/offline-layout-patterns.md` only when offline, `YUANMOU_OFFLINE=1`, `batch-search` fails/`fallbackRecommended: true`, or user declines templates.
+> - **100% Local-First & Honest 3-Tier Visual Fallback**: All compilation and QA run locally with zero upload of user files. Never silently download installers/fonts or fabricate preview renders: ① when `LibreOffice`+`Poppler`/`pypdfium2` exist, `verify-master`/`verify` run full headless rendering (`full-visual`); ② when LibreOffice is absent/unavailable but Python `Pillow` exists, they automatically run the built-in native OOXML preview renderer (`ooxml-preview`, emitting real `compare_batch_*.jpg` with all edge/photo/collision gates active—report `ooxml-preview` truthfully and note LibreOffice is recommended for final font-metric parity); ③ when both are absent, they run pure-Node 64×36 spatial layout audit + 6 static gates (`node-layout-audit` / `code-gates-only`, `visualVerified: false`)—state this on line 1 with `installHint` and `warnings`. Read `references/offline-layout-patterns.md` only when offline, `YUANMOU_OFFLINE=1`, `batch-search` fails/`fallbackRecommended: true`, or user declines templates.
 
 ## 0. Task Routing
 
@@ -54,7 +54,7 @@ Keep **Phase 1 (pure 1:1 layout skeleton)** strictly decoupled from **Phase 2 (u
 #### Phase 1 · Pure 1:1 Layout Skeleton & Master Sign-Off (Zero Business Copy, Zero Shell/Recolor Mixing)
 1. **Extract Vector Skeletons or Measure Coordinates First**:
    - **PDF Reference**: Run `deck_cli.mjs pdf-to-master --pdf ./ref.pdf [--pages "1-8,13"] --out ./work/phase1`. Clean vector pages compile directly to `masters.pptx` (or `masters_vector.pptx` in `mixed_split` mode); raster and `png_heavy_diagram` pages export `rebuild_refs/` + **`rebuild_grids/` (`1280×720` 100px ruler grids)**. Keep compiled vector slides intact and rebuild only non-vector pages.
-   - **Image / Screenshot Reference**: Run `deck_cli.mjs inspect-ref --ref ./ref.png --out ./work/ref_m1` (or `--ref-dir ./refs --out ./work/ref_grids`) to read exact `1280×720` coordinates, colors, and tilt angles before coding.
+   - **Image / Screenshot Reference**: Run `deck_cli.mjs inspect-ref --ref ./ref.png [--crops "c1:x,y,w,h"] --out ./work/ref_m1` (or `--ref-dir ./refs --out ./work/ref_grids`) to read exact `1280×720` coordinates, colors, **`gradientHint.css` (exact gradient angle & start→end hexes for cards/circles)**, and tilt angles before coding.
 2. **Build in 3–4 Slide Batches Using 4 Visual Composition Archetypes**:
    - **Full-Bleed + Scrim + Hollow Frame**: Full-bleed photo + translucent scrim (`opacity`) + hollow frame with independent inner coordinates; never hide photos under 100% opaque blocks.
    - **Structured Diagrams & Non-Rect Geometry**: Draw real topologies—funnels/trapezoids (`buildRoundedTrapezoidPath`), triangles, concentric/quadrant circles (`ellipse`, `donut`, `blockArc`), chevrons, scatter bubbles on axes, dashed/arrowed return loops (`svgPath` + `viewBox`), linear/radial `<a:gradFill>`, and subtle `shadow`—**never flatten diverse diagrams into generic `roundRect` cards**. (Text-free alpha-masked soft-glow layers that cannot be approximated with `<a:gradFill>` may be isolated on same-palette decks as `decor:fx_*`, strictly zero text/logos/screenshots.)
@@ -68,7 +68,7 @@ Keep **Phase 1 (pure 1:1 layout skeleton)** strictly decoupled from **Phase 2 (u
 
 #### Phase 2 · User-Provided Master Template Shell, Brand Theme Colors & Slot Population
 1. **Assemble onto User-Provided `.pptx` Master Template & Recolor**:
-   - Use **`assembleDeck()`** to retain untouched cover/TOC/divider/closing slides from the user's `.pptx` template losslessly alongside verified `masters.pptx`.
+   - Use **`assembleDeck()`** to **clone** untouched cover/TOC/divider/closing slides directly from the user's `.pptx` template (`{ from: "tpl", slide: k }`)—never manually redraw `.pptx` template pages from scratch—and edit only their text/image slots in place.
    - When interior slides must inherit the user-provided `.pptx` template's interior canvas (logo, footer, background chrome) and brand palette, graft the **already-locked Phase-1 interior body** via **`bodyFrom: { from: "masters", slide: k, stripShellNames: [...], bodyTop, bodyBottom, recolor: { "#OLD": "#BRAND" } }`** (or `slide.recolor()`), preserving every `slot:*` coordinate and rotation 1:1.
 2. **Slot-Fitted Copy, Speaker Notes & Density Alignment**:
    - Mutate **only** named slots via `slide.getSlot("slot:...")` -> `.text.set()` / `.replace({ path, fit: "cover" })` and put rich details in `slide.setNotes("...")`.
@@ -102,7 +102,7 @@ node "<SKILL_DIR>/scripts/deck_cli.mjs" verify --pptx ./work/candidate.pptx --fi
   --out ./work/qa --ref-dir ./refs --pdf ./output/qa_compare.pdf --anti-slop fail
 ```
 
-**Batched Visual QA (`visualVerified: true`)**: Load `<=2` `compare_batch_*.jpg` (`<=8` slides) per turn + check `diff.lowestPages` and `warnings`: ① layout topology fidelity vs reference (use `--xray` only on `<38%` or tilted/masked anomalies) ② tilt direction/angle (`<5°`) & rotated child alignment ③ zero text/chrome occlusion ④ numeric consistency ⑤ zero clipped words, orphan wraps, or unframed dark screenshots. Fix in `./work/candidate.pptx` and re-run `verify`.
+**Batched Visual QA (`visualVerified: true`)**: Load `<=2` `compare_batch_*.jpg` (`<=8` slides) per turn + check `diff.lowestPages` and `warnings`: ① layout topology, **box interior fills (keep hollow dashed frames `fill: "none"` over tinted panels)**, **bold weight & italic slant** vs reference (use `--xray` only on `<38%` or tilted/masked anomalies) ② tilt direction/angle (`<5°`) & rotated child alignment ③ zero text/chrome occlusion ④ numeric consistency ⑤ zero clipped words, orphan wraps, or unframed dark screenshots. Fix in `./work/candidate.pptx` and re-run `verify`.
 
 ## 6. `@yuanmou/pptx-kit` Zero-Source-Read API Cheat Sheet (`px` 1280×720 · `fontSize` in `pt`)
 
@@ -137,8 +137,8 @@ const phone = { left: 112, top: 214, width: 332, height: 516, rotation: 12 };
 s.images.add({ name: "slot:phone_img", path: "./work/ph.png", geometry: "roundRect", borderRadius: 34, ...phone, fit: "cover", line: { fill: "#FFFFFF", width: 10 } });
 s.shapes.add({ name: "decor:notch", geometry: "roundRect", borderRadius: 8, ...placeInRotatedFrame(phone, { left: 110, top: 14, width: 112, height: 14 }), fill: "#FFFFFF", line: { fill: "none" } });
 
-// 3) Diagrams (55+ OOXML shapes: trapezoid, triangle, ellipse, donut, blockArc, chevron, arrows), gradients, svgPath, connectors, tables & .xlsx charts
-s.shapes.add({ name: "slot:tier_1", customPaths: [buildRoundedTrapezoidPath({ width: 320, height: 52, topInset: 0, bottomInset: 26, radius: 10 })], left: 80, top: 200, width: 320, height: 52, fill: "linear-gradient(90deg, #FF2442, #FF758F)", shadow: "shadow-sm", text: "Tier 1", textStyle: { fontSize: 14, bold: true, color: "#FFFFFF", alignment: "center" } });
+// 3) Diagrams (55+ OOXML shapes: trapezoid, triangle, ellipse, donut, blockArc, chevron, arrows), 1-line gradients/shadows (`linear(135deg, #A, #B)`, `shadow: "sm"|"card"|"md"|"lg"`), svgPath, connectors, tables & .xlsx charts
+s.shapes.add({ name: "slot:tier_1", customPaths: [buildRoundedTrapezoidPath({ width: 320, height: 52, topInset: 0, bottomInset: 26, radius: 10 })], left: 80, top: 200, width: 320, height: 52, fill: "linear(135deg, #FF2442, #FF758F)", shadow: "card", text: "Tier 1", textStyle: { fontSize: 14, bold: true, color: "#FFFFFF", alignment: "center" } });
 s.shapes.add({ name: "decor:halo", geometry: "ellipse", left: 60, top: 140, width: 360, height: 360, fill: { type: "radial", stops: [{ offset: 0, color: "#FF4C6C", opacity: 0.32 }, { offset: 1, color: "#FF4C6C", opacity: 0 }] }, line: { fill: "none" } });
 s.shapes.add({ name: "decor:loop", svgPath: "M 0 0 L 0 42 L 260 42 L 260 6", viewBox: [0, 0, 260, 42], left: 120, top: 480, width: 260, height: 42, fill: "none", line: { color: "#E85D04", width: 2, style: "dashed", tail: { type: "triangle", width: "med", length: "med" } } });
 s.shapes.add({ name: "decor:link", geometry: "connector", kind: "straight", startPoint: { x: 260, y: 300 }, endPoint: { x: 640, y: 300 }, line: { color: "#E85D04", width: 2, style: "dashed" }, tail: { type: "triangle", width: "med", length: "med" } });

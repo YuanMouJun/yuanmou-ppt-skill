@@ -5,6 +5,7 @@
 import json
 import math
 import os
+import re
 import sys
 
 
@@ -166,13 +167,16 @@ def _extract_raw_item_segments(raw_items, sx, sy):
 def detect_hollow_frame_path(raw_items, sx, sy, bx, by, bw, bh):
     """
     Detects PPT/WPS-exported dashed or thin solid rounded/rectangular outlines baked into PDF
-    as high-segment filled paths (`opCount >= 24`, `fill != None`, `stroke == None`), preventing
-    them from collapsing into opaque solid-colored rectangles that bury inner cards & text!
+    as filled paths (either high-segment dashed outlines `opCount >= 20` or 2-subpath concentric
+    rectangular border rings `opCount >= 8` with `jumps >= 1`), preventing them from collapsing
+    into opaque solid-colored rectangles that bury inner cards & text!
     """
-    if len(raw_items) < 20 or bw < 36.0 or bh < 18.0:
+    if len(raw_items) < 8 or bw < 36.0 or bh < 18.0:
         return None
     pts, jumps = _extract_raw_item_segments(raw_items, sx, sy)
-    if len(pts) < 16:
+    if len(pts) < 8:
+        return None
+    if len(raw_items) < 20 and jumps < 1:
         return None
 
     band = min(14.0, max(4.5, min(bw, bh) * 0.24))
@@ -830,6 +834,17 @@ def cmd_pdf_extract_master(cfg):
                     if tight_y1 - tight_y0 >= font_px * 0.80:
                         cy0, cy1 = tight_y0, tight_y1
 
+                sp_font = str(dom_sp.get("font", "") or "")
+                sp_flags = int(dom_sp.get("flags", 0) or 0)
+                is_bold = bool(
+                    (sp_flags & 16)
+                    or re.search(r"bold|heavy|black|semibold|demi|w[6-9]|zch|chjw|dhjw|cuhei|dahei|zhongcu", sp_font, re.I)
+                )
+                is_italic = bool(
+                    (sp_flags & 2)
+                    or re.search(r"italic|oblique|slant", sp_font, re.I)
+                )
+
                 blk_lines.append({
                     "text": raw_text,
                     "x": round(cx0, 1),
@@ -838,7 +853,9 @@ def cmd_pdf_extract_master(cfg):
                     "h": round(max(4.0, cy1 - cy0), 1),
                     "fontPt": font_pt,
                     "fontPx": font_px,
-                    "font": dom_sp.get("font", ""),
+                    "font": sp_font,
+                    "bold": is_bold,
+                    "italic": is_italic,
                     "color": hexc,
                     "alpha": round(max(0.0, min(1.0, float(dom_sp.get("alpha", 255)) / 255.0)), 2),
                     "dir": [round(float(dv[0]), 2), round(float(dv[1]), 2)],
@@ -953,8 +970,8 @@ def cmd_pdf_extract_master(cfg):
                 "zOrder": z_ord,
             }
 
-            # Detect PPT/WPS-baked hollow dashed or thin rounded frames BEFORE >48-op solid-rect fallback!
-            hollow = detect_hollow_frame_path(raw_items, sx, sy, x, y, w, h) if (fill and not stroke and len(raw_items) >= 20) else None
+            # Detect PPT/WPS-baked hollow dashed or thin rounded/rectangular frames BEFORE >48-op solid-rect fallback!
+            hollow = detect_hollow_frame_path(raw_items, sx, sy, x, y, w, h) if (fill and not stroke and len(raw_items) >= 8) else None
             if hollow:
                 rec["isHollowFrame"] = True
                 rec["frameStyle"] = hollow["frameStyle"]
@@ -1021,9 +1038,62 @@ def cmd_pdf_extract_master(cfg):
                 continue
             if ix + iw <= 2.0 or ix >= 1278.0 or iy + ih <= 2.0 or iy >= 718.0:
                 continue
-            # Filter tiny decorative icon/bullet bitmaps when page has native vector text
-            if len(texts) > 0 and iw < 36.0 and ih < 36.0:
-                continue
+            # Filter tiny decorative icon/bullet bitmaps when page has native vector text —
+            # EXCEPT when a vector text sits directly inside the tiny bitmap (e.g. WPS scatter-plot gradient
+            # bubbles with white labels!): recover those as native vector ellipse/roundRect shapes sampled from ref_pil!
+            if len(texts) > 0 and iw < 44.0 and ih < 44.0:
+                if ref_pil is not None and iw >= 14.0 and ih >= 14.0:
+                    has_centered_text = any(
+                        (ix - 6.0) <= (t["x"] + t["w"] * 0.5) <= (ix + iw + 6.0)
+                        and (iy - 6.0) <= (t["y"] + t["h"] * 0.5) <= (iy + ih + 6.0)
+                        for t in texts
+                    )
+                    if has_centered_text:
+                        bx0, by0 = max(0, int(ix)), max(0, int(iy))
+                        bx1, by1 = min(1280, int(ix + iw)), min(720, int(iy + ih))
+                        if bx1 - bx0 >= 8 and by1 - by0 >= 8:
+                            # Sample chromatic pixels around perimeter/interior (avoiding white text pixels in the dead center)
+                            crop = ref_pil.crop((bx0, by0, bx1, by1))
+                            cw_c, ch_c = crop.size
+                            samples = []
+                            for sy_i in range(max(1, ch_c)):
+                                for sx_i in range(max(1, cw_c)):
+                                    dx_n = (sx_i - cw_c * 0.5) / max(1.0, cw_c * 0.5)
+                                    dy_n = (sy_i - ch_c * 0.5) / max(1.0, ch_c * 0.5)
+                                    r2 = dx_n * dx_n + dy_n * dy_n
+                                    if 0.20 <= r2 <= 0.82:
+                                        pr, pg_c, pb = crop.getpixel((sx_i, sy_i))
+                                        # Skip near-white pixels (white text or white page corners)
+                                        if pr + pg_c + pb < 710:
+                                            samples.append((pr, pg_c, pb))
+                            if samples:
+                                # Pick the most saturated quartile median so pale pink halos don't wash out red/blue bubbles
+                                samples.sort(key=lambda c: max(c) - min(c), reverse=True)
+                                top_q = samples[: max(1, len(samples) // 3)]
+                                bub_hex = rgb_to_hex(median_rgb(top_q))
+                                im_z = i_seq + 1
+                                for z_idx, lbb in img_log:
+                                    if z_idx not in used_img_z and abs(x0 - lbb[0]) + abs(y0 - lbb[1]) < 12.0:
+                                        im_z = z_idx
+                                        used_img_z.add(z_idx)
+                                        break
+                                drawings.append({
+                                    "x": ix,
+                                    "y": iy,
+                                    "w": iw,
+                                    "h": ih,
+                                    "fill": bub_hex,
+                                    "fillOpacity": 1.0,
+                                    "stroke": None,
+                                    "strokeW": 0.0,
+                                    "lineStyle": "solid",
+                                    "opCount": 4,
+                                    "isCapsule": True,
+                                    "isEllipse": abs(iw - ih) <= max(6.0, max(iw, ih) * 0.25),
+                                    "zOrder": int(im_z),
+                                })
+                if iw < 36.0 and ih < 36.0:
+                    continue
             # Deduplicate stacked near-identical image bboxes (PPT/WPS shadow & gradient layer duplicates)
             is_dup_box = any(
                 abs(ix - px0) <= 6.0 and abs(iy - py0) <= 6.0 and abs((ix + iw) - px1) <= 6.0 and abs((iy + ih) - py1) <= 6.0
@@ -1228,6 +1298,67 @@ def cmd_inspect_ref(cfg):
             return None
         return [x0 + min_x, y0 + min_y, max_x - min_x + step, max_y - min_y + step]
 
+    def measure_crop_gradient(sub_rgb, bg_rgb):
+        sw, sh = sub_rgb.size
+        if sw < 12 or sh < 12:
+            return None
+        px_a = sub_rgb.load()
+        step = max(1, min(sw, sh) // 60)
+        fg = []
+        min_x, min_y, max_x, max_y = sw, sh, -1, -1
+        for y in range(0, sh, step):
+            for x in range(0, sw, step):
+                r, g, b = px_a[x, y]
+                dist_bg = abs(r - bg_rgb[0]) + abs(g - bg_rgb[1]) + abs(b - bg_rgb[2])
+                sat = max(r, g, b) - min(r, g, b)
+                # Keep chromatic fill pixels while ignoring canvas background & pure white/black text strokes
+                if dist_bg >= 28 and sat >= 18:
+                    fg.append((x, y, (r, g, b)))
+                    if x < min_x: min_x = x
+                    if y < min_y: min_y = y
+                    if x > max_x: max_x = x
+                    if y > max_y: max_y = y
+        if len(fg) < 24 or (max_x - min_x) < 12 or (max_y - min_y) < 12:
+            return None
+        fw = float(max(1, max_x - min_x))
+        fh = float(max(1, max_y - min_y))
+        l_c, r_c, t_c, b_c, mh_c, mv_c = [], [], [], [], [], []
+        tl_c, br_c = [], []
+        for x, y, rgb in fg:
+            nx = (x - min_x) / fw
+            ny = (y - min_y) / fh
+            if 0.04 <= nx <= 0.22: l_c.append(rgb)
+            if 0.40 <= nx <= 0.60: mh_c.append(rgb)
+            if 0.78 <= nx <= 0.96: r_c.append(rgb)
+            if 0.04 <= ny <= 0.22: t_c.append(rgb)
+            if 0.40 <= ny <= 0.60: mv_c.append(rgb)
+            if 0.78 <= ny <= 0.96: b_c.append(rgb)
+            if nx + ny <= 0.65: tl_c.append(rgb)
+            if nx + ny >= 1.35: br_c.append(rgb)
+        if not (l_c and r_c and t_c and b_c):
+            return None
+        ml, mr, mt, mb = median_rgb(l_c), median_rgb(r_c), median_rgb(t_c), median_rgb(b_c)
+        mmh = median_rgb(mh_c) if mh_c else ((ml[0] + mr[0]) // 2, (ml[1] + mr[1]) // 2, (ml[2] + mr[2]) // 2)
+        mmv = median_rgb(mv_c) if mv_c else ((mt[0] + mb[0]) // 2, (mt[1] + mb[1]) // 2, (mt[2] + mb[2]) // 2)
+        dh = math.hypot(ml[0] - mr[0], ml[1] - mr[1], ml[2] - mr[2])
+        dv = math.hypot(mt[0] - mb[0], mt[1] - mb[1], mt[2] - mb[2])
+        dh_mid = math.hypot(mmh[0] - (ml[0] + mr[0]) * 0.5, mmh[1] - (ml[1] + mr[1]) * 0.5, mmh[2] - (ml[2] + mr[2]) * 0.5)
+        dv_mid = math.hypot(mmv[0] - (mt[0] + mb[0]) * 0.5, mmv[1] - (mt[1] + mb[1]) * 0.5, mmv[2] - (mt[2] + mb[2]) * 0.5)
+        if max(dh, dv, dh_mid, dv_mid) < 16.0:
+            return None
+        if max(dh, dh_mid) >= max(dv, dv_mid) * 1.35:
+            shx, mhx, ehx = rgb_to_hex(ml), rgb_to_hex(mmh), rgb_to_hex(mr)
+            css = f"linear(90deg, {shx} 0%, {mhx} 50%, {ehx} 100%)" if dh_mid >= 18.0 else f"linear(90deg, {shx}, {ehx})"
+            return {"axis": "left-to-right", "cssAngleDeg": 90, "startHex": shx, "midHex": mhx, "endHex": ehx, "css": css, "delta": round(max(dh, dh_mid), 1)}
+        if max(dv, dv_mid) >= max(dh, dh_mid) * 1.35:
+            shx, mhx, ehx = rgb_to_hex(mt), rgb_to_hex(mmv), rgb_to_hex(mb)
+            css = f"linear(180deg, {shx} 0%, {mhx} 50%, {ehx} 100%)" if dv_mid >= 18.0 else f"linear(180deg, {shx}, {ehx})"
+            return {"axis": "top-to-bottom", "cssAngleDeg": 180, "startHex": shx, "midHex": mhx, "endHex": ehx, "css": css, "delta": round(max(dv, dv_mid), 1)}
+        mtl = median_rgb(tl_c) if tl_c else mt
+        mbr = median_rgb(br_c) if br_c else mb
+        shx, ehx = rgb_to_hex(mtl), rgb_to_hex(mbr)
+        return {"axis": "top-left-to-bottom-right", "cssAngleDeg": 135, "startHex": shx, "endHex": ehx, "css": f"linear(135deg, {shx}, {ehx})", "delta": round(max(dh, dv), 1)}
+
     grid_out = render_grid_1280x720(im, os.path.join(out_dir, "ref_grid_1280x720.png"))
 
     corner_px = [im.getpixel((8, 8)), im.getpixel((1271, 8)), im.getpixel((8, 711)), im.getpixel((1271, 711))]
@@ -1259,6 +1390,7 @@ def cmd_inspect_ref(cfg):
         dom = [{"hex": rgb_to_hex(col), "pct": round(cnt * 100.0 / total, 1)} for cnt, col in counts]
         tilt = measure_tilt(sub, min_angle=3, min_share=0.09, min_val=28000.0, max_side=440.0, mag_thresh=140.0)
         cbbox = measure_content_bbox(sub, slide_bg, x0, y0)
+        grad_hint = measure_crop_gradient(sub, slide_bg)
 
         results.append({
             "name": c["name"],
@@ -1273,6 +1405,7 @@ def cmd_inspect_ref(cfg):
             "bottomHex": rgb_to_hex(median_rgb(bot_px)),
             "darkestInkHex": rgb_to_hex(darkest),
             "dominantColors": dom,
+            "gradientHint": grad_hint,
         })
 
     spec = {
@@ -1598,6 +1731,1279 @@ def cmd_build_pdf(cfg):
     }
 
 
+def cmd_render_ooxml_preview(cfg):
+    """
+    Lightweight zero-LibreOffice native OOXML slide preview renderer (Pillow + stdlib XML/zipfile).
+    Renders flat 1280x720 OOXML slides (shapes, gradients, custGeom, embedded images, tables, native charts,
+    and real system-font CJK/Latin wrapped text) in ~0.15s/slide so sandboxes without LibreOffice still get
+    real compare_batch_*.jpg visual feedback and full structural fidelity / photo-slot / angle gates.
+    """
+    import io
+    import posixpath
+    import re
+    import zipfile
+    import xml.etree.ElementTree as ET
+    from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont
+
+    pptx_path = cfg["pptxPath"]
+    out_dir = cfg["outDir"]
+    out_w = int(cfg.get("width", 1280))
+    out_h = int(cfg.get("height", 720))
+    os.makedirs(out_dir, exist_ok=True)
+
+    NS = {
+        "p": "http://schemas.openxmlformats.org/presentationml/2006/main",
+        "a": "http://schemas.openxmlformats.org/drawingml/2006/main",
+        "r": "http://schemas.openxmlformats.org/officeDocument/2006/relationships",
+        "c": "http://schemas.openxmlformats.org/drawingml/2006/chart",
+    }
+    A_NS = "{" + NS["a"] + "}"
+    P_NS = "{" + NS["p"] + "}"
+    R_NS = "{" + NS["r"] + "}"
+    C_NS = "{" + NS["c"] + "}"
+
+    # (path, ttc_index_or_None) — ordered so macOS/Windows/Linux ALL get true W6/Bold vs W3/Regular contrast!
+    FONT_CANDIDATES_REG = [
+        ("/System/Library/Fonts/Hiragino Sans GB.ttc", 0),   # Hiragino Sans GB W3 (clean crisp Regular on all macOS)
+        ("/System/Library/Fonts/PingFang.ttc", 0),
+        ("/System/Library/Fonts/STHeiti Medium.ttc", 1),
+        ("/System/Library/Fonts/STHeiti Light.ttc", 1),
+        ("/System/Library/Fonts/Supplemental/Arial Unicode.ttf", None),
+        (r"C:\Windows\Fonts\msyh.ttc", 0),
+        (r"C:\Windows\Fonts\msyh.ttf", None),
+        (r"C:\Windows\Fonts\simhei.ttf", None),
+        ("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", 0),
+        ("/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc", 0),
+        ("/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc", 0),
+        ("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", None),
+    ]
+    FONT_CANDIDATES_BOLD = [
+        ("/System/Library/Fonts/Hiragino Sans GB.ttc", 2),   # Hiragino Sans GB W6 (true Heavy Bold on all macOS!)
+        ("/System/Library/Fonts/PingFang.ttc", 3),           # PingFang Semibold
+        ("/System/Library/Fonts/PingFang.ttc", 2),           # PingFang Medium
+        (r"C:\Windows\Fonts\msyhbd.ttc", 0),
+        (r"C:\Windows\Fonts\msyhbd.ttf", None),
+        ("/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc", 0),
+        ("/usr/share/fonts/truetype/noto/NotoSansCJK-Bold.ttc", 0),
+        ("/System/Library/Fonts/STHeiti Medium.ttc", 1),
+        (r"C:\Windows\Fonts\msyh.ttc", 0),
+        ("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", None),
+    ]
+    font_cache = {}
+    font_is_true_bold = {}
+
+    def get_font(px_size, bold=False):
+        sz = max(7, min(220, int(round(px_size))))
+        key = (sz, bool(bold))
+        if key in font_cache:
+            return font_cache[key]
+        cands = FONT_CANDIDATES_BOLD if bold else FONT_CANDIDATES_REG
+        for fp, ttc_idx in cands:
+            if os.path.exists(fp):
+                try:
+                    f = ImageFont.truetype(fp, sz, index=ttc_idx) if ttc_idx is not None else ImageFont.truetype(fp, sz)
+                    font_cache[key] = f
+                    try:
+                        style_name = " ".join(str(x or "") for x in f.getname())
+                    except Exception:
+                        style_name = os.path.basename(fp)
+                    font_is_true_bold[key] = bool(re.search(r"bold|heavy|black|semibold|demi|w[6-9]", style_name, re.I))
+                    return f
+                except Exception:
+                    pass
+        f = ImageFont.load_default()
+        font_cache[key] = f
+        font_is_true_bold[key] = False
+        return f
+
+    def hex_to_rgb(hx, default=(15, 23, 42)):
+        if not hx:
+            return default
+        s = hx.strip().lstrip("#")
+        if len(s) == 6:
+            try:
+                return (int(s[0:2], 16), int(s[2:4], 16), int(s[4:6], 16))
+            except Exception:
+                pass
+        return default
+
+    def apply_color_mods(rgb, node):
+        r, g, b = rgb
+        alpha = 255
+        if node is None:
+            return (r, g, b, alpha)
+        for ch in list(node):
+            tag = ch.tag.split("}")[-1]
+            val = ch.attrib.get("val")
+            if val is None:
+                continue
+            try:
+                v = int(val) / 100000.0
+            except Exception:
+                continue
+            if tag == "alpha":
+                alpha = max(0, min(255, int(round(255 * v))))
+            elif tag == "tint":
+                r = int(round(r * v + 255 * (1.0 - v)))
+                g = int(round(g * v + 255 * (1.0 - v)))
+                b = int(round(b * v + 255 * (1.0 - v)))
+            elif tag == "shade":
+                r = int(round(r * v))
+                g = int(round(g * v))
+                b = int(round(b * v))
+            elif tag == "lumMod":
+                r = max(0, min(255, int(round(r * v))))
+                g = max(0, min(255, int(round(g * v))))
+                b = max(0, min(255, int(round(b * v))))
+            elif tag == "lumOff":
+                off = int(round(255 * v))
+                r = max(0, min(255, r + off))
+                g = max(0, min(255, g + off))
+                b = max(0, min(255, b + off))
+        return (max(0, min(255, r)), max(0, min(255, g)), max(0, min(255, b)), alpha)
+
+    def resolve_clr(parent, theme_map, default=None):
+        if parent is None:
+            return default
+        srgb = parent.find(f"{A_NS}srgbClr")
+        if srgb is not None:
+            return apply_color_mods(hex_to_rgb(srgb.attrib.get("val")), srgb)
+        sch = parent.find(f"{A_NS}schemeClr")
+        if sch is not None:
+            k = sch.attrib.get("val", "")
+            alias = {"bg1": "lt1", "tx1": "dk1", "bg2": "lt2", "tx2": "dk2"}.get(k, k)
+            base = theme_map.get(alias, (15, 23, 42))
+            return apply_color_mods(base, sch)
+        sys_c = parent.find(f"{A_NS}sysClr")
+        if sys_c is not None:
+            return apply_color_mods(hex_to_rgb(sys_c.attrib.get("lastClr")), sys_c)
+        return default
+
+    def make_gradient_img(w, h, grad_node, theme_map):
+        gs_lst = grad_node.find(f"{A_NS}gsLst")
+        stops = []
+        if gs_lst is not None:
+            for gs in gs_lst.findall(f"{A_NS}gs"):
+                pos = int(gs.attrib.get("pos", "0")) / 100000.0
+                col = resolve_clr(gs, theme_map, (200, 200, 200, 255))
+                if col:
+                    stops.append((max(0.0, min(1.0, pos)), col))
+        if not stops:
+            return Image.new("RGBA", (max(1, w), max(1, h)), (220, 220, 220, 255))
+        stops.sort(key=lambda x: x[0])
+
+        def sample_stop(t):
+            if t <= stops[0][0]:
+                return stops[0][1]
+            if t >= stops[-1][0]:
+                return stops[-1][1]
+            for i in range(len(stops) - 1):
+                p0, c0 = stops[i]
+                p1, c1 = stops[i + 1]
+                if p0 <= t <= p1:
+                    f = (t - p0) / max(1e-6, p1 - p0)
+                    return tuple(int(round(c0[k] + (c1[k] - c0[k]) * f)) for k in range(4))
+            return stops[-1][1]
+
+        lin = grad_node.find(f"{A_NS}lin")
+        path_el = grad_node.find(f"{A_NS}path")
+        gw, gh = 48, 48
+        small = Image.new("RGBA", (gw, gh))
+        px = small.load()
+        if path_el is not None:
+            ftr = path_el.find(f"{A_NS}fillToRect")
+            fcx, fcy = 0.5, 0.5
+            if ftr is not None:
+                l_f = int(ftr.attrib.get("l", "50000")) / 100000.0
+                r_f = 1.0 - int(ftr.attrib.get("r", "50000")) / 100000.0
+                t_f = int(ftr.attrib.get("t", "50000")) / 100000.0
+                b_f = 1.0 - int(ftr.attrib.get("b", "50000")) / 100000.0
+                fcx = max(0.0, min(1.0, (l_f + r_f) * 0.5))
+                fcy = max(0.0, min(1.0, (t_f + b_f) * 0.5))
+            rmax = max(0.5, math.hypot(max(fcx, 1.0 - fcx), max(fcy, 1.0 - fcy)))
+            for y in range(gh):
+                dy = (y / max(1, gh - 1)) - fcy
+                for x in range(gw):
+                    dx = (x / max(1, gw - 1)) - fcx
+                    t = min(1.0, math.hypot(dx, dy) / rmax)
+                    px[x, y] = sample_stop(t)
+        else:
+            ang_deg = (int(lin.attrib.get("ang", "5400000")) / 60000.0) if lin is not None else 90.0
+            rad = math.radians(ang_deg)
+            vx, vy = math.cos(rad), math.sin(rad)
+            span = max(1e-6, abs(vx) + abs(vy))
+            for y in range(gh):
+                ny = (y / max(1, gh - 1)) - 0.5
+                for x in range(gw):
+                    nx = (x / max(1, gw - 1)) - 0.5
+                    t = max(0.0, min(1.0, 0.5 + (nx * vx + ny * vy) / span))
+                    px[x, y] = sample_stop(t)
+        return small.resize((max(1, w), max(1, h)), Image.Resampling.BILINEAR)
+
+    def build_prst_polygon(prst, w, h, av_map):
+        if prst == "triangle":
+            adj = av_map.get("adj", 50000) / 100000.0
+            return [(w * adj, 0), (w, h), (0, h)]
+        if prst == "rtTriangle":
+            return [(0, 0), (w, h), (0, h)]
+        if prst == "diamond":
+            return [(w * 0.5, 0), (w, h * 0.5), (w * 0.5, h), (0, h * 0.5)]
+        if prst == "trapezoid":
+            adj = min(0.48, max(0.0, av_map.get("adj", 25000) / 100000.0))
+            dx = min(w, h) * adj
+            return [(dx, 0), (w - dx, 0), (w, h), (0, h)]
+        if prst == "parallelogram":
+            adj = min(0.48, max(0.0, av_map.get("adj", 25000) / 100000.0))
+            dx = min(w, h) * adj
+            return [(dx, 0), (w, 0), (w - dx, h), (0, h)]
+        if prst in ("chevron", "homePlate"):
+            tip = min(w * 0.45, h * (av_map.get("adj", 50000) / 100000.0))
+            if prst == "homePlate":
+                return [(0, 0), (w - tip, 0), (w, h * 0.5), (w - tip, h), (0, h)]
+            return [(0, 0), (w - tip, 0), (w, h * 0.5), (w - tip, h), (0, h), (tip, h * 0.5)]
+        if prst == "rightArrow":
+            head = min(w * 0.45, h * 0.5)
+            shaft = h * 0.25
+            return [(0, shaft), (w - head, shaft), (w - head, 0), (w, h * 0.5), (w - head, h), (w - head, h - shaft), (0, h - shaft)]
+        if prst == "leftArrow":
+            head = min(w * 0.45, h * 0.5)
+            shaft = h * 0.25
+            return [(w, shaft), (head, shaft), (head, 0), (0, h * 0.5), (head, h), (head, h - shaft), (w, h - shaft)]
+        if prst == "upArrow":
+            head = min(h * 0.45, w * 0.5)
+            shaft = w * 0.25
+            return [(shaft, h), (shaft, head), (0, head), (w * 0.5, 0), (w, head), (w - shaft, head), (w - shaft, h)]
+        if prst == "downArrow":
+            head = min(h * 0.45, w * 0.5)
+            shaft = w * 0.25
+            return [(shaft, 0), (shaft, h - head), (0, h - head), (w * 0.5, h), (w, h - head), (w - shaft, h - head), (w - shaft, 0)]
+        if prst == "pentagon":
+            return [(w * 0.5, 0), (w, h * 0.38), (w * 0.81, h), (w * 0.19, h), (0, h * 0.38)]
+        if prst == "hexagon":
+            dx = w * 0.22
+            return [(dx, 0), (w - dx, 0), (w, h * 0.5), (w - dx, h), (dx, h), (0, h * 0.5)]
+        return None
+
+    def extract_cust_geom_paths(cust_el, w, h):
+        subpaths = []
+        path_lst = cust_el.find(f"{A_NS}pathLst")
+        if path_lst is None:
+            return subpaths
+        for p_el in path_lst.findall(f"{A_NS}path"):
+            pw = float(p_el.attrib.get("w") or w or 1)
+            ph = float(p_el.attrib.get("h") or h or 1)
+            sx, sy = w / max(1e-6, pw), h / max(1e-6, ph)
+            cur = []
+            closed = False
+            last_pt = (0.0, 0.0)
+            for cmd in list(p_el):
+                ctag = cmd.tag.split("}")[-1]
+                if ctag == "moveTo":
+                    if len(cur) >= 2:
+                        subpaths.append((cur, closed))
+                    pt = cmd.find(f"{A_NS}pt")
+                    if pt is not None:
+                        last_pt = (float(pt.attrib.get("x", 0)) * sx, float(pt.attrib.get("y", 0)) * sy)
+                        cur = [last_pt]
+                        closed = False
+                elif ctag == "lnTo":
+                    pt = cmd.find(f"{A_NS}pt")
+                    if pt is not None:
+                        last_pt = (float(pt.attrib.get("x", 0)) * sx, float(pt.attrib.get("y", 0)) * sy)
+                        cur.append(last_pt)
+                elif ctag == "cubicBezTo":
+                    pts = cmd.findall(f"{A_NS}pt")
+                    if len(pts) == 3:
+                        p0 = last_pt
+                        p1 = (float(pts[0].attrib.get("x", 0)) * sx, float(pts[0].attrib.get("y", 0)) * sy)
+                        p2 = (float(pts[1].attrib.get("x", 0)) * sx, float(pts[1].attrib.get("y", 0)) * sy)
+                        p3 = (float(pts[2].attrib.get("x", 0)) * sx, float(pts[2].attrib.get("y", 0)) * sy)
+                        for s_i in range(1, 9):
+                            t = s_i / 8.0
+                            mt = 1.0 - t
+                            bx = mt**3 * p0[0] + 3 * mt**2 * t * p1[0] + 3 * mt * t**2 * p2[0] + t**3 * p3[0]
+                            by = mt**3 * p0[1] + 3 * mt**2 * t * p1[1] + 3 * mt * t**2 * p2[1] + t**3 * p3[1]
+                            cur.append((bx, by))
+                        last_pt = p3
+                elif ctag == "quadBezTo":
+                    pts = cmd.findall(f"{A_NS}pt")
+                    if len(pts) == 2:
+                        p0 = last_pt
+                        p1 = (float(pts[0].attrib.get("x", 0)) * sx, float(pts[0].attrib.get("y", 0)) * sy)
+                        p2 = (float(pts[1].attrib.get("x", 0)) * sx, float(pts[1].attrib.get("y", 0)) * sy)
+                        for s_i in range(1, 7):
+                            t = s_i / 6.0
+                            mt = 1.0 - t
+                            cur.append((mt**2 * p0[0] + 2 * mt * t * p1[0] + t**2 * p2[0], mt**2 * p0[1] + 2 * mt * t * p1[1] + t**2 * p2[1]))
+                        last_pt = p2
+                elif ctag == "close":
+                    closed = True
+            if len(cur) >= 2:
+                subpaths.append((cur, closed))
+        return subpaths
+
+    def draw_dashed_polyline(draw_obj, pts, color, width, closed=False, dashed=False):
+        if len(pts) < 2:
+            return
+        segs = list(zip(pts, pts[1:])) + ([(pts[-1], pts[0])] if closed else [])
+        if not dashed:
+            for a, b in segs:
+                draw_obj.line([a, b], fill=color, width=width)
+            return
+        dash_len = max(4.0, width * 3.5)
+        gap_len = max(3.0, width * 2.2)
+        for a, b in segs:
+            dist = math.hypot(b[0] - a[0], b[1] - a[1])
+            if dist < 1e-3:
+                continue
+            ux, uy = (b[0] - a[0]) / dist, (b[1] - a[1]) / dist
+            pos = 0.0
+            while pos < dist:
+                end = min(dist, pos + dash_len)
+                draw_obj.line([(a[0] + ux * pos, a[1] + uy * pos), (a[0] + ux * end, a[1] + uy * end)], fill=color, width=width)
+                pos += dash_len + gap_len
+
+    def wrap_paragraph(text, font, max_w):
+        if not text:
+            return [""]
+        lines = []
+        for raw_ln in text.split("\n"):
+            if not raw_ln:
+                lines.append("")
+                continue
+            if font.getlength(raw_ln) <= max_w:
+                lines.append(raw_ln)
+                continue
+            cur = ""
+            # Tokenize keeping Latin words intact while splitting CJK chars individually
+            tokens = re.findall(r"[A-Za-z0-9_./:+%\-']+|\s+|.", raw_ln)
+            for tok in tokens:
+                cand = cur + tok
+                if not cur or font.getlength(cand) <= max_w:
+                    cur = cand
+                else:
+                    lines.append(cur.rstrip())
+                    cur = tok.lstrip() if tok.isspace() else tok
+                    # Break extra-long single Latin token if wider than box
+                    while len(cur) > 1 and font.getlength(cur) > max_w:
+                        cut = max(1, int(len(cur) * max_w / max(1.0, font.getlength(cur))))
+                        lines.append(cur[:cut])
+                        cur = cur[cut:]
+            if cur:
+                lines.append(cur.rstrip())
+        return lines or [""]
+
+    def draw_txbody(canvas, txbody, box_x, box_y, box_w, box_h, theme_map, rot_deg=0.0):
+        if txbody is None or box_w < 4 or box_h < 4:
+            return
+        bpr = txbody.find(f"{A_NS}bodyPr")
+        l_ins = int(bpr.attrib.get("lIns", "91440")) / 9525.0 if bpr is not None else 9.6
+        r_ins = int(bpr.attrib.get("rIns", "91440")) / 9525.0 if bpr is not None else 9.6
+        t_ins = int(bpr.attrib.get("tIns", "45720")) / 9525.0 if bpr is not None else 4.8
+        b_ins = int(bpr.attrib.get("bIns", "45720")) / 9525.0 if bpr is not None else 4.8
+        anchor = bpr.attrib.get("anchor", "t") if bpr is not None else "t"
+        no_wrap = (bpr is not None and bpr.attrib.get("wrap") == "none")
+
+        inner_w = max(8.0, box_w - l_ins - r_ins)
+        inner_h = max(8.0, box_h - t_ins - b_ins)
+
+        rendered_lines = []
+        total_h = 0.0
+        for p_el in txbody.findall(f"{A_NS}p"):
+            ppr = p_el.find(f"{A_NS}pPr")
+            algn = ppr.attrib.get("algn", "l") if ppr is not None else "l"
+            line_mult = 1.22
+            spc_aft_px = 0.0
+            if ppr is not None:
+                ln_spc = ppr.find(f"{A_NS}lnSpc")
+                if ln_spc is not None:
+                    sp = ln_spc.find(f"{A_NS}spcPct")
+                    if sp is not None:
+                        line_mult = max(0.95, min(2.4, int(sp.attrib.get("val", "120000")) / 100000.0))
+                sa = ppr.find(f"{A_NS}spcAft")
+                if sa is not None:
+                    sp_pt = sa.find(f"{A_NS}spcPts")
+                    if sp_pt is not None:
+                        spc_aft_px = (int(sp_pt.attrib.get("val", "0")) / 100.0) / 0.75
+
+            def_sz_pt = 14.0
+            def_bold = False
+            def_italic = False
+            def_clr = (15, 23, 42, 255)
+            def_rpr = ppr.find(f"{A_NS}defRPr") if ppr is not None else None
+            if def_rpr is not None:
+                if "sz" in def_rpr.attrib:
+                    def_sz_pt = int(def_rpr.attrib["sz"]) / 100.0
+                if def_rpr.attrib.get("b") in ("1", "true"):
+                    def_bold = True
+                if def_rpr.attrib.get("i") in ("1", "true"):
+                    def_italic = True
+                sf_def = def_rpr.find(f"{A_NS}solidFill")
+                c_def = resolve_clr(sf_def, theme_map)
+                if c_def:
+                    def_clr = c_def
+
+            styled_runs = []
+            for child in list(p_el):
+                ctag = child.tag.split("}")[-1]
+                if ctag == "br":
+                    styled_runs.append(("\n", def_sz_pt, def_bold, def_italic, def_clr))
+                elif ctag in ("r", "fld"):
+                    t_el = child.find(f"{A_NS}t")
+                    if t_el is not None and t_el.text:
+                        r_sz = def_sz_pt
+                        r_bold = def_bold
+                        r_ital = def_italic
+                        r_clr = def_clr
+                        rpr = child.find(f"{A_NS}rPr")
+                        if rpr is not None:
+                            if "sz" in rpr.attrib:
+                                r_sz = int(rpr.attrib["sz"]) / 100.0
+                            if "b" in rpr.attrib:
+                                r_bold = rpr.attrib.get("b") in ("1", "true")
+                            else:
+                                ea_el = rpr.find(f"{A_NS}ea")
+                                lat_el = rpr.find(f"{A_NS}latin")
+                                tf_name = (ea_el.attrib.get("typeface", "") if ea_el is not None else "") + " " + (lat_el.attrib.get("typeface", "") if lat_el is not None else "")
+                                if re.search(r"bold|heavy|black|semibold|demi|w[6-9]|中粗|粗黑|大黑|特粗", tf_name, re.I):
+                                    r_bold = True
+                            if "i" in rpr.attrib:
+                                r_ital = rpr.attrib.get("i") in ("1", "true")
+                            sf = rpr.find(f"{A_NS}solidFill")
+                            c = resolve_clr(sf, theme_map)
+                            if c:
+                                r_clr = c
+                        styled_runs.append((t_el.text, r_sz, r_bold, r_ital, r_clr))
+            if not styled_runs:
+                continue
+
+            # Wrap rich styled runs into lines while preserving per-run color, bold, italic, and size
+            p_lines = []
+            cur_spans = []
+            cur_w = 0.0
+            for r_txt, r_sz, r_bold, r_ital, r_clr in styled_runs:
+                f_px = r_sz / 0.75
+                r_font = get_font(f_px, bold=r_bold)
+                f_key = (max(7, min(220, int(round(f_px)))), bool(r_bold))
+                faux_sw = max(1, int(round(f_px * 0.028))) if (r_bold and not font_is_true_bold.get(f_key, False)) else 0
+                parts = r_txt.split("\n")
+                for pi, part in enumerate(parts):
+                    if pi > 0:
+                        p_lines.append(cur_spans)
+                        cur_spans = []
+                        cur_w = 0.0
+                    if not part:
+                        continue
+                    if no_wrap:
+                        cur_spans.append((part, r_font, r_clr, r_ital, faux_sw, f_px))
+                        cur_w += r_font.getlength(part)
+                        continue
+                    tokens = re.findall(r"[A-Za-z0-9_./:+%\-']+|\s+|.", part)
+                    seg = ""
+                    for tok in tokens:
+                        tw = r_font.getlength(seg + tok)
+                        if cur_w + tw <= inner_w or (not cur_spans and not seg):
+                            seg += tok
+                        else:
+                            if seg:
+                                cur_spans.append((seg, r_font, r_clr, r_ital, faux_sw, f_px))
+                            p_lines.append(cur_spans)
+                            cur_spans = []
+                            cur_w = 0.0
+                            seg = tok.lstrip() if tok.isspace() else tok
+                            while len(seg) > 1 and r_font.getlength(seg) > inner_w:
+                                cut = max(1, int(len(seg) * inner_w / max(1.0, r_font.getlength(seg))))
+                                p_lines.append([(seg[:cut], r_font, r_clr, r_ital, faux_sw, f_px)])
+                                seg = seg[cut:]
+                    if seg:
+                        cur_spans.append((seg, r_font, r_clr, r_ital, faux_sw, f_px))
+                        cur_w += r_font.getlength(seg)
+            p_lines.append(cur_spans)
+
+            for spans in p_lines:
+                max_fpx = max((sp_it[5] for sp_it in spans), default=(def_sz_pt / 0.75))
+                lh = max_fpx * line_mult
+                rendered_lines.append((spans, algn, lh, max_fpx, 0.0))
+                total_h += lh
+            if spc_aft_px > 0 and rendered_lines:
+                total_h += spc_aft_px
+                prev_it = rendered_lines[-1]
+                rendered_lines[-1] = prev_it[:-1] + (spc_aft_px,)
+
+        if not rendered_lines:
+            return
+
+        if anchor == "ctr":
+            start_y = box_y + t_ins + (inner_h - total_h) * 0.5
+        elif anchor == "b":
+            start_y = box_y + box_h - b_ins - total_h
+        else:
+            start_y = box_y + t_ins
+
+        draw = ImageDraw.Draw(canvas)
+        cur_y = start_y
+        for spans, algn, lh, max_fpx, extra in rendered_lines:
+            lw = sum(sp_it[1].getlength(sp_it[0]) for sp_it in spans if sp_it[0])
+            if algn == "ctr":
+                tx = box_x + l_ins + (inner_w - lw) * 0.5
+            elif algn == "r":
+                tx = box_x + box_w - r_ins - lw
+            else:
+                tx = box_x + l_ins
+            cx = tx
+            for ln, font, clr, is_ital, faux_sw, f_px in spans:
+                if not ln:
+                    continue
+                sw_px = font.getlength(ln)
+                # Align mixed-size inline spans optically to the line's baseline
+                y_off = max(0.0, (max_fpx - f_px) * 0.78)
+                if is_ital:
+                    shear_k = 0.22
+                    strip_h = max(12, int(math.ceil(max(lh, f_px * 1.35))) + 6)
+                    shear_pad = int(math.ceil(shear_k * strip_h)) + 6
+                    strip_w = max(16, int(math.ceil(sw_px)) + shear_pad * 2)
+                    strip = Image.new("RGBA", (strip_w, strip_h), (0, 0, 0, 0))
+                    sdraw = ImageDraw.Draw(strip)
+                    sdraw.text(
+                        (shear_pad, 2),
+                        ln,
+                        fill=clr,
+                        font=font,
+                        stroke_width=faux_sw,
+                        stroke_fill=clr if faux_sw else None,
+                    )
+                    base_h = max(8.0, f_px * 1.05)
+                    sheared = strip.transform(
+                        (strip_w, strip_h),
+                        Image.Transform.AFFINE,
+                        (1.0, shear_k, -shear_k * base_h, 0.0, 1.0, 0.0),
+                        resample=Image.Resampling.BICUBIC,
+                    )
+                    ox = int(round(cx - shear_pad - shear_k * base_h * 0.35))
+                    oy = int(round(cur_y + y_off - 2))
+                    canvas.alpha_composite(sheared, (ox, oy))
+                else:
+                    draw.text(
+                        (cx, cur_y + y_off),
+                        ln,
+                        fill=clr,
+                        font=font,
+                        stroke_width=faux_sw,
+                        stroke_fill=clr if faux_sw else None,
+                    )
+                cx += sw_px
+            cur_y += lh + extra
+
+    def render_chart_to_canvas(canvas, zf, chart_part, bx, by, bw, bh, theme_map):
+        if chart_part not in zf.namelist() or bw < 24 or bh < 24:
+            return
+        try:
+            root = ET.fromstring(zf.read(chart_part))
+        except Exception:
+            return
+
+        def paint_rgba_rect(x0, y0, x1, y1, fill_rgba=None, stroke_rgba=None, stroke_w=1):
+            rx0, ry0 = int(round(x0)), int(round(y0))
+            rx1, ry1 = int(round(x1)), int(round(y1))
+            rw_i, rh_i = max(1, rx1 - rx0), max(1, ry1 - ry0)
+            if fill_rgba and fill_rgba[3] > 0:
+                ov = Image.new("RGBA", (rw_i, rh_i), fill_rgba)
+                canvas.alpha_composite(ov, (rx0, ry0))
+            if stroke_rgba and stroke_rgba[3] > 0 and stroke_w > 0:
+                d_loc = ImageDraw.Draw(canvas)
+                d_loc.rectangle([rx0, ry0, rx1, ry1], outline=stroke_rgba, width=stroke_w)
+
+        # Respect explicit chartSpace <c:spPr> fill/border (<a:noFill/> = 100% transparent!)
+        cs_sp = root.find(f"{C_NS}spPr")
+        cs_fill = None
+        cs_stroke = None
+        cs_sw = 1
+        if cs_sp is not None:
+            if cs_sp.find(f"{A_NS}noFill") is None:
+                cs_fill = resolve_clr(cs_sp.find(f"{A_NS}solidFill"), theme_map)
+            ln_cs = cs_sp.find(f"{A_NS}ln")
+            if ln_cs is not None and ln_cs.find(f"{A_NS}noFill") is None:
+                cs_stroke = resolve_clr(ln_cs.find(f"{A_NS}solidFill"), theme_map)
+                cs_sw = max(1, int(round(int(ln_cs.attrib.get("w", "12700")) / 9525.0)))
+        if cs_fill or cs_stroke:
+            paint_rgba_rect(bx, by, bx + bw, by + bh, fill_rgba=cs_fill, stroke_rgba=cs_stroke, stroke_w=cs_sw)
+
+        draw = ImageDraw.Draw(canvas)
+        # Extract title
+        title_txts = [t.text for t in root.findall(f".//{C_NS}title//{A_NS}t") if t.text]
+        top_pad = 14
+        if title_txts:
+            tf = get_font(14, bold=True)
+            tstr = "".join(title_txts)[:40]
+            draw.text((bx + (bw - tf.getlength(tstr)) * 0.5, by + 4), tstr, fill=(15, 23, 42, 255), font=tf)
+            top_pad = 28
+
+        # Collect series & categories
+        series = []
+        cats = []
+        default_palette = [(225, 29, 72, 255), (37, 99, 235, 255), (245, 158, 11, 255), (16, 185, 129, 255), (99, 102, 241, 255)]
+        plot_kind = "bar"
+        if root.find(f".//{C_NS}doughnutChart") is not None:
+            plot_kind = "doughnut"
+        elif root.find(f".//{C_NS}pieChart") is not None:
+            plot_kind = "pie"
+        elif root.find(f".//{C_NS}lineChart") is not None and root.find(f".//{C_NS}barChart") is None:
+            plot_kind = "line"
+
+        for si, ser in enumerate(root.findall(f".//{C_NS}ser")):
+            if not cats:
+                for pt in ser.findall(f".//{C_NS}cat//{C_NS}pt"):
+                    v_el = pt.find(f"{C_NS}v")
+                    cats.append(v_el.text if (v_el is not None and v_el.text) else "")
+            vals = []
+            for pt in ser.findall(f".//{C_NS}val//{C_NS}pt"):
+                v_el = pt.find(f"{C_NS}v")
+                if v_el is not None and v_el.text:
+                    try:
+                        vals.append(float(v_el.text))
+                    except Exception:
+                        vals.append(0.0)
+            sf = ser.find(f"{C_NS}spPr/{A_NS}solidFill")
+            ln_sf = ser.find(f"{C_NS}spPr/{A_NS}ln/{A_NS}solidFill")
+            clr = resolve_clr(sf, theme_map) or resolve_clr(ln_sf, theme_map) or default_palette[si % len(default_palette)]
+            if vals:
+                series.append((clr, vals))
+        if not series:
+            return
+
+        # Check data-label visibility, format, and axis visibility
+        dlbls = root.find(f".//{C_NS}dLbls")
+        show_val = False
+        dl_is_pct = False
+        dl_clr = (51, 65, 85, 255)
+        dl_sz = 10.5
+        if dlbls is not None:
+            sv_el = dlbls.find(f"{C_NS}showVal")
+            show_val = sv_el is not None and sv_el.attrib.get("val") in ("1", "true")
+            nf_el = dlbls.find(f"{C_NS}numFmt")
+            if nf_el is not None and "%" in nf_el.attrib.get("formatCode", ""):
+                dl_is_pct = True
+            dl_rpr = dlbls.find(f".//{A_NS}defRPr")
+            if dl_rpr is not None:
+                if "sz" in dl_rpr.attrib:
+                    dl_sz = max(8.0, min(14.0, int(dl_rpr.attrib["sz"]) / 100.0))
+                dc = resolve_clr(dl_rpr.find(f"{A_NS}solidFill"), theme_map)
+                if dc:
+                    dl_clr = dc
+
+        val_ax = root.find(f".//{C_NS}valAx")
+        cat_ax = root.find(f".//{C_NS}catAx")
+        val_hidden = val_ax is not None and (
+            (val_ax.find(f"{C_NS}delete") is not None and val_ax.find(f"{C_NS}delete").attrib.get("val") == "1")
+            or (val_ax.find(f"{C_NS}tickLblPos") is not None and val_ax.find(f"{C_NS}tickLblPos").attrib.get("val") == "none")
+        )
+        cat_hidden = cat_ax is not None and (
+            (cat_ax.find(f"{C_NS}delete") is not None and cat_ax.find(f"{C_NS}delete").attrib.get("val") == "1")
+            or (cat_ax.find(f"{C_NS}tickLblPos") is not None and cat_ax.find(f"{C_NS}tickLblPos").attrib.get("val") == "none")
+        )
+        cat_clr = (71, 85, 105, 255)
+        cat_sz = 10.0
+        if cat_ax is not None:
+            crpr = cat_ax.find(f".//{A_NS}defRPr")
+            if crpr is not None:
+                if "sz" in crpr.attrib:
+                    cat_sz = max(8.0, min(13.0, int(crpr.attrib["sz"]) / 100.0))
+                cc = resolve_clr(crpr.find(f"{A_NS}solidFill"), theme_map)
+                if cc:
+                    cat_clr = cc
+
+        left_pad = 12 if (val_hidden or plot_kind in ("pie", "doughnut")) else 34
+        bot_pad = 8 if (cat_hidden or not cats or plot_kind in ("pie", "doughnut")) else 24
+        px0, py0 = bx + left_pad, by + top_pad + (10 if show_val else 4)
+        px1, py1 = bx + bw - 10, by + bh - bot_pad
+        pw_c, ph_c = max(10, px1 - px0), max(10, py1 - py0)
+
+        # Optional explicit <c:plotArea>/<c:spPr> background (<a:noFill/> = 100% transparent!)
+        pa_sp = root.find(f".//{C_NS}plotArea/{C_NS}spPr")
+        if pa_sp is not None and pa_sp.find(f"{A_NS}noFill") is None:
+            pa_fill = resolve_clr(pa_sp.find(f"{A_NS}solidFill"), theme_map)
+            if pa_fill:
+                paint_rgba_rect(px0, py0, px1, py1, fill_rgba=pa_fill)
+
+        if plot_kind in ("pie", "doughnut"):
+            vals = series[0][1]
+            tot = sum(max(0.0, v) for v in vals) or 1.0
+            rad = int(round(min(pw_c, ph_c) * 0.44))
+            cx, cy = int(round((px0 + px1) * 0.5)), int(round((py0 + py1) * 0.5))
+            pw_p = max(4, rad * 2 + 4)
+            patch = Image.new("RGBA", (pw_p, pw_p), (0, 0, 0, 0))
+            pd_p = ImageDraw.Draw(patch)
+            ang = -90.0
+            for vi, v in enumerate(vals):
+                sweep = 360.0 * max(0.0, v) / tot
+                pd_p.pieslice([2, 2, 2 + rad * 2, 2 + rad * 2], start=ang, end=ang + sweep, fill=default_palette[vi % len(default_palette)])
+                ang += sweep
+            if plot_kind == "doughnut":
+                ir = int(round(rad * 0.54))
+                c_mid = rad + 2
+                mask = Image.new("L", (pw_p, pw_p), 255)
+                ImageDraw.Draw(mask).ellipse([c_mid - ir, c_mid - ir, c_mid + ir, c_mid + ir], fill=0)
+                patch.putalpha(ImageChops.multiply(patch.getchannel("A"), mask))
+            canvas.alpha_composite(patch, (cx - rad - 2, cy - rad - 2))
+            return
+
+        # Optional subtle gridlines + axis baseline
+        vmax = max(max(v for _, vs in series for v in vs), 1e-6)
+        if val_ax is not None and val_ax.find(f"{C_NS}majorGridlines") is not None:
+            gl_clr = resolve_clr(val_ax.find(f"{C_NS}majorGridlines/{C_NS}spPr/{A_NS}ln/{A_NS}solidFill"), theme_map) or (203, 213, 225, 130)
+            for gi in range(1, 4):
+                gy = py1 - ph_c * (gi / 4.0)
+                draw.line([(px0, gy), (px1, gy)], fill=gl_clr, width=1)
+        ax_ln_clr = None
+        if cat_ax is not None:
+            cln = cat_ax.find(f"{C_NS}spPr/{A_NS}ln")
+            if cln is not None and cln.find(f"{A_NS}noFill") is None:
+                ax_ln_clr = resolve_clr(cln.find(f"{A_NS}solidFill"), theme_map)
+        draw.line([(px0, py1), (px1, py1)], fill=ax_ln_clr or (148, 163, 184, 180), width=1)
+        if not val_hidden:
+            draw.line([(px0, py0), (px0, py1)], fill=(148, 163, 184, 160), width=1)
+            vf = get_font(10.0, bold=False)
+            for gi in (0, 2, 4):
+                vy = py1 - ph_c * (gi / 4.0)
+                vstr = f"{int(round(vmax * gi / 4.0))}"
+                draw.text((px0 - vf.getlength(vstr) - 4, vy - 6), vstr, fill=cat_clr, font=vf)
+
+        n_cats = max(len(vs) for _, vs in series)
+        slot_w = pw_c / max(1, n_cats)
+        dl_font = get_font(dl_sz / 0.75 * 0.85, bold=True)
+        cat_font = get_font(cat_sz / 0.75 * 0.82, bold=False)
+
+        if plot_kind == "bar":
+            n_ser = len(series)
+            bar_w = max(4.0, (slot_w * 0.62) / max(1, n_ser))
+            group_w = bar_w * n_ser
+            for si, (clr, vs) in enumerate(series):
+                for ci, v in enumerate(vs):
+                    bh_v = max(2.0, (max(0.0, v) / vmax) * (ph_c * 0.88))
+                    x0 = px0 + ci * slot_w + (slot_w - group_w) * 0.5 + si * bar_w
+                    draw.rectangle([x0, py1 - bh_v, x0 + bar_w - 1, py1], fill=clr)
+                    if show_val:
+                        lbl = f"{v:.1f}%" if dl_is_pct else (f"{int(v)}" if abs(v - round(v)) < 0.05 else f"{v:.1f}")
+                        lw = dl_font.getlength(lbl)
+                        draw.text((x0 + (bar_w - lw) * 0.5, max(by + 2, py1 - bh_v - dl_sz - 4)), lbl, fill=dl_clr, font=dl_font)
+        else:
+            for si, (clr, vs) in enumerate(series):
+                pts = []
+                for ci, v in enumerate(vs):
+                    cx_p = px0 + (ci + 0.5) * slot_w
+                    cy_p = py1 - (max(0.0, v) / vmax) * (ph_c * 0.88)
+                    pts.append((cx_p, cy_p))
+                if len(pts) >= 2:
+                    draw.line(pts, fill=clr, width=3)
+                for cx_p, cy_p in pts:
+                    draw.ellipse([cx_p - 3.5, cy_p - 3.5, cx_p + 3.5, cy_p + 3.5], fill=clr)
+
+        if not cat_hidden and cats:
+            used_cats = [str(cats[ci] or "") for ci in range(min(n_cats, len(cats)))]
+            max_cat_w = max((cat_font.getlength(t) for t in used_cats if t), default=0.0)
+            if max_cat_w > slot_w * 0.92 and max_cat_w > 0:
+                shrink_px = max(7.0, (cat_sz / 0.75 * 0.82) * (slot_w * 0.90 / max_cat_w))
+                cat_font = get_font(shrink_px, bold=False)
+            for ci, c_txt in enumerate(used_cats):
+                if not c_txt:
+                    continue
+                cw_t = cat_font.getlength(c_txt)
+                cx_t = px0 + (ci + 0.5) * slot_w - cw_t * 0.5
+                draw.text((cx_t, py1 + 4), c_txt, fill=cat_clr, font=cat_font)
+
+    def render_shape(canvas, sp, sx, sy, theme_map, zf, rels, slide_part_dir, tx_off=(0.0, 0.0, 1.0, 1.0)):
+        sp_pr = sp.find(f"{P_NS}spPr")
+        if sp_pr is None:
+            return
+        xfrm = sp_pr.find(f"{A_NS}xfrm")
+        if xfrm is None:
+            return
+        off = xfrm.find(f"{A_NS}off")
+        ext = xfrm.find(f"{A_NS}ext")
+        if off is None or ext is None:
+            return
+        ox, oy, gsx, gsy = tx_off
+        x = ox + (float(off.attrib.get("x", 0)) / 9525.0) * sx * gsx
+        y = oy + (float(off.attrib.get("y", 0)) / 9525.0) * sy * gsy
+        w = max(1.0, (float(ext.attrib.get("cx", 0)) / 9525.0) * sx * gsx)
+        h = max(1.0, (float(ext.attrib.get("cy", 0)) / 9525.0) * sy * gsy)
+        rot_deg = int(xfrm.attrib.get("rot", "0")) / 60000.0
+        flip_h = xfrm.attrib.get("flipH") in ("1", "true")
+        flip_v = xfrm.attrib.get("flipV") in ("1", "true")
+
+        # Determine fill & stroke
+        no_fill = sp_pr.find(f"{A_NS}noFill") is not None
+        solid_el = sp_pr.find(f"{A_NS}solidFill")
+        grad_el = sp_pr.find(f"{A_NS}gradFill")
+        fill_rgba = None if no_fill else resolve_clr(solid_el, theme_map)
+        ln_el = sp_pr.find(f"{A_NS}ln")
+        stroke_rgba = None
+        stroke_w = 0
+        stroke_dashed = False
+        head_end = None
+        tail_end = None
+        if ln_el is not None and ln_el.find(f"{A_NS}noFill") is None:
+            stroke_rgba = resolve_clr(ln_el.find(f"{A_NS}solidFill"), theme_map)
+            if stroke_rgba:
+                stroke_w = max(1, int(round((int(ln_el.attrib.get("w", "12700")) / 9525.0) * sx)))
+                pd = ln_el.find(f"{A_NS}prstDash")
+                if pd is not None and pd.attrib.get("val", "solid") != "solid":
+                    stroke_dashed = True
+                he = ln_el.find(f"{A_NS}headEnd")
+                if he is not None and he.attrib.get("type", "none") != "none":
+                    head_end = he.attrib
+                te = ln_el.find(f"{A_NS}tailEnd")
+                if te is not None and te.attrib.get("type", "none") != "none":
+                    tail_end = te.attrib
+
+        def draw_arrowhead(d_obj, p_from, p_tip, end_attr, color, sw):
+            if not end_attr or not color:
+                return
+            dx, dy = p_tip[0] - p_from[0], p_tip[1] - p_from[1]
+            dist = math.hypot(dx, dy)
+            if dist < 1e-3:
+                return
+            ux, uy = dx / dist, dy / dist
+            px_v, py_v = -uy, ux
+            sz_map = {"sm": 3.2, "med": 4.4, "lg": 6.0}
+            alen = max(6.0, sw * sz_map.get(end_attr.get("len", "med"), 4.4))
+            awid = max(4.5, sw * sz_map.get(end_attr.get("w", "med"), 4.4) * 0.72)
+            base = (p_tip[0] - ux * alen, p_tip[1] - uy * alen)
+            p_l = (base[0] + px_v * awid, base[1] + py_v * awid)
+            p_r = (base[0] - px_v * awid, base[1] - py_v * awid)
+            d_obj.polygon([p_tip, p_l, p_r], fill=color)
+
+        def build_round_rect_pts(x0, y0, rw, rh, rad):
+            r = max(0.0, min(float(rad), rw * 0.5, rh * 0.5))
+            if r < 2.0:
+                return [(x0, y0), (x0 + rw, y0), (x0 + rw, y0 + rh), (x0, y0 + rh)]
+            pts = []
+            corners = [
+                (x0 + rw - r, y0 + r, -math.pi * 0.5, 0.0),
+                (x0 + rw - r, y0 + rh - r, 0.0, math.pi * 0.5),
+                (x0 + r, y0 + rh - r, math.pi * 0.5, math.pi),
+                (x0 + r, y0 + r, math.pi, math.pi * 1.5),
+            ]
+            for cx_c, cy_c, a0, a1 in corners:
+                for step in range(5):
+                    ang = a0 + (a1 - a0) * (step / 4.0)
+                    pts.append((cx_c + math.cos(ang) * r, cy_c + math.sin(ang) * r))
+            return pts
+
+        prst_el = sp_pr.find(f"{A_NS}prstGeom")
+        cust_el = sp_pr.find(f"{A_NS}custGeom")
+        prst = prst_el.attrib.get("prst", "rect") if prst_el is not None else ("custGeom" if cust_el is not None else "rect")
+        av_map = {}
+        if prst_el is not None:
+            for gd in prst_el.findall(f"{A_NS}avLst/{A_NS}gd"):
+                fmla = gd.attrib.get("fmla", "")
+                m_v = re.search(r"val\s+(-?\d+)", fmla)
+                if m_v:
+                    av_map[gd.attrib.get("name", "")] = int(m_v.group(1))
+
+        iw, ih = max(2, int(round(w))), max(2, int(round(h)))
+        is_line = prst in ("line", "straightConnector1", "bentConnector3") or sp.tag.endswith("cxnSp")
+
+        if fill_rgba or grad_el is not None or stroke_rgba:
+            pad = max(12 if (head_end or tail_end) else 4, stroke_w + 4)
+            patch = Image.new("RGBA", (iw + pad * 2, ih + pad * 2), (0, 0, 0, 0))
+            pdraw = ImageDraw.Draw(patch)
+            if is_line:
+                p0 = (pad + (iw if flip_h else 0), pad + (ih if flip_v else 0))
+                p1 = (pad + (0 if flip_h else iw), pad + (0 if flip_v else ih))
+                if stroke_rgba:
+                    draw_dashed_polyline(pdraw, [p0, p1], stroke_rgba, max(1, stroke_w), closed=False, dashed=stroke_dashed)
+                    if head_end:
+                        draw_arrowhead(pdraw, p1, p0, head_end, stroke_rgba, stroke_w)
+                    if tail_end:
+                        draw_arrowhead(pdraw, p0, p1, tail_end, stroke_rgba, stroke_w)
+            else:
+                # Build alpha mask for geometry
+                mask = Image.new("L", (iw + pad * 2, ih + pad * 2), 0)
+                mdraw = ImageDraw.Draw(mask)
+                poly = None
+                cust_paths = None
+                if prst == "custGeom" and cust_el is not None:
+                    cust_paths = extract_cust_geom_paths(cust_el, iw, ih)
+                    for pts, _ in cust_paths:
+                        shifted = [(px_i + pad, py_i + pad) for px_i, py_i in pts]
+                        if len(shifted) >= 3:
+                            mdraw.polygon(shifted, fill=255)
+                elif prst == "ellipse":
+                    mdraw.ellipse([pad, pad, pad + iw, pad + ih], fill=255)
+                elif prst == "donut":
+                    mdraw.ellipse([pad, pad, pad + iw, pad + ih], fill=255)
+                    adj = min(0.48, max(0.05, av_map.get("adj", 25000) / 100000.0))
+                    ins = min(iw, ih) * adj
+                    mdraw.ellipse([pad + ins, pad + ins, pad + iw - ins, pad + ih - ins], fill=0)
+                elif prst == "roundRect":
+                    adj = min(0.5, max(0.0, av_map.get("adj", 16667) / 100000.0))
+                    rad = int(round(min(iw, ih) * adj))
+                    mdraw.rounded_rectangle([pad, pad, pad + iw, pad + ih], radius=rad, fill=255)
+                else:
+                    poly = build_prst_polygon(prst, iw, ih, av_map)
+                    if poly:
+                        mdraw.polygon([(px_i + pad, py_i + pad) for px_i, py_i in poly], fill=255)
+                    else:
+                        mdraw.rectangle([pad, pad, pad + iw, pad + ih], fill=255)
+
+                if grad_el is not None:
+                    g_img = make_gradient_img(iw, ih, grad_el, theme_map)
+                    g_full = Image.new("RGBA", patch.size, (0, 0, 0, 0))
+                    g_full.paste(g_img, (pad, pad))
+                    patch = Image.composite(g_full, patch, mask)
+                    pdraw = ImageDraw.Draw(patch)
+                elif fill_rgba:
+                    solid_img = Image.new("RGBA", patch.size, fill_rgba)
+                    patch = Image.composite(solid_img, patch, mask)
+                    pdraw = ImageDraw.Draw(patch)
+
+                if stroke_rgba and stroke_w > 0:
+                    if cust_paths:
+                        for pts, cl in cust_paths:
+                            sh_pts = [(px_i + pad, py_i + pad) for px_i, py_i in pts]
+                            draw_dashed_polyline(pdraw, sh_pts, stroke_rgba, stroke_w, closed=cl, dashed=stroke_dashed)
+                            if not cl and len(sh_pts) >= 2:
+                                if head_end:
+                                    draw_arrowhead(pdraw, sh_pts[1], sh_pts[0], head_end, stroke_rgba, stroke_w)
+                                if tail_end:
+                                    draw_arrowhead(pdraw, sh_pts[-2], sh_pts[-1], tail_end, stroke_rgba, stroke_w)
+                    elif prst == "ellipse":
+                        pdraw.ellipse([pad, pad, pad + iw, pad + ih], outline=stroke_rgba, width=stroke_w)
+                    elif prst == "roundRect":
+                        adj = min(0.5, max(0.0, av_map.get("adj", 16667) / 100000.0))
+                        rad = int(round(min(iw, ih) * adj))
+                        if stroke_dashed:
+                            if ih <= 3:
+                                draw_dashed_polyline(pdraw, [(pad, pad + ih * 0.5), (pad + iw, pad + ih * 0.5)], stroke_rgba, stroke_w, closed=False, dashed=True)
+                            elif iw <= 3:
+                                draw_dashed_polyline(pdraw, [(pad + iw * 0.5, pad), (pad + iw * 0.5, pad + ih)], stroke_rgba, stroke_w, closed=False, dashed=True)
+                            else:
+                                rr_pts = build_round_rect_pts(pad, pad, iw, ih, rad)
+                                draw_dashed_polyline(pdraw, rr_pts, stroke_rgba, stroke_w, closed=True, dashed=True)
+                        else:
+                            pdraw.rounded_rectangle([pad, pad, pad + iw, pad + ih], radius=rad, outline=stroke_rgba, width=stroke_w)
+                    elif poly:
+                        draw_dashed_polyline(pdraw, [(px_i + pad, py_i + pad) for px_i, py_i in poly], stroke_rgba, stroke_w, closed=True, dashed=stroke_dashed)
+                    else:
+                        if stroke_dashed:
+                            if ih <= 3:
+                                draw_dashed_polyline(pdraw, [(pad, pad + ih * 0.5), (pad + iw, pad + ih * 0.5)], stroke_rgba, stroke_w, closed=False, dashed=True)
+                            elif iw <= 3:
+                                draw_dashed_polyline(pdraw, [(pad + iw * 0.5, pad), (pad + iw * 0.5, pad + ih)], stroke_rgba, stroke_w, closed=False, dashed=True)
+                            else:
+                                rect_pts = [(pad, pad), (pad + iw, pad), (pad + iw, pad + ih), (pad, pad + ih)]
+                                draw_dashed_polyline(pdraw, rect_pts, stroke_rgba, stroke_w, closed=True, dashed=True)
+                        else:
+                            pdraw.rectangle([pad, pad, pad + iw, pad + ih], outline=stroke_rgba, width=stroke_w)
+
+            # Optional <a:effectLst><a:outerShdw> Gaussian-blurred drop shadow
+            shdw_el = sp_pr.find(f"{A_NS}effectLst/{A_NS}outerShdw")
+            if shdw_el is not None and not is_line:
+                sh_blur = max(1.0, (int(shdw_el.attrib.get("blurRad", "76200")) / 9525.0) * sx)
+                sh_dist = (int(shdw_el.attrib.get("dist", "38100")) / 9525.0) * sx
+                sh_dir_rad = math.radians(int(shdw_el.attrib.get("dir", "5400000")) / 60000.0)
+                sh_dx = int(round(math.cos(sh_dir_rad) * sh_dist))
+                sh_dy = int(round(math.sin(sh_dir_rad) * sh_dist))
+                sh_clr = resolve_clr(shdw_el, theme_map, (0, 0, 0, 38))
+                if sh_clr and sh_clr[3] > 0:
+                    spad = int(math.ceil(sh_blur * 1.4)) + 4
+                    smask = Image.new("L", (patch.width + spad * 2, patch.height + spad * 2), 0)
+                    smask.paste(patch.getchannel("A"), (spad, spad))
+                    if abs(rot_deg) > 0.2:
+                        smask = smask.rotate(-rot_deg, resample=Image.Resampling.BICUBIC, expand=True)
+                    smask = smask.filter(ImageFilter.GaussianBlur(radius=max(1.0, sh_blur * 0.45)))
+                    s_alpha = smask.point(lambda a: int(a * (sh_clr[3] / 255.0)))
+                    s_img = Image.new("RGBA", smask.size, (sh_clr[0], sh_clr[1], sh_clr[2], 255))
+                    s_img.putalpha(s_alpha)
+                    if abs(rot_deg) > 0.2:
+                        cx_s, cy_s = x + w * 0.5 + sh_dx, y + h * 0.5 + sh_dy
+                        canvas.alpha_composite(s_img, (int(round(cx_s - s_img.width * 0.5)), int(round(cy_s - s_img.height * 0.5))))
+                    else:
+                        canvas.alpha_composite(s_img, (int(round(x - pad - spad + sh_dx)), int(round(y - pad - spad + sh_dy))))
+
+            if abs(rot_deg) > 0.2:
+                patch = patch.rotate(-rot_deg, resample=Image.Resampling.BICUBIC, expand=True)
+                cx_t, cy_t = x + w * 0.5, y + h * 0.5
+                canvas.alpha_composite(patch, (int(round(cx_t - patch.width * 0.5)), int(round(cy_t - patch.height * 0.5))))
+            else:
+                canvas.alpha_composite(patch, (int(round(x - pad)), int(round(y - pad))))
+
+        txbody = sp.find(f"{P_NS}txBody")
+        if txbody is not None:
+            draw_txbody(canvas, txbody, x, y, w, h, theme_map, rot_deg=rot_deg)
+
+    def render_pic(canvas, pic, sx, sy, zf, rels, slide_part_dir, tx_off=(0.0, 0.0, 1.0, 1.0)):
+        sp_pr = pic.find(f"{P_NS}spPr")
+        blip_fill = pic.find(f"{P_NS}blipFill")
+        if sp_pr is None or blip_fill is None:
+            return
+        xfrm = sp_pr.find(f"{A_NS}xfrm")
+        blip = blip_fill.find(f"{A_NS}blip")
+        if xfrm is None or blip is None:
+            return
+        rid = blip.attrib.get(f"{R_NS}embed")
+        if not rid or rid not in rels:
+            return
+        target = posixpath.normpath(posixpath.join(slide_part_dir, rels[rid]))
+        if target not in zf.namelist():
+            return
+        off = xfrm.find(f"{A_NS}off")
+        ext = xfrm.find(f"{A_NS}ext")
+        if off is None or ext is None:
+            return
+        ox, oy, gsx, gsy = tx_off
+        x = ox + (float(off.attrib.get("x", 0)) / 9525.0) * sx * gsx
+        y = oy + (float(off.attrib.get("y", 0)) / 9525.0) * sy * gsy
+        w = max(2, int(round((float(ext.attrib.get("cx", 0)) / 9525.0) * sx * gsx)))
+        h = max(2, int(round((float(ext.attrib.get("cy", 0)) / 9525.0) * sy * gsy)))
+        rot_deg = int(xfrm.attrib.get("rot", "0")) / 60000.0
+        try:
+            im = Image.open(io.BytesIO(zf.read(target))).convert("RGBA")
+        except Exception:
+            return
+        src_rect = blip_fill.find(f"{A_NS}srcRect")
+        if src_rect is not None:
+            l_c = max(0.0, int(src_rect.attrib.get("l", "0")) / 100000.0)
+            t_c = max(0.0, int(src_rect.attrib.get("t", "0")) / 100000.0)
+            r_c = max(0.0, int(src_rect.attrib.get("r", "0")) / 100000.0)
+            b_c = max(0.0, int(src_rect.attrib.get("b", "0")) / 100000.0)
+            cx0, cy0 = int(im.width * l_c), int(im.height * t_c)
+            cx1, cy1 = max(cx0 + 1, int(im.width * (1.0 - r_c))), max(cy0 + 1, int(im.height * (1.0 - b_c)))
+            im = im.crop((cx0, cy0, cx1, cy1))
+        im = im.resize((w, h), Image.Resampling.LANCZOS)
+
+        # Optional clip geometry (ellipse / roundRect / custGeom)
+        prst_el = sp_pr.find(f"{A_NS}prstGeom")
+        cust_el = sp_pr.find(f"{A_NS}custGeom")
+        prst = prst_el.attrib.get("prst", "rect") if prst_el is not None else ("custGeom" if cust_el is not None else "rect")
+        if prst in ("ellipse", "roundRect", "custGeom"):
+            mask = Image.new("L", (w, h), 0)
+            md = ImageDraw.Draw(mask)
+            if prst == "ellipse":
+                md.ellipse([0, 0, w, h], fill=255)
+            elif prst == "roundRect":
+                md.rounded_rectangle([0, 0, w, h], radius=max(4, int(min(w, h) * 0.12)), fill=255)
+            elif cust_el is not None:
+                for pts, _ in extract_cust_geom_paths(cust_el, w, h):
+                    if len(pts) >= 3:
+                        md.polygon(pts, fill=255)
+            im_a = ImageChops.multiply(im.getchannel("A"), mask)
+            im.putalpha(im_a)
+
+        if abs(rot_deg) > 0.2:
+            im = im.rotate(-rot_deg, resample=Image.Resampling.BICUBIC, expand=True)
+            canvas.alpha_composite(im, (int(round(x + w * 0.5 - im.width * 0.5)), int(round(y + h * 0.5 - im.height * 0.5))))
+        else:
+            canvas.alpha_composite(im, (int(round(x)), int(round(y))))
+
+    def render_graphic_frame(canvas, gf, sx, sy, theme_map, zf, rels, slide_part_dir, tx_off=(0.0, 0.0, 1.0, 1.0)):
+        xfrm = gf.find(f"{P_NS}xfrm")
+        if xfrm is None:
+            return
+        off = xfrm.find(f"{A_NS}off")
+        ext = xfrm.find(f"{A_NS}ext")
+        if off is None or ext is None:
+            return
+        ox, oy, gsx, gsy = tx_off
+        bx = ox + (float(off.attrib.get("x", 0)) / 9525.0) * sx * gsx
+        by = oy + (float(off.attrib.get("y", 0)) / 9525.0) * sy * gsy
+        bw = max(4.0, (float(ext.attrib.get("cx", 0)) / 9525.0) * sx * gsx)
+        bh = max(4.0, (float(ext.attrib.get("cy", 0)) / 9525.0) * sy * gsy)
+
+        tbl = gf.find(f".//{A_NS}tbl")
+        if tbl is not None:
+            col_ws = [(float(gc.attrib.get("w", 0)) / 9525.0) * sx * gsx for gc in tbl.findall(f"{A_NS}tblGrid/{A_NS}gridCol")]
+            if not col_ws:
+                return
+            tot_cw = sum(col_ws) or 1.0
+            if abs(tot_cw - bw) > 4:
+                col_ws = [c * bw / tot_cw for c in col_ws]
+            rows = tbl.findall(f"{A_NS}tr")
+            row_hs = [(float(r.attrib.get("h", 0)) / 9525.0) * sy * gsy for r in rows]
+            if not row_hs:
+                return
+            draw = ImageDraw.Draw(canvas)
+            cy = by
+            for ri_idx, r_el in enumerate(rows):
+                rh = max(14.0, row_hs[ri_idx])
+                cx = bx
+                for ci_idx, tc in enumerate(r_el.findall(f"{A_NS}tc")):
+                    cw = col_ws[ci_idx] if ci_idx < len(col_ws) else 80.0
+                    span = int(tc.attrib.get("gridSpan", "1"))
+                    if span > 1:
+                        cw = sum(col_ws[ci_idx : ci_idx + span])
+                    if tc.attrib.get("hMerge") == "1" or tc.attrib.get("vMerge") == "1":
+                        cx += col_ws[ci_idx] if ci_idx < len(col_ws) else 0
+                        continue
+                    tc_pr = tc.find(f"{A_NS}tcPr")
+                    fill_c = None
+                    if tc_pr is not None and tc_pr.find(f"{A_NS}noFill") is None:
+                        fill_c = resolve_clr(tc_pr.find(f"{A_NS}solidFill"), theme_map)
+                    if fill_c and fill_c[3] > 0:
+                        if fill_c[3] < 255:
+                            ov_t = Image.new("RGBA", (max(1, int(round(cw))), max(1, int(round(rh)))), fill_c)
+                            canvas.alpha_composite(ov_t, (int(round(cx)), int(round(cy))))
+                        else:
+                            draw.rectangle([cx, cy, cx + cw, cy + rh], fill=fill_c)
+                    # Honor per-edge cell borders (respecting <a:noFill/> so borderless transparent tables stay clean)
+                    has_explicit_edges = tc_pr is not None and any(
+                        tc_pr.find(f"{A_NS}{tag}") is not None for tag in ("lnL", "lnR", "lnT", "lnB")
+                    )
+                    if has_explicit_edges:
+                        edge_segs = [
+                            ("lnL", [(cx, cy), (cx, cy + rh)]),
+                            ("lnR", [(cx + cw, cy), (cx + cw, cy + rh)]),
+                            ("lnT", [(cx, cy), (cx + cw, cy)]),
+                            ("lnB", [(cx, cy + rh), (cx + cw, cy + rh)]),
+                        ]
+                        for etag, seg in edge_segs:
+                            el_b = tc_pr.find(f"{A_NS}{etag}")
+                            if el_b is not None and el_b.find(f"{A_NS}noFill") is None:
+                                bc = resolve_clr(el_b.find(f"{A_NS}solidFill"), theme_map)
+                                if bc:
+                                    bw_e = max(1, int(round(int(el_b.attrib.get("w", "12700")) / 9525.0)))
+                                    draw.line(seg, fill=bc, width=bw_e)
+                    else:
+                        draw.rectangle([cx, cy, cx + cw, cy + rh], outline=(226, 232, 240, 255), width=1)
+                    draw_txbody(canvas, tc.find(f"{A_NS}txBody"), cx, cy, cw, rh, theme_map)
+                    cx += col_ws[ci_idx] if ci_idx < len(col_ws) else cw
+                cy += rh
+            return
+
+        chart_el = gf.find(f".//{C_NS}chart")
+        if chart_el is not None:
+            rid = chart_el.attrib.get(f"{R_NS}id")
+            if rid and rid in rels:
+                cpart = posixpath.normpath(posixpath.join(slide_part_dir, rels[rid]))
+                render_chart_to_canvas(canvas, zf, cpart, bx, by, bw, bh, theme_map)
+
+    def walk_tree(canvas, tree_el, sx, sy, theme_map, zf, rels, slide_part_dir, tx_off=(0.0, 0.0, 1.0, 1.0)):
+        if tree_el is None:
+            return
+        for child in list(tree_el):
+            tag = child.tag.split("}")[-1]
+            if tag in ("sp", "cxnSp"):
+                render_shape(canvas, child, sx, sy, theme_map, zf, rels, slide_part_dir, tx_off)
+            elif tag == "pic":
+                render_pic(canvas, child, sx, sy, zf, rels, slide_part_dir, tx_off)
+            elif tag == "graphicFrame":
+                render_graphic_frame(canvas, child, sx, sy, theme_map, zf, rels, slide_part_dir, tx_off)
+            elif tag == "grpSp":
+                gxfrm = child.find(f"{P_NS}grpSpPr/{A_NS}xfrm")
+                sub_off = tx_off
+                if gxfrm is not None:
+                    goff = gxfrm.find(f"{A_NS}off")
+                    gext = gxfrm.find(f"{A_NS}ext")
+                    choff = gxfrm.find(f"{A_NS}chOff")
+                    chext = gxfrm.find(f"{A_NS}chExt")
+                    if all(v is not None for v in (goff, gext, choff, chext)):
+                        ox, oy, gsx, gsy = tx_off
+                        gx = float(goff.attrib.get("x", 0)) / 9525.0
+                        gy = float(goff.attrib.get("y", 0)) / 9525.0
+                        gw = max(1.0, float(gext.attrib.get("cx", 1)) / 9525.0)
+                        gh = max(1.0, float(gext.attrib.get("cy", 1)) / 9525.0)
+                        chx = float(choff.attrib.get("x", 0)) / 9525.0
+                        chy = float(choff.attrib.get("y", 0)) / 9525.0
+                        chw = max(1.0, float(chext.attrib.get("cx", 1)) / 9525.0)
+                        chh = max(1.0, float(chext.attrib.get("cy", 1)) / 9525.0)
+                        nsx = gsx * (gw / chw)
+                        nsy = gsy * (gh / chh)
+                        nox = ox + (gx * sx * gsx) - (chx * sx * nsx)
+                        noy = oy + (gy * sy * gsy) - (chy * sy * nsy)
+                        sub_off = (nox, noy, nsx, nsy)
+                walk_tree(canvas, child, sx, sy, theme_map, zf, rels, slide_part_dir, sub_off)
+
+    png_files = []
+    with zipfile.ZipFile(pptx_path, "r") as zf:
+        # 1) Theme color scheme
+        theme_map = {
+            "dk1": (15, 23, 42), "lt1": (255, 255, 255), "dk2": (51, 65, 85), "lt2": (241, 245, 249),
+            "accent1": (225, 29, 72), "accent2": (37, 99, 235), "accent3": (245, 158, 11),
+            "accent4": (16, 185, 129), "accent5": (99, 102, 241), "accent6": (100, 116, 139),
+        }
+        theme_files = [n for n in zf.namelist() if re.match(r"^ppt/theme/theme\d+\.xml$", n)]
+        if theme_files:
+            try:
+                troot = ET.fromstring(zf.read(sorted(theme_files)[0]))
+                cs = troot.find(f".//{A_NS}clrScheme")
+                if cs is not None:
+                    for ch in list(cs):
+                        k = ch.tag.split("}")[-1]
+                        c = resolve_clr(ch, theme_map)
+                        if c:
+                            theme_map[k] = c[:3]
+            except Exception:
+                pass
+
+        # 2) Slide dimensions & ordered slides from presentation.xml
+        slide_w_px, slide_h_px = 1280.0, 720.0
+        slide_parts = []
+        if "ppt/presentation.xml" in zf.namelist():
+            proot = ET.fromstring(zf.read("ppt/presentation.xml"))
+            sz_el = proot.find(f"{P_NS}sldSz")
+            if sz_el is not None:
+                slide_w_px = max(100.0, float(sz_el.attrib.get("cx", "12192000")) / 9525.0)
+                slide_h_px = max(100.0, float(sz_el.attrib.get("cy", "6858000")) / 9525.0)
+            prels = {}
+            if "ppt/_rels/presentation.xml.rels" in zf.namelist():
+                for rel in ET.fromstring(zf.read("ppt/_rels/presentation.xml.rels")):
+                    prels[rel.attrib.get("Id", "")] = rel.attrib.get("Target", "")
+            for sld_id in proot.findall(f".//{P_NS}sldIdLst/{P_NS}sldId"):
+                rid = sld_id.attrib.get(f"{R_NS}id", "")
+                if rid in prels:
+                    sp = posixpath.normpath(posixpath.join("ppt", prels[rid]))
+                    if sp in zf.namelist():
+                        slide_parts.append(sp)
+        if not slide_parts:
+            slide_parts = sorted(
+                [n for n in zf.namelist() if re.match(r"^ppt/slides/slide\d+\.xml$", n)],
+                key=lambda s: int(re.findall(r"\d+", s)[-1]),
+            )
+
+        sx, sy = out_w / slide_w_px, out_h / slide_h_px
+        stem = os.path.splitext(os.path.basename(pptx_path))[0]
+        for idx, sp_path in enumerate(slide_parts, 1):
+            sroot = ET.fromstring(zf.read(sp_path))
+            rels_path = posixpath.join(posixpath.dirname(sp_path), "_rels", os.path.basename(sp_path) + ".rels")
+            rels = {}
+            if rels_path in zf.namelist():
+                for rel in ET.fromstring(zf.read(rels_path)):
+                    rels[rel.attrib.get("Id", "")] = rel.attrib.get("Target", "")
+
+            canvas = Image.new("RGBA", (out_w, out_h), (255, 255, 255, 255))
+            # Slide background
+            bg_pr = sroot.find(f"{P_NS}cSld/{P_NS}bg/{P_NS}bgPr")
+            if bg_pr is not None:
+                gs = bg_pr.find(f"{A_NS}gradFill")
+                sf = bg_pr.find(f"{A_NS}solidFill")
+                bf = bg_pr.find(f"{A_NS}blipFill")
+                if gs is not None:
+                    canvas = make_gradient_img(out_w, out_h, gs, theme_map)
+                elif sf is not None:
+                    bgc = resolve_clr(sf, theme_map)
+                    if bgc:
+                        canvas = Image.new("RGBA", (out_w, out_h), (bgc[0], bgc[1], bgc[2], 255))
+                elif bf is not None:
+                    bl = bf.find(f"{A_NS}blip")
+                    if bl is not None:
+                        rid = bl.attrib.get(f"{R_NS}embed")
+                        if rid in rels:
+                            tp = posixpath.normpath(posixpath.join(posixpath.dirname(sp_path), rels[rid]))
+                            if tp in zf.namelist():
+                                try:
+                                    canvas = Image.open(io.BytesIO(zf.read(tp))).convert("RGBA").resize((out_w, out_h), Image.Resampling.LANCZOS)
+                                except Exception:
+                                    pass
+
+            walk_tree(canvas, sroot.find(f"{P_NS}cSld/{P_NS}spTree"), sx, sy, theme_map, zf, rels, posixpath.dirname(sp_path))
+            out_png = os.path.join(out_dir, f"{stem}-{idx}.png")
+            canvas.convert("RGB").save(out_png, format="PNG")
+            png_files.append(out_png)
+
+    return {"renderer": "ooxml-preview", "slideCount": len(png_files), "pngFiles": png_files}
+
+
 COMMANDS = {
     "render-pdf-page": cmd_render_pdf_page,
     "pdf-probe": cmd_pdf_probe,
@@ -1605,6 +3011,7 @@ COMMANDS = {
     "inspect-ref": cmd_inspect_ref,
     "render-grids": cmd_render_grids,
     "ref-diversity": cmd_ref_diversity,
+    "render-ooxml-preview": cmd_render_ooxml_preview,
     "diff": cmd_diff,
     "contact-sheet": cmd_contact_sheet,
     "multi-compare": cmd_multi_compare,

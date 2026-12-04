@@ -62,9 +62,13 @@ export const SHADOW_PRESETS = Object.freeze({
   "shadow-none": null,
   "shadow-xs": { offsetX: 0, offsetY: 1, blur: 2, color: "#000000/6" },
   "shadow-sm": { offsetX: 0, offsetY: 2, blur: 6, color: "#000000/8" },
+  sm: { offsetX: 0, offsetY: 2, blur: 6, color: "#000000/8" },
   shadow: { offsetX: 0, offsetY: 4, blur: 10, color: "#000000/10" },
+  card: { offsetX: 0, offsetY: 4, blur: 12, color: "#000000/10" },
   "shadow-md": { offsetX: 0, offsetY: 6, blur: 16, color: "#000000/12" },
+  md: { offsetX: 0, offsetY: 6, blur: 16, color: "#000000/12" },
   "shadow-lg": { offsetX: 0, offsetY: 10, blur: 24, color: "#000000/14" },
+  lg: { offsetX: 0, offsetY: 10, blur: 24, color: "#000000/14" },
   "shadow-xl": { offsetX: 0, offsetY: 16, blur: 32, color: "#000000/16" },
   "shadow-2xl": { offsetX: 0, offsetY: 22, blur: 44, color: "#000000/22" },
 });
