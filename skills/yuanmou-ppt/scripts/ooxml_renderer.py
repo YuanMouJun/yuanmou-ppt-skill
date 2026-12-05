@@ -454,7 +454,7 @@ def _build_or_load_font_index():
     ]
     existing = [d for d in scan_dirs if os.path.isdir(d)]
     sig = {d: int(os.path.getmtime(d)) for d in existing}
-    cache_path = os.path.join(tempfile.gettempdir(), "ym_font_index_v2.json")
+    cache_path = os.path.join(tempfile.gettempdir(), "ym_font_index_v3.json")
 
     try:
         if os.path.exists(cache_path):
@@ -466,7 +466,7 @@ def _build_or_load_font_index():
         pass
 
     index = {}
-    BOLD_RE = re.compile(r"bold|heavy|black|semibold|demi|w[6-9]|msyhbd|zch|chjw|dhjw|cuhei|dahei|zhongcu|粗|中粗|特粗|大黑|粗黑|重黑", re.I)
+    BOLD_RE = re.compile(r"bold|heavy|black|semibold|demi|w[6-9]|db1|-eb\b|eb-gb|thjw|msyhbd|zch|chjw|dhjw|cuhei|dahei|zhongcu|粗|中粗|特粗|特黑|大黑|粗黑|重黑", re.I)
     SKIP_PREFIX = ("notosans", "notoserif", "nisc", "webdings", "wingdings", "apple color emoji", "lastresort")
 
     def register(fam_name, style_name, fn, fp, ttc_idx, has_cjk):
@@ -518,7 +518,9 @@ def _build_or_load_font_index():
 
 
 FONT_ALIASES = {
-    "方正兰亭中粗黑gbk": ["fzltzchk", "fzltzch", "fzltzchjw", "hiraginosansgb"],
+    "方正兰亭中粗黑gbk": ["fzltzchk", "fzlantingheisdb1gb", "fzlantingheidb1gbk", "fzltzch", "fzltzchjw", "hiraginosansgb"],
+    "fzlantingheisebgb": ["fzlantingheisdb1gb", "fzltzchk", "fzlantingheidb1gbk", "hiraginosansgb"],
+    "fzlantingheisdb1gb": ["fzlantingheisdb1gb", "fzltzchk", "fzlantingheidb1gbk", "hiraginosansgb"],
     "方正兰亭黑gbk": ["fzlthk", "fzlthjw", "hiraginosansgb"],
     "pingfangsc": ["pingfangsc", "wpingfangsc", "hiraginosansgb", "microsoftyahei"],
     "pingfang": ["pingfangsc", "wpingfangsc", "hiraginosansgb", "microsoftyahei"],
@@ -594,10 +596,12 @@ def render_ooxml_preview(cfg):
 
     def _mark_bold_flag(key, f, fp):
         try:
-            style_name = " ".join(str(x or "") for x in f.getname())
+            style_name = " ".join(str(x or "") for x in f.getname()) + " " + os.path.basename(fp)
         except Exception:
             style_name = os.path.basename(fp)
-        font_is_true_bold[key] = bool(re.search(r"bold|heavy|black|semibold|demi|w[6-9]|zch|chjw|dhjw|cuhei|中粗|粗黑", style_name, re.I))
+        font_is_true_bold[key] = bool(
+            re.search(r"bold|heavy|black|semibold|demi|w[6-9]|db1|-eb\b|eb-gb|thjw|zch|chjw|dhjw|cuhei|中粗|粗黑|特黑|大黑", style_name, re.I)
+        )
 
     def get_font(px_size, bold=False, typeface=None, need_cjk=False):
         sz = max(7, min(220, int(round(px_size))))
@@ -953,7 +957,7 @@ def render_ooxml_preview(cfg):
         else:
             canvas.alpha_composite(s_img, (int(round(x - pad - spad + sh_dx)), int(round(y - pad - spad + sh_dy))))
 
-    def draw_txbody(canvas, txbody, box_x, box_y, box_w, box_h, theme_map, rot_deg=0.0):
+    def draw_txbody(canvas, txbody, box_x, box_y, box_w, box_h, theme_map, rot_deg=0.0, force_horz=False):
         if txbody is None or box_w < 4 or box_h < 4:
             return
         if abs(rot_deg) > 0.2:
@@ -961,7 +965,7 @@ def render_ooxml_preview(cfg):
             tw = max(8, int(round(box_w)) + tpad * 2)
             th = max(8, int(round(box_h)) + tpad * 2)
             tpatch = Image.new("RGBA", (tw, th), (0, 0, 0, 0))
-            draw_txbody(tpatch, txbody, float(tpad), float(tpad), box_w, box_h, theme_map, rot_deg=0.0)
+            draw_txbody(tpatch, txbody, float(tpad), float(tpad), box_w, box_h, theme_map, rot_deg=0.0, force_horz=force_horz)
             tpatch = tpatch.rotate(-rot_deg, resample=Image.Resampling.BICUBIC, expand=True)
             cx_t, cy_t = box_x + box_w * 0.5, box_y + box_h * 0.5
             canvas.alpha_composite(tpatch, (int(round(cx_t - tpatch.width * 0.5)), int(round(cy_t - tpatch.height * 0.5))))
@@ -973,7 +977,20 @@ def render_ooxml_preview(cfg):
         b_ins = int(bpr.attrib.get("bIns", "45720")) / 9525.0 if bpr is not None else 4.8
         anchor = bpr.attrib.get("anchor", "t") if bpr is not None else "t"
         no_wrap = (bpr is not None and bpr.attrib.get("wrap") == "none")
-        vert_mode = bpr.attrib.get("vert", "horz") if bpr is not None else "horz"
+        vert_mode = "horz" if force_horz else (bpr.attrib.get("vert", "horz") if bpr is not None else "horz")
+
+        # Rotated vertical text block (`vert="vert270"` = 90deg CCW reading bottom-to-top; `vert="vert"` = 90deg CW reading top-to-bottom)
+        if vert_mode in ("vert270", "vert"):
+            tpad = max(16, int(round(min(box_w, box_h) * 0.25)))
+            tw = max(8, int(round(box_h)) + tpad * 2)
+            th = max(8, int(round(box_w)) + tpad * 2)
+            tpatch = Image.new("RGBA", (tw, th), (0, 0, 0, 0))
+            draw_txbody(tpatch, txbody, float(tpad), float(tpad), box_h, box_w, theme_map, rot_deg=0.0, force_horz=True)
+            pil_rot = 90.0 if vert_mode == "vert270" else -90.0
+            tpatch = tpatch.rotate(pil_rot, resample=Image.Resampling.BICUBIC, expand=True)
+            cx_t, cy_t = box_x + box_w * 0.5, box_y + box_h * 0.5
+            canvas.alpha_composite(tpatch, (int(round(cx_t - tpatch.width * 0.5)), int(round(cy_t - tpatch.height * 0.5))))
+            return
 
         # Honor <a:normAutofit fontScale="..."/>
         font_scale = 1.0
@@ -1019,8 +1036,8 @@ def render_ooxml_preview(cfg):
                 r_clr = c
             return r_sz, r_b, r_i, r_clr, r_tf
 
-        # Vertical CJK column mode (`vert="eaVert"` / `"vert"`)
-        if vert_mode in ("eaVert", "vert"):
+        # Vertical CJK column mode (`vert="eaVert"`)
+        if vert_mode == "eaVert":
             draw = ImageDraw.Draw(canvas)
             p_els = txbody.findall(f"{A_NS}p")
             cols = []

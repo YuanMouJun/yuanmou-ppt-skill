@@ -735,6 +735,55 @@ async function main() {
     return;
   }
 
+  if (cmd === "audit-receipt") {
+    const target = path.resolve(values.pptx || positionals[1] || "");
+    if (!existsSync(target)) {
+      throw new Error(`audit-receipt requires an existing --pptx path (got: ${target})`);
+    }
+    const buf = await fs.readFile(target);
+    const live = await validateDeckBuffer(buf, {
+      antiSlop: values["anti-slop"] || "warn",
+      fontPolicy: values["font-policy"] || "warn",
+      allowFullBgPic: Boolean(values["allow-full-bg-pic"]),
+    });
+    const stem = path.basename(target, path.extname(target));
+    const receiptPath = path.join(path.dirname(target), ".yuanmou-finalizer", `${stem}.${live.sha256.slice(0, 8)}.validation.json`);
+    let receiptOnDisk = null;
+    let receiptTampered = false;
+    if (existsSync(receiptPath)) {
+      receiptOnDisk = JSON.parse(await fs.readFile(receiptPath, "utf8"));
+      if (
+        receiptOnDisk.sha256 !== live.sha256 ||
+        receiptOnDisk.failCount !== live.failCount ||
+        (receiptOnDisk.receiptDigest && receiptOnDisk.receiptDigest !== live.receiptDigest)
+      ) {
+        receiptTampered = true;
+      }
+    }
+    const authentic = Boolean(live.passed && receiptOnDisk && !receiptTampered);
+    console.log(
+      JSON.stringify(
+        {
+          authentic,
+          receiptFound: Boolean(receiptOnDisk),
+          receiptTampered,
+          receiptPath,
+          livePassed: live.passed,
+          liveFailCount: live.failCount,
+          liveWarnCount: live.warnCount,
+          diskFailCount: receiptOnDisk?.failCount ?? null,
+          diskWarnCount: receiptOnDisk?.warnCount ?? null,
+          styleRichness: live.styleRichness,
+          topFails: live.issues.filter((i) => i.severity === "fail").slice(0, 12),
+        },
+        null,
+        2
+      )
+    );
+    if (!authentic) process.exitCode = 1;
+    return;
+  }
+
   if (cmd === "finalize") {
     const res = await finalizeDeck({
       candidatePptxPath: values.pptx || positionals[1],
@@ -1431,6 +1480,17 @@ async function main() {
       unslottedSlides,
       structuralCollapsePassed: structuralCollapseAudit.passed,
       structuralCollapseAudit,
+      styleRichness: validation.styleRichness,
+      ...(renderedPngs.length > 8
+        ? {
+            batchingWarning: `verify-master received ${renderedPngs.length} slides at once (>8). For >=8-slide decks, split into 4-5 slide shards (subagents when available, or sequential batch_0k.pptx verified shard-by-shard + deck_cli.mjs assemble) to prevent context dilution and visual flattening.`,
+          }
+        : {}),
+      ...(validation.styleRichness?.visualFlatteningSuspected
+        ? {
+            visualFlatteningWarning: `Detected 0 gradients and 0 drop shadows across ${validation.styleRichness.totalSlides} slides — check whether reference gradients/shadows/diagrams were lazily flattened into plain solid boxes.`,
+          }
+        : {}),
       compareBatches: multi?.compareBatches || [],
       xrayBatches: multi?.xrayBatches || [],
       masterComparePdf: comparePdf,
@@ -1896,6 +1956,12 @@ async function main() {
           masterAudit,
           twoStageAudit,
           structuralCollapseAudit,
+          styleRichness: validation.styleRichness,
+          ...(validation.styleRichness?.visualFlatteningSuspected
+            ? {
+                visualFlatteningWarning: `Detected 0 gradients and 0 drop shadows across ${validation.styleRichness.totalSlides} slides — verify reference visual depth was not stripped into flat boxes.`,
+              }
+            : {}),
           gates: validation.gates,
           failCount: validation.failCount,
           warnCount: validation.warnCount,

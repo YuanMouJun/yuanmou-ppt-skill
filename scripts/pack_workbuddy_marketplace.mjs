@@ -58,7 +58,7 @@ examples_en:
 1. **纯原生 OOXML（禁止简化或贴图）**：所有 \`.pptx\` 构建、改版、表格、演讲者备注（\`Presentation\` 与 \`ImportedSlide\` 均原生支持 \`slide.setNotes()\`）与图表均调用 \`<SKILL_DIR>/scripts/kit.mjs\`；图表必须内嵌 \`.xlsx\` 工作簿支持双击改数（英文稿自动生成 \`Category / Series\` 表头）。
 2. **小节点单框合一 vs 大装饰框内独立定位**：按钮、标签或单段卡片必须在同一 \`<p:sp>\` 上直设 \`fill / line / text / textStyle\`（\`runs\` 支持 \`{ text, bold, fontSize, color }\` 平层写法）；图文绘制顺序遵守「底卡 → 图片 → 前景字/页眉页脚」防遮挡；**大尺寸 \`fill: "none"\` 装饰外框内不同方位元素按真实坐标独立放置**；表格文字直写单元格；列表用 \`makeBulletList()\`（直接返回段落数组 \`[...]\`）；禁 Emoji/方括号冒充图标与表单 UI；窄图形（菱形/圆形/胶囊）短词防断词腰斩（\`narrow_shape_orphan_wrap\` / \`narrow_shape_word_clip\`）。
 3. **只读保护、中间产物隔离与历史版本自动归档**：要求原稿不动时严格只读（\`verify --readonly-source\`）；中间脚本与候选包一律放 \`./work/\`，由 \`deck_cli.mjs verify --final ./output/final.pptx --pdf ./output/compare.pdf\` 原子落盘并自动将旧版归档至 \`<输出目录>/history/\`。
-4. **零 LibreOffice 内置高清自检与三档诚实降级**：所有成稿必跑 \`deck_cli.mjs verify\`。默认启用内置纯 Python OOXML 高清渲染引擎（\`ooxml_renderer.py\`，仅需 Pillow，无需安装 LibreOffice 即可原生渲染 EMF 矢量 Logo、母版继承、本地字体、组合图与外阴影并输出 \`compare_batch_*.jpg\` 逐页返工精修；可选 \`--engine libreoffice\`）；无 Pillow 时自动执行纯 Node 空间布局校验 + **6 大门禁组静态校验**并在交付首行如实标注验证范围，严禁私自下软件或伪造预览图。
+4. **零 LibreOffice 内置高清自检、4–5 页分片构建与禁绕过红线**：\`>=8\` 页长方案严禁一口气写整套大脚本，必须先锁全局视觉与口径契约、按 **4–5 页分片**（支持子 Agent 时并行分派，否则逐片串行过门禁）再用 \`deck_cli.mjs assemble\` 无损合稿；严禁私造 \`.validation.json\` 或跳过 \`deck_cli.mjs verify\` 直出对比 PDF。默认启用内置纯 Python OOXML 高清渲染引擎（\`ooxml_renderer.py\`，仅需 Pillow，无需 LibreOffice）；无 Pillow 时降级纯 Node 空间校验 + 6 大静态门禁并在交付首行如实标注验证范围。
 
 ## 2. 营销/商业策划与 13,000+ 版式选版
 

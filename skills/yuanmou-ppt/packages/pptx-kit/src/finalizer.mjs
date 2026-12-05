@@ -1177,9 +1177,10 @@ function runGates2And4GeometryAndText(
       // Vertical text overflow & single-character widow/orphan wrap check (uses unified scene `it.inscribed` & `it.paraMetrics`)
       if (checkTextOverflow && it.plainText && !it.noWrap && inlineDim >= 40 && blockDim >= 24) {
         const isNarrowGeom = Boolean(it.inscribed?.isNarrowGeom);
+        const isCompactFilledBox = Boolean(it.hasVisibleFillOrBorder) && blockDim <= 84;
         const innerW = Math.max(16, it.inscribed ? it.inscribed.effW : inlineDim - it.insets.l - it.insets.r);
         const innerH = Math.max(12, it.inscribed ? it.inscribed.effH : blockDim - it.insets.t - it.insets.b);
-        const wrapW = isNarrowGeom ? innerW : innerW * 1.06;
+        const wrapW = isNarrowGeom || isCompactFilledBox ? innerW : innerW * 1.04;
         let estH = 0;
         let widowFlagged = false;
         let narrowOrphanFlagged = false;
@@ -1236,7 +1237,9 @@ function runGates2And4GeometryAndText(
             }
           }
         }
-        if (it.hasNoAutofit && estH > innerH * 1.32 && estH - innerH > 18) {
+        const overCompact = isCompactFilledBox && estH > innerH * 1.2 && estH - innerH > 10;
+        const overStandard = estH > innerH * 1.32 && estH - innerH > 18;
+        if (it.hasNoAutofit && (overCompact || overStandard)) {
           issues.push({
             gate: "text_overflow",
             severity: "fail",
@@ -1474,7 +1477,14 @@ function runGates2And4GeometryAndText(
         const maxArea = Math.max(aArea, bArea);
         if (maxArea / minArea > 4.5 && larger.hasVisibleFillOrBorder && larger.height >= 96) continue;
 
-        if (interArea / minArea > 0.25) {
+        const minH = Math.min(a.aabb.height, b.aabb.height);
+        const isSevereLineCrash =
+          ix >= 24 &&
+          iy >= 12 &&
+          iy >= minH * 0.28 &&
+          interArea / minArea >= 0.08 &&
+          !larger.hasVisibleFillOrBorder;
+        if (interArea / minArea > 0.25 || isSevereLineCrash) {
           issues.push({
             gate: "layout_geometry",
             severity: "fail",
@@ -1787,6 +1797,42 @@ export async function validateDeckBuffer(pptxBuffer, options = {}) {
   const failCount = issues.filter((i) => i.severity === "fail").length;
   const warnCount = issues.filter((i) => i.severity === "warn").length;
 
+  const gates = {
+    package_integrity: gate1.filter((x) => x.severity === "fail").length === 0 ? "pass" : "fail",
+    layout_geometry:
+      gate2And4.filter((x) => x.gate === "layout_geometry" && x.severity === "fail").length === 0
+        ? "pass"
+        : "fail",
+    font_availability: gate3.filter((x) => x.severity === "fail").length === 0 ? "pass" : "fail",
+    text_overflow:
+      gate2And4.filter((x) => x.gate === "text_overflow" && x.severity === "fail").length === 0
+        ? "pass"
+        : "fail",
+    anti_slop:
+      gate2And4.filter((x) => x.gate === "anti_slop" && x.severity === "fail").length === 0
+        ? "pass"
+        : "fail",
+    data_evidence: gate5.filter((x) => x.severity === "fail").length === 0 ? "pass" : "fail",
+  };
+  const slideEntries = [...zipMap.keys()].filter((k) => /^ppt\/slides\/slide\d+\.xml$/.test(k));
+  let gradientShapeCount = 0;
+  let shadowShapeCount = 0;
+  for (const sk of slideEntries) {
+    const sx = zipMap.get(sk)?.toString("utf8") || "";
+    gradientShapeCount += (sx.match(/<a:gradFill\b/g) || []).length;
+    shadowShapeCount += (sx.match(/<a:outerShdw\b/g) || []).length;
+  }
+  const styleRichness = {
+    totalSlides: slideEntries.length,
+    gradientShapeCount,
+    shadowShapeCount,
+    visualFlatteningSuspected: slideEntries.length >= 4 && gradientShapeCount === 0 && shadowShapeCount === 0,
+  };
+  const receiptDigest = createHash("sha256")
+    .update(JSON.stringify({ sha256, bytes: buf.length, failCount, warnCount, gates, issuesCount: issues.length }))
+    .digest("hex")
+    .slice(0, 16);
+
   return {
     schema: "yuanmou.deck.validation/v1",
     passed: failCount === 0,
@@ -1794,23 +1840,9 @@ export async function validateDeckBuffer(pptxBuffer, options = {}) {
     bytes: buf.length,
     failCount,
     warnCount,
-    gates: {
-      package_integrity: gate1.filter((x) => x.severity === "fail").length === 0 ? "pass" : "fail",
-      layout_geometry:
-        gate2And4.filter((x) => x.gate === "layout_geometry" && x.severity === "fail").length === 0
-          ? "pass"
-          : "fail",
-      font_availability: gate3.filter((x) => x.severity === "fail").length === 0 ? "pass" : "fail",
-      text_overflow:
-        gate2And4.filter((x) => x.gate === "text_overflow" && x.severity === "fail").length === 0
-          ? "pass"
-          : "fail",
-      anti_slop:
-        gate2And4.filter((x) => x.gate === "anti_slop" && x.severity === "fail").length === 0
-          ? "pass"
-          : "fail",
-      data_evidence: gate5.filter((x) => x.severity === "fail").length === 0 ? "pass" : "fail",
-    },
+    gates,
+    styleRichness,
+    receiptDigest,
     issues,
   };
 }

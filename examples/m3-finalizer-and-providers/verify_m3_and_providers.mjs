@@ -5046,9 +5046,47 @@ async function testV090NativeRendererAndDefaultEngine() {
         assert.equal(mcJson.localHotspots[0].region, "middle-center");
         assert.equal(mcJson.localHotspots[0].isHotspot, true);
       }
+
+      // v0.9.1 Hardening: S16-style 12% title-on-title collision + S20 compact filled pill spill + audit-receipt anti-forgery + styleRichness
+      {
+        const badDeck = Presentation.create({ title: "v0.9.1 Gate Audit" });
+        for (let k = 0; k < 4; k++) {
+          const sl = badDeck.slides.add({ background: "#FFFFFF" });
+          if (k === 0) {
+            // S16-style 11.5% title-on-title crash (ix=92, iy=18 on 300x48 & 760x44 textboxes)
+            sl.shapes.add({ name: "slot:t1", left: 52, top: 42, width: 300, height: 48, text: "双轨决策与反漏斗", textStyle: { fontSize: 26, bold: true, color: "#111827" } });
+            sl.shapes.add({ name: "slot:t2", left: 260, top: 72, width: 760, height: 44, text: "两类人群决策路径与反漏斗破圈", textStyle: { fontSize: 22, bold: true, color: "#27272A" } });
+            // S20-style compact filled red pill vertical overflow
+            sl.shapes.add({ name: "slot:pill_spill", geometry: "roundRect", left: 396, top: 616, width: 264, height: 58, fill: "#FF3A5E", text: "止损红线：72h低CTR/零激活果断关停\n锁定Top30%赢家笔记与高流转词根", textStyle: { fontSize: 12, bold: true, color: "#FFFFFF" } });
+          } else {
+            sl.shapes.add({ name: `slot:ok_${k}`, left: 60, top: 60, width: 600, height: 48, text: `正常内容页标题第${k + 1}页`, textStyle: { fontSize: 22, bold: true, color: "#0F172A" } });
+          }
+        }
+        const badPath = path.join(tmpDir, "v091_bad.pptx");
+        await badDeck.save(badPath);
+        const badBuf = await fs.readFile(badPath);
+        const badVal = await validateDeckBuffer(badBuf);
+        assert.equal(badVal.passed, false);
+        assert.equal(badVal.styleRichness.visualFlatteningSuspected, true, "4 slides with 0 gradients & 0 shadows must set visualFlatteningSuspected");
+        assert.ok(badVal.issues.some((i) => i.code === "text_box_collision" && i.slide === 1), "must catch S16-style 12% title line crash");
+        assert.ok(badVal.issues.some((i) => i.code === "vertical_text_overflow" && i.element === "slot:pill_spill"), "must catch S20-style compact filled pill overflow");
+
+        // Plant a forged 0-fail receipt and verify `deck_cli.mjs audit-receipt` catches tampering!
+        const forgeDir = path.join(tmpDir, ".yuanmou-finalizer");
+        await fs.mkdir(forgeDir, { recursive: true });
+        await fs.writeFile(
+          path.join(forgeDir, `v091_bad.${badVal.sha256.slice(0, 8)}.validation.json`),
+          JSON.stringify({ schema: "yuanmou.deck.validation/v1", passed: true, sha256: badVal.sha256, bytes: badBuf.length, failCount: 0, warnCount: 0, issues: [] })
+        );
+        const ar = spawnSync(process.execPath, [deckCliPath, "audit-receipt", "--pptx", badPath], { env: cleanEnv, encoding: "utf8" });
+        assert.notEqual(ar.status, 0, "audit-receipt must reject forged receipt");
+        const arJson = JSON.parse(ar.stdout);
+        assert.equal(arJson.authentic, false);
+        assert.equal(arJson.receiptTampered, true);
+      }
     }
 
-    console.log("  [PASS] v0.9.0 Default Zero-LibreOffice Native OOXML Renderer (M1-M5 + Option A + Local-Bg Gradients + 3x3 Hotspots) verified!");
+    console.log("  [PASS] v0.9.1 Default Zero-LibreOffice Renderer, Anti-Smear/vert270, Tighter Gates & Anti-Forgery Audit verified!");
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true });
   }

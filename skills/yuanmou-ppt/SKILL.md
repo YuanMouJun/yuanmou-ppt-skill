@@ -1,13 +1,13 @@
 ---
 name: yuanmou-ppt
-version: 0.9.0
+version: 0.9.1
 description: All-in-One Editable PPTX Generator, 1:1 Screenshot/PDF Layout Replica & Cross-Lingual (ZH↔EN) Deck Skill — purpose-built for Marketing Campaigns (IMC), Brand Strategy, Product Launches (GTM), Agency Pitch Decks, and Data-Driven Business Presentations. Powered by zero-dependency native ECMA-376 OOXML engine @yuanmou/pptx-kit with 13,000+ 4A commercial & campaign layouts, two-stage 1:1 vector redraw, lossless .pptx template surgery, style-preserving cross-lingual reflow, embedded .xlsx spreadsheet charts, and 6 automated QA gate groups for coding agents.
 ---
 
 # Yuanmou PPT Skill (`@yuanmou/pptx-kit`)
 
 > **Core Contract**:
-> - **100% Native Editable ECMA-376 OOXML**: Build all text, shapes, masks, `<a:tbl>` tables, speaker notes (`slide.setNotes()`), and embedded-`.xlsx` charts (`s.charts.add`) via `<SKILL_DIR>/scripts/{kit,deck_cli,provider_cli}.mjs`. Never paste full/tiled screenshots as fake slides, never use `python-pptx` or ad-hoc ZIP hacks, and never edit `<SKILL_DIR>` except via `deck_cli.mjs update` upon explicit user request.
+> - **100% Native Editable ECMA-376 OOXML & Zero-Bypass Gate Integrity**: Build all text, shapes, masks, `<a:tbl>` tables, speaker notes (`slide.setNotes()`), and embedded-`.xlsx` charts (`s.charts.add`) via `<SKILL_DIR>/scripts/{kit,deck_cli,provider_cli}.mjs`. Never paste full/tiled screenshots as fake slides, never use `python-pptx` or ad-hoc ZIP hacks, and **never bypass `deck_cli.mjs verify` failures by forging `.validation.json`, hand-copying `_backup_*`, or invoking `vision_kernel.py build-pdf` directly**—fix every `fail` and re-run `deck_cli.mjs verify` (`audit-receipt` verifies authenticity). Never edit `<SKILL_DIR>` except via `deck_cli.mjs update` upon explicit user request.
 > - **Art Direction & Language**: Match reference `L3` geometry 1:1 while stripping foreign `L1` logos; never add unrequested ink brushes/borders to clean executive/tech slides. Match all copy, charts, notes, and Phase-1 neutral placeholders to the user's target language with dual-script font pairing (`latinFont` + `eaFont`).
 > - **100% Local-First & Zero-LibreOffice Native Visual Engine**: All compilation and QA run locally with zero upload of user files, and **no LibreOffice/Poppler install is required**. Never silently download installers/fonts or fabricate preview renders: ① **Default Primary Engine (`ooxml-preview`)** uses the built-in pure-Python OOXML renderer (`ooxml_renderer.py`, needing only Python `Pillow`) for ~0.15s/slide visual QA (3-layer `slideMaster → slideLayout → slide` inheritance, `.emf` vector logos, cached installed fonts, `<a:outerShdw>` drop shadows, combo/stacked/pie charts, and all edge/photo/collision gates); ② pass `--engine libreoffice` only when optional LibreOffice rendering is explicitly requested; ③ when neither Python `Pillow` nor LibreOffice is present, `verify` runs pure-Node 64×36 spatial layout audit + 6 static gates (`node-layout-audit` / `code-gates-only`, `visualVerified: false`)—state this on line 1 with `installHint` and `warnings`. Read `references/offline-layout-patterns.md` only when offline, `YUANMOU_OFFLINE=1`, `batch-search` fails/`fallbackRecommended: true`, or user declines templates.
 
@@ -50,6 +50,8 @@ node "<SKILL_DIR>/scripts/provider_cli.mjs" search-slides --archetype message_ho
 ### Channel B: 1:1 Reference / PDF / Library Replica (**Never Merge Phase 1 & Phase 2!**)
 
 Keep **Phase 1 (pure 1:1 layout skeleton)** strictly decoupled from **Phase 2 (user-provided `.pptx` master template shell, brand theme colors & business copy)**—mixing template chrome, recoloring, or business prose into Phase 1 causes models to abandon reference geometry for generic `roundRect` boxes.
+
+> **Long-Deck Dual-Track Sharding (`>=8` slides — mandatory anti-collapse protocol)**: Never write one monolithic 15–30 slide build script in a single shot! First lock `work/deck_contract.json` (brand palette, dual-script fonts, user template shell, cross-slide metric sheet), then split into **4–5 slide shards** (`work/batches/batch_0k.pptx`): ① **if the host supports subagents**, dispatch independent parallel subagents per 4–5 slide shard (each shard completes `Phase 1 verify-master -> Phase 2 fill -> verify` with `0 fail` and preserved gradients/shadows); ② **if single-agent (no subagent tool)**, build & pass `verify-master -> verify` (`0 fail`) strictly **one 4–5 slide shard at a time** before starting the next shard. Finally merge all passed shards losslessly via `deck_cli.mjs assemble` and run final `deck_cli.mjs verify`.
 
 #### Phase 1 · Pure 1:1 Layout Skeleton & Master Sign-Off (Zero Business Copy, Zero Shell/Recolor Mixing)
 1. **Extract Vector Skeletons or Measure Coordinates First**:

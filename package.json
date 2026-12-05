@@ -1,7 +1,7 @@
 {
   "name": "@yuanmou/pptx-kit",
-  "version": "0.9.0",
-  "latestHighlights": "默认零 LibreOffice 原生 OOXML 渲染引擎（ooxml_renderer.py）：纯 Python 3×超采样 .emf 矢量渲染、三层母版继承链、字重优先级本机字体匹配、连续相位 prstDash 点虚线、组合/堆叠/环形图与边框阴影图；inspect-ref 局部底色感知（支持彩底白渐变箭头）+ multi-compare 3×3 局部热区定位",
+  "version": "0.9.1",
+  "latestHighlights": "修复 DB1/EB 粗黑字体双描边糊字与 vert270 竖排渲染；收紧宽标题擦边碰撞与紧凑色块垂直溢出硬门禁；新增 4–5 页双轨分片规范、视觉扁平化预警与 audit-receipt 验收单防篡改核验",
   "description": "Agency-grade Editable PPTX Generator, 1:1 Screenshot/PDF Layout Compiler & Cross-Lingual ZH↔EN Deck Engine for Marketing Campaigns (IMC), Brand Strategy, Product Launches, and Executive Pitch Decks — 13,000+ commercial layouts, live .xlsx Excel charts, lossless .pptx surgery, zero npm dependencies",
   "keywords": [
     "ppt-generator",
