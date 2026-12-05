@@ -116,6 +116,7 @@ Requires only **Node.js `>= 22.5`** (**0 npm dependencies**, `~1.2 MB` clone). B
 <summary><strong>More install options (ZIP drag-and-drop / local clone / LibreOffice visual QA / CLI reference)</strong></summary>
 
 - **Zero-CLI ZIP Import**: Download `yuanmou-ppt-skill.zip` from [Latest Releases](https://github.com/YuanMouJun/yuanmou-ppt-skill/releases/latest) and drag-and-drop into Claude, WorkBuddy, OpenClaw, Trae, or Qoder.
+- **Gemini Desktop Lightweight ZIP (~25 KB)**: Download `yuanmou-ppt-gemini-skill.zip` from [Latest Releases](https://github.com/YuanMouJun/yuanmou-ppt-skill/releases/latest) — avoids 35-file resource compaction and auto-caches the official runtime in 1 step.
 - **Clone & Multi-Agent Sync**:
   ```bash
   git clone https://github.com/YuanMouJun/yuanmou-ppt-skill.git

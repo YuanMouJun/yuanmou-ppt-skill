@@ -2,6 +2,7 @@
 
 import fs from "node:fs/promises";
 import { existsSync } from "node:fs";
+import { createHash } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
@@ -9,6 +10,7 @@ import { fileURLToPath } from "node:url";
 import { emuToPx } from "./units.mjs";
 import { ImportedPresentation, extractThemeColorMap } from "./deck-surgery.mjs";
 import { parsePageSelectionSpec } from "./pdf-master.mjs";
+import { readZipBuffer } from "./xml.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const VISION_KERNEL_PATH = path.resolve(__dirname, "../../../scripts/vision_kernel.py");
@@ -1035,4 +1037,241 @@ export async function extractDesignSpec(sourceOrOptions, maybeOptions = {}) {
   }
 
   return specResult;
+}
+
+function probeMediaDimensions(buf, ext) {
+  if (!buf || buf.length < 16) return { width: null, height: null, aspectRatio: null };
+  const e = String(ext || "").toLowerCase().replace(/^\./, "");
+  if (e === "png" && buf.length >= 24 && buf[0] === 0x89 && buf[1] === 0x50) {
+    const width = buf.readUInt32BE(16);
+    const height = buf.readUInt32BE(20);
+    return { width, height, aspectRatio: height > 0 ? Number((width / height).toFixed(3)) : null };
+  }
+  if ((e === "jpg" || e === "jpeg") && buf[0] === 0xff && buf[1] === 0xd8) {
+    let off = 2;
+    while (off + 9 < buf.length) {
+      if (buf[off] !== 0xff) {
+        off++;
+        continue;
+      }
+      const marker = buf[off + 1];
+      if (marker === 0xd9 || marker === 0xda) break;
+      const segLen = buf.readUInt16BE(off + 2);
+      if (
+        (marker >= 0xc0 && marker <= 0xc3) ||
+        (marker >= 0xc5 && marker <= 0xc7) ||
+        (marker >= 0xc9 && marker <= 0xcb) ||
+        (marker >= 0xcd && marker <= 0xcf)
+      ) {
+        const height = buf.readUInt16BE(off + 5);
+        const width = buf.readUInt16BE(off + 7);
+        return { width, height, aspectRatio: height > 0 ? Number((width / height).toFixed(3)) : null };
+      }
+      if (segLen < 2) break;
+      off += 2 + segLen;
+    }
+  }
+  if (e === "emf" && buf.length >= 40 && buf.readUInt32LE(0) === 1) {
+    const fl = buf.readInt32LE(24);
+    const ft = buf.readInt32LE(28);
+    const fr = buf.readInt32LE(32);
+    const fb = buf.readInt32LE(36);
+    const fw = Math.abs(fr - fl);
+    const fh = Math.abs(fb - ft);
+    if (fw > 0 && fh > 0) {
+      return {
+        width: Math.round((fw / 2540) * 96),
+        height: Math.round((fh / 2540) * 96),
+        aspectRatio: Number((fw / fh).toFixed(3)),
+      };
+    }
+  }
+  return { width: null, height: null, aspectRatio: null };
+}
+
+/**
+ * Extracts deduplicated verbatim native media assets (vector EMF/SVG logos, background photos,
+ * master/layout chrome) from a `.pptx` template so builders reuse exact original assets instead
+ * of hand-cropping screenshots.
+ */
+export async function extractTemplateAssets(source, outDir, options = {}) {
+  let rawBuf;
+  let sourceName = "memory.pptx";
+  if (typeof source === "string") {
+    const absPath = path.resolve(source);
+    if (!existsSync(absPath)) throw new Error(`PPTX source file not found: ${absPath}`);
+    sourceName = path.basename(absPath);
+    rawBuf = await fs.readFile(absPath);
+  } else if (Buffer.isBuffer(source) || source instanceof Uint8Array) {
+    rawBuf = Buffer.from(source);
+  } else if (typeof source?.toPptxBuffer === "function") {
+    rawBuf = source.toPptxBuffer();
+  } else {
+    throw new Error("extractTemplateAssets requires a .pptx file path, Buffer, or Presentation");
+  }
+
+  const zipMap = readZipBuffer(rawBuf);
+  const presXml = zipMap.get("ppt/presentation.xml")?.toString("utf8") || "";
+  const szM = presXml.match(/<p:sldSz\b[^>]*\bcx="(\d+)"[^>]*\bcy="(\d+)"/);
+  const slideW = szM ? emuToPx(Number.parseInt(szM[1], 10)) : 1280;
+  const slideH = szM ? emuToPx(Number.parseInt(szM[2], 10)) : 720;
+  const slideArea = Math.max(1, slideW * slideH);
+
+  // Map every media part -> usage metadata across slides, layouts, and masters
+  const usageByPart = new Map();
+  const xmlParts = [...zipMap.keys()].filter((p) =>
+    /^ppt\/(slides\/slide\d+|slideLayouts\/slideLayout\d+|slideMasters\/slideMaster\d+)\.xml$/.test(p)
+  );
+  for (const xmlPart of xmlParts) {
+    const dir = path.posix.dirname(xmlPart);
+    const base = path.posix.basename(xmlPart);
+    const relsPart = `${dir}/_rels/${base}.rels`;
+    const relsXml = zipMap.get(relsPart)?.toString("utf8") || "";
+    const ridToTarget = new Map();
+    for (const rm of relsXml.matchAll(/<Relationship\b[^>]*\/?>/g)) {
+      const rid = getAttr(rm[0], "Id");
+      const tgt = getAttr(rm[0], "Target");
+      if (rid && tgt) {
+        const resolved = path.posix.normalize(path.posix.join(dir, tgt));
+        ridToTarget.set(rid, resolved);
+      }
+    }
+    const xml = zipMap.get(xmlPart)?.toString("utf8") || "";
+    const isMasterOrLayout = xmlPart.includes("slideMasters/") || xmlPart.includes("slideLayouts/");
+    const slideNoMatch = xmlPart.match(/slide(\d+)\.xml$/);
+    const slideNo = !isMasterOrLayout && slideNoMatch ? Number.parseInt(slideNoMatch[1], 10) : null;
+
+    for (const pm of xml.matchAll(/<p:pic\b[^>]*>([\s\S]*?)<\/p:pic>/g)) {
+      const blk = pm[0];
+      const rid = blk.match(/<a:blip\b[^>]*\br:embed="([^"]+)"/)?.[1];
+      const targetPart = rid ? ridToTarget.get(rid) : null;
+      if (!targetPart || !zipMap.has(targetPart)) continue;
+      const off = blk.match(/<a:off\b[^>]*\bx="(-?\d+)"[^>]*\by="(-?\d+)"/);
+      const ext = blk.match(/<a:ext\b[^>]*\bcx="(-?\d+)"[^>]*\bcy="(-?\d+)"/);
+      const pos =
+        off && ext
+          ? {
+              left: Math.round(emuToPx(Number.parseInt(off[1], 10))),
+              top: Math.round(emuToPx(Number.parseInt(off[2], 10))),
+              width: Math.round(emuToPx(Number.parseInt(ext[1], 10))),
+              height: Math.round(emuToPx(Number.parseInt(ext[2], 10))),
+            }
+          : null;
+      if (!usageByPart.has(targetPart)) {
+        usageByPart.set(targetPart, { slides: new Set(), inMasterOrLayout: false, positions: [] });
+      }
+      const u = usageByPart.get(targetPart);
+      if (slideNo !== null) u.slides.add(slideNo);
+      if (isMasterOrLayout) u.inMasterOrLayout = true;
+      if (pos && u.positions.length < 6) u.positions.push(pos);
+    }
+  }
+
+  const absOutDir = outDir ? path.resolve(outDir) : null;
+  if (absOutDir) await fs.mkdir(absOutDir, { recursive: true });
+
+  const byHash = new Map();
+  const mediaParts = [...zipMap.keys()].filter((p) => p.startsWith("ppt/media/")).sort();
+  let assetCounter = 0;
+
+  for (const part of mediaParts) {
+    const buf = zipMap.get(part);
+    if (!buf || buf.length === 0) continue;
+    const sha256 = createHash("sha256").update(buf).digest("hex");
+    const ext = path.posix.extname(part).toLowerCase() || ".bin";
+    const usage = usageByPart.get(part) || { slides: new Set(), inMasterOrLayout: false, positions: [] };
+
+    if (byHash.has(sha256)) {
+      const existing = byHash.get(sha256);
+      existing.mediaParts.push(part);
+      for (const s of usage.slides) existing._slidesSet.add(s);
+      existing.usedInMasterOrLayout = existing.usedInMasterOrLayout || usage.inMasterOrLayout;
+      for (const p of usage.positions) {
+        if (existing.samplePositions.length < 6) existing.samplePositions.push(p);
+      }
+      continue;
+    }
+
+    assetCounter++;
+    const dims = probeMediaDimensions(buf, ext);
+    const isVector = ext === ".emf" || ext === ".wmf" || ext === ".svg";
+    const origStem = path.posix.basename(part, ext).replace(/[^A-Za-z0-9_-]/g, "_");
+    const outFileName = `asset_${String(assetCounter).padStart(2, "0")}_${origStem}${ext}`;
+    const outPath = absOutDir ? path.join(absOutDir, outFileName) : null;
+    if (outPath && options.writeFiles !== false) {
+      await fs.writeFile(outPath, buf);
+    }
+
+    byHash.set(sha256, {
+      id: `asset_${String(assetCounter).padStart(2, "0")}`,
+      fileName: outFileName,
+      extractedPath: outPath,
+      mediaParts: [part],
+      ext: ext.replace(/^\./, ""),
+      isVector,
+      bytes: buf.length,
+      sha256: sha256.slice(0, 16),
+      naturalWidth: dims.width,
+      naturalHeight: dims.height,
+      aspectRatio: dims.aspectRatio,
+      usedInMasterOrLayout: usage.inMasterOrLayout,
+      _slidesSet: new Set(usage.slides),
+      samplePositions: [...usage.positions],
+    });
+  }
+
+  const assets = [...byHash.values()].map((a) => {
+    const usedOnSlides = [...a._slidesSet].sort((x, y) => x - y);
+    const pos0 = a.samplePositions[0] || null;
+    const isCornerChrome =
+      pos0 &&
+      (pos0.top <= 80 || pos0.top + pos0.height >= slideH - 88) &&
+      pos0.width * pos0.height <= slideArea * 0.14 &&
+      ((a.aspectRatio && a.aspectRatio >= 1.6) || Math.max(pos0.width, pos0.height) <= 140 || a.isVector);
+    const isFullBg = Boolean(pos0 && pos0.width * pos0.height >= slideArea * 0.72);
+    const role =
+      a.usedInMasterOrLayout || (usedOnSlides.length >= 2 && isCornerChrome) || isCornerChrome
+        ? "brand_logo_or_chrome"
+        : isFullBg
+          ? "full_bleed_bg"
+          : "content_media";
+    return {
+      id: a.id,
+      role,
+      reuseVerbatim: true,
+      fileName: a.fileName,
+      extractedPath: a.extractedPath,
+      mediaParts: a.mediaParts,
+      ext: a.ext,
+      isVector: a.isVector,
+      bytes: a.bytes,
+      sha256: a.sha256,
+      naturalWidth: a.naturalWidth,
+      naturalHeight: a.naturalHeight,
+      aspectRatio: a.aspectRatio,
+      usedInMasterOrLayout: a.usedInMasterOrLayout,
+      usedOnSlides,
+      samplePosition: pos0,
+    };
+  });
+
+  const recommendedLogos = assets
+    .filter((a) => a.role === "brand_logo_or_chrome")
+    .sort((a, b) => Number(b.isVector) - Number(a.isVector) || b.usedOnSlides.length - a.usedOnSlides.length);
+
+  const manifest = {
+    schema: "yuanmou.template.assets/v1",
+    source: sourceName,
+    slideSize: { width: slideW, height: slideH },
+    assetCount: assets.length,
+    vectorCount: assets.filter((a) => a.isVector).length,
+    recommendedLogos,
+    assets,
+  };
+
+  if (absOutDir && options.writeFiles !== false) {
+    await fs.writeFile(path.join(absOutDir, "assets_manifest.json"), JSON.stringify(manifest, null, 2) + "\n", "utf8");
+  }
+
+  return manifest;
 }

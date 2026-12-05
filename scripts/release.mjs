@@ -65,6 +65,7 @@ function buildReleaseNotes(targetVersion, rawHighlights) {
     "### Quick Install & Bundle Assets",
     "- **CLI (Claude Code / Cursor / Codex / Antigravity / OpenClaw)**: `npx skills add YuanMouJun/yuanmou-ppt-skill`",
     "- **`yuanmou-ppt-skill.zip`**: Self-contained universal skill bundle (drag-and-drop install + SHA-256 verified incremental self-update).",
+    "- **`yuanmou-ppt-gemini-skill.zip`**: Lightweight (~20 KB) bundle specifically for **Gemini Desktop** & resource-injected sandbox clients (zero context compaction; 1-step persistent runtime cache bootstrap).",
     "",
     "---",
     "",
@@ -75,6 +76,7 @@ function buildReleaseNotes(targetVersion, rawHighlights) {
     "### 安装与附件说明",
     "- **命令行一键安装**：`npx skills add YuanMouJun/yuanmou-ppt-skill`",
     "- **`yuanmou-ppt-skill.zip`**：全端自包含技能包（支持 WorkBuddy / Trae / Qoder / Claude 本地拖入安装与国内直连 SHA-256 增量更新）。",
+    "- **`yuanmou-ppt-gemini-skill.zip`**：**Gemini 桌面端专用轻量技能包（~20 KB）**，仅含核心规范与参考文档，彻底避免 35 文件解包撑爆上下文，首次运行自动一键拉取官方引擎到本地持久缓存。",
   ].join("\n");
 }
 
@@ -219,15 +221,56 @@ async function verifyWorkBuddyMarketplaceZip(zipPath, expectedVersion) {
   };
 }
 
-async function syncLocalStageDir(stageDir, expectedVersion, universalInfo, workbuddyInfo) {
+async function verifyGeminiSkillZip(zipPath, expectedVersion) {
+  if (!existsSync(zipPath)) {
+    throw new Error(`Missing Gemini lightweight skill ZIP: ${zipPath}`);
+  }
+  const rawZip = await fs.readFile(zipPath);
+  if (rawZip.length < 5 * 1024 || rawZip.length > 64 * 1024) {
+    throw new Error(`Gemini ZIP size (${rawZip.length} bytes) out of expected lightweight range (5KB..64KB)`);
+  }
+  const entries = readZipBuffer(rawZip);
+  const fileNames = [...entries.keys()].filter((k) => !k.endsWith("/"));
+  for (const name of fileNames) {
+    if (!name.startsWith("yuanmou-ppt/") || !name.endsWith(".md")) {
+      throw new Error(`Gemini lightweight ZIP must contain ONLY yuanmou-ppt/*.md docs, found: ${name}`);
+    }
+    if (/custom-providers/i.test(name)) {
+      throw new Error(`Gemini public ZIP must not contain private provider hooks: ${name}`);
+    }
+  }
+  const skillMd = entries.get("yuanmou-ppt/SKILL.md")?.toString("utf8") || "";
+  const fmVer = skillMd.match(/^version:\s*([^\r\n]+)/m)?.[1]?.trim();
+  if (fmVer !== expectedVersion) {
+    throw new Error(`Gemini ZIP SKILL.md version mismatch: expected ${expectedVersion}, got ${fmVer}`);
+  }
+  if (!skillMd.includes(`/releases/download/v${expectedVersion}/yuanmou-ppt-skill.zip`)) {
+    throw new Error(`Gemini ZIP SKILL.md bootstrap URL missing v${expectedVersion}`);
+  }
+  if (/gdrive|google.?drive|\/Users\/|custom-providers\.local/i.test(skillMd)) {
+    throw new Error("Gemini public ZIP SKILL.md failed privacy check");
+  }
+  return {
+    zipPath,
+    bytes: rawZip.length,
+    sha256: sha256Buffer(rawZip),
+    entryCount: fileNames.length,
+  };
+}
+
+async function syncLocalStageDir(stageDir, expectedVersion, universalInfo, workbuddyInfo, geminiInfo) {
   if (!stageDir || !existsSync(stageDir)) return null;
 
   const destWbZip = path.join(stageDir, "yuanmou-ppt-workbuddy-marketplace.zip");
   const destUniZip = path.join(stageDir, "yuanmou-ppt-skill.zip");
+  const destGemZip = path.join(stageDir, "yuanmou-ppt-gemini-skill.zip");
   const destUnpacked = path.join(stageDir, "yuanmou-ppt");
 
   await fs.copyFile(workbuddyInfo.zipPath, destWbZip);
   await fs.copyFile(universalInfo.zipPath, destUniZip);
+  if (geminiInfo?.zipPath) {
+    await fs.copyFile(geminiInfo.zipPath, destGemZip);
+  }
 
   // Refresh unpacked `workbuddy/yuanmou-ppt/` from the verified WorkBuddy ZIP
   const wbEntries = readZipBuffer(await fs.readFile(destWbZip));
@@ -252,6 +295,15 @@ async function syncLocalStageDir(stageDir, expectedVersion, universalInfo, workb
         bytes: universalInfo.bytes,
         sha256: universalInfo.sha256,
       },
+      ...(geminiInfo
+        ? {
+            "yuanmou-ppt-gemini-skill.zip": {
+              useFor: "GitHub Release / Gemini 桌面端专用轻量包（~20 KB，仅 4 个文档，1 步 curl 自动缓存运行库，防上下文压缩）",
+              bytes: geminiInfo.bytes,
+              sha256: geminiInfo.sha256,
+            },
+          }
+        : {}),
     },
   };
   await fs.writeFile(path.join(stageDir, "VERSION.json"), `${JSON.stringify(versionMeta, null, 2)}\n`, "utf8");
@@ -333,23 +385,26 @@ async function main() {
     runChecked(process.execPath, ["examples/m3-finalizer-and-providers/verify_m3_and_providers.mjs"]);
   }
 
-  // 4) Rebuild BOTH ZIP bundles (`yuanmou-ppt-skill.zip` + `yuanmou-ppt-workbuddy-marketplace.zip`)
+  // 4) Rebuild ALL THREE ZIP bundles (`yuanmou-ppt-skill.zip` + `yuanmou-ppt-workbuddy-marketplace.zip` + `yuanmou-ppt-gemini-skill.zip`)
   runChecked(process.execPath, ["scripts/pack_zip.mjs"], { capture: true });
   runChecked(process.execPath, ["scripts/pack_workbuddy_marketplace.mjs"], { capture: true });
+  runChecked(process.execPath, ["scripts/pack_gemini_skill.mjs"], { capture: true });
 
-  // 5) Cryptographically & structurally audit BOTH ZIP bundles in memory
+  // 5) Cryptographically & structurally audit ALL THREE ZIP bundles in memory
   const universalZipPath = path.join(REPO_ROOT, "dist", "yuanmou-ppt-skill.zip");
   const workbuddyZipPath = path.join(REPO_ROOT, "dist", "yuanmou-ppt-workbuddy-marketplace.zip");
+  const geminiZipPath = path.join(REPO_ROOT, "dist", "yuanmou-ppt-gemini-skill.zip");
   const universalInfo = await verifyUniversalSkillZip(universalZipPath, targetVersion);
   const workbuddyInfo = await verifyWorkBuddyMarketplaceZip(workbuddyZipPath, targetVersion);
+  const geminiInfo = await verifyGeminiSkillZip(geminiZipPath, targetVersion);
 
   // 6) Sync local staging directory if present (e.g., `../../workbuddy` on maintainer machine)
   const stageDir = process.env.YUANMOU_STAGE_DIR || path.resolve(REPO_ROOT, "..", "..", "workbuddy");
   const stageSynced = values["sync-stage"]
-    ? await syncLocalStageDir(stageDir, targetVersion, universalInfo, workbuddyInfo)
+    ? await syncLocalStageDir(stageDir, targetVersion, universalInfo, workbuddyInfo, geminiInfo)
     : null;
 
-  // 7) Optional: upload/refresh `yuanmou-ppt-skill.zip` onto existing GitHub Release `vX.Y.Z` + purge CDN
+  // 7) Optional: upload/refresh `yuanmou-ppt-skill.zip` + `yuanmou-ppt-gemini-skill.zip` onto existing GitHub Release `vX.Y.Z` + purge CDN
   if (values["sync-gh-release"]) {
     const dirtyCheck = spawnSync("git", ["status", "--porcelain"], { cwd: REPO_ROOT, encoding: "utf8" });
     if (dirtyCheck.status !== 0 || dirtyCheck.stdout.trim()) {
@@ -368,6 +423,7 @@ async function main() {
       "upload",
       tag,
       universalZipPath,
+      geminiZipPath,
       "--clobber",
       "--repo",
       "YuanMouJun/yuanmou-ppt-skill",
@@ -375,7 +431,7 @@ async function main() {
     await generateSkillManifest({ purgeCdn: true });
   }
 
-  // 8) Full atomic release (`--version X.Y.Z`): commit -> push -> GitHub Release with ZIP -> CDN purge
+  // 8) Full atomic release (`--version X.Y.Z`): commit -> push -> GitHub Release with ZIPs -> CDN purge
   let publishedReleaseUrl = null;
   if (isFullPublish) {
     const authCheck = runChecked("gh", ["api", "user", "--jq", ".login"], { capture: true });
@@ -402,6 +458,7 @@ async function main() {
         "upload",
         tag,
         universalZipPath,
+        geminiZipPath,
         "--clobber",
         "--repo",
         "YuanMouJun/yuanmou-ppt-skill",
@@ -412,6 +469,7 @@ async function main() {
         "create",
         tag,
         universalZipPath,
+        geminiZipPath,
         "--repo",
         "YuanMouJun/yuanmou-ppt-skill",
         "--target",
@@ -441,6 +499,11 @@ async function main() {
           kb: Number((workbuddyInfo.bytes / 1024).toFixed(1)),
           sha256: workbuddyInfo.sha256.slice(0, 16),
           entries: workbuddyInfo.entryCount,
+        },
+        geminiLightweightZip: {
+          kb: Number((geminiInfo.bytes / 1024).toFixed(1)),
+          sha256: geminiInfo.sha256.slice(0, 16),
+          entries: geminiInfo.entryCount,
         },
         stageSynced: stageSynced ? stageSynced.stageDir : null,
         publishedReleaseUrl,

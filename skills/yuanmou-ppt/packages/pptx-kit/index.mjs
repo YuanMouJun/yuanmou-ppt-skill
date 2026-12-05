@@ -33,7 +33,7 @@ export {
   assembleDeck,
   auditMasterSlotIntegrity,
 } from "./src/deck-surgery.mjs";
-export { extractDesignSpec } from "./src/spec-extractor.mjs";
+export { extractDesignSpec, extractTemplateAssets } from "./src/spec-extractor.mjs";
 export {
   makeBulletList,
   makeNativeBulletParagraphs,

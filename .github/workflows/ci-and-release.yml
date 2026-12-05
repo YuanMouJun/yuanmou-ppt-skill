@@ -43,13 +43,15 @@ jobs:
             TAG_NAME="${{ github.event.release.tag_name }}"
           fi
           if gh release view "$TAG_NAME" >/dev/null 2>&1; then
-            HAS_ZIP=$(gh release view "$TAG_NAME" --json assets --jq '.assets[] | select(.name=="yuanmou-ppt-skill.zip") | .name' || true)
-            if [ -z "$HAS_ZIP" ]; then
-              gh release upload "$TAG_NAME" dist/yuanmou-ppt-skill.zip
-            else
-              echo "Verified yuanmou-ppt-skill.zip already attached to $TAG_NAME (preserving download count)."
-            fi
+            for ASSET in yuanmou-ppt-skill.zip yuanmou-ppt-gemini-skill.zip; do
+              HAS_ZIP=$(gh release view "$TAG_NAME" --json assets --jq ".assets[] | select(.name==\"$ASSET\") | .name" || true)
+              if [ -z "$HAS_ZIP" ] && [ -f "dist/$ASSET" ]; then
+                gh release upload "$TAG_NAME" "dist/$ASSET"
+              else
+                echo "Verified $ASSET already attached to $TAG_NAME (preserving download count)."
+              fi
+            done
           else
-            gh release create "$TAG_NAME" dist/yuanmou-ppt-skill.zip --title "$TAG_NAME" --generate-notes --latest
+            gh release create "$TAG_NAME" dist/yuanmou-ppt-skill.zip dist/yuanmou-ppt-gemini-skill.zip --title "$TAG_NAME" --generate-notes --latest
           fi
           curl -fsS "https://purge.jsdelivr.net/gh/${GITHUB_REPOSITORY}@main/skills/yuanmou-ppt/skill-manifest.json" || true

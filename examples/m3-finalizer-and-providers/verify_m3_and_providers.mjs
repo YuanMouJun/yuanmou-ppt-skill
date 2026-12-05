@@ -25,6 +25,7 @@ import {
   validateDeckBuffer,
   finalizeDeck,
   auditStructuralCollapse,
+  extractTemplateAssets,
   renderDeckToPngs,
   buildZipBuffer,
   readZipBuffer,
@@ -5092,6 +5093,224 @@ async function testV090NativeRendererAndDefaultEngine() {
   }
 }
 
+async function testV092FourLayerArchitecture() {
+  console.log("[18/18] Testing v0.9.2 4-Layer Closed-Loop Architecture (L1 Primitives/Assets, L2 Pure-Node Physics, L3 Real-Pixel Audit, L4 critic-pack)...");
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "ym_v092_"));
+  const deckCliPath = path.join(REPO_ROOT, "skills/yuanmou-ppt/scripts/deck_cli.mjs");
+  const cleanEnv = { ...process.env };
+  delete cleanEnv.YUANMOU_FORCE_PREVIEW_ENGINE;
+
+  try {
+    // Prepare test PNGs: (a) clean 320x100 wide logo PNG, (b) noisy high-frequency black/white text-like stripe photo
+    const mkSolidPng = (w, h, r, g, b) => {
+      const px = new Uint8Array(w * h * 4);
+      for (let i = 0; i < px.length; i += 4) {
+        px[i] = r; px[i + 1] = g; px[i + 2] = b; px[i + 3] = 255;
+      }
+      return encodeRgbaPng(w, h, px);
+    };
+    const mkNoisyClutterPng = (w, h) => {
+      const px = new Uint8Array(w * h * 4);
+      for (let y = 0; y < h; y++) {
+        for (let x = 0; x < w; x++) {
+          const isInk = ((x >> 2) ^ (y >> 2)) % 2 === 0;
+          const v = isInk ? 18 : 245;
+          const o = (y * w + x) * 4;
+          px[o] = v; px[o + 1] = v; px[o + 2] = v; px[o + 3] = 255;
+        }
+      }
+      return encodeRgbaPng(w, h, px);
+    };
+    const logoPng = path.join(tmpDir, "brand_logo.png");
+    const noisyPng = path.join(tmpDir, "handwritten_note.png");
+    await fs.writeFile(logoPng, mkSolidPng(320, 48, 220, 38, 38));
+    await fs.writeFile(noisyPng, mkNoisyClutterPng(320, 180));
+
+    // --- L1: Engine Primitives (media.mjs stretch guard + charts.mjs pie default labels + extractTemplateAssets) ---
+    {
+      const badFitDeck = Presentation.create({ title: "Invalid Fit" });
+      const s = badFitDeck.slides.add({ background: "#FFFFFF" });
+      s.images.add({ name: "img_bad_fit", path: logoPng, left: 60, top: 60, width: 320, height: 48, fit: "fill" });
+      assert.throws(() => badFitDeck.toPptxBuffer(), /Invalid image fit "fill"/, "Unknown fit value must throw immediately");
+
+      const silentStretchDeck = Presentation.create({ title: "Silent Stretch" });
+      const s2 = silentStretchDeck.slides.add({ background: "#FFFFFF" });
+      // 320x48 (ratio 6.67) stretched into 320x160 (ratio 2.0 => 3.33x distortion) without allowDistort
+      s2.images.add({ name: "img_stretch", path: logoPng, left: 60, top: 60, width: 320, height: 160, fit: "stretch" });
+      assert.throws(() => silentStretchDeck.toPptxBuffer(), /aspect distortion/, "Silent >1.25x stretch must throw without allowDistort: true");
+
+      // Pie chart default must emit showCatName="1" (no blind pies by default!)
+      const pieDeck = Presentation.create({ title: "Smart Pie" });
+      const sp = pieDeck.slides.add({ background: "#FFFFFF" });
+      sp.charts.add("pie", {
+        left: 100, top: 120, width: 420, height: 320, title: "份额分布",
+        categories: ["A类", "B类", "C类"],
+        series: [{ name: "占比", values: [45, 35, 20] }],
+      });
+      const pieZip = readZipBuffer(pieDeck.toPptxBuffer());
+      const pieChartXml = pieZip.get("ppt/charts/chart1.xml")?.toString("utf8") || "";
+      assert.ok(pieChartXml.includes('<c:showCatName val="1"/>'), "Pie chart must default showCatName=1 so slices are never anonymous");
+      const pieVal = await validateDeckBuffer(pieDeck.toPptxBuffer());
+      assert.equal(pieVal.issues.some((i) => i.code === "blind_pie_chart"), false, "Default pie chart must pass blind_pie_chart");
+
+      // extractTemplateAssets + CLI `extract-assets`
+      const tplDeck = Presentation.create({ title: "Template Assets" });
+      for (let i = 0; i < 2; i++) {
+        const ts = tplDeck.slides.add({ background: "#FFFFFF" });
+        ts.images.add({ name: `decor:logo_${i + 1}`, path: logoPng, left: 1020, top: 24, width: 200, height: 30, fit: "contain" });
+        ts.shapes.add({ name: `slot:h_${i + 1}`, left: 60, top: 30, width: 400, height: 40, text: `页面标题 ${i + 1}`, textStyle: { fontSize: 20, bold: true, color: "#111827" } });
+      }
+      const tplPath = path.join(tmpDir, "tpl_source.pptx");
+      await tplDeck.save(tplPath);
+      const assetsDir = path.join(tmpDir, "extracted_assets");
+      const eaCli = spawnSync(process.execPath, [deckCliPath, "extract-assets", "--source", tplPath, "--out", assetsDir], { env: cleanEnv, encoding: "utf8" });
+      assert.equal(eaCli.status, 0, `extract-assets failed: ${eaCli.stderr}`);
+      const eaJson = JSON.parse(eaCli.stdout);
+      assert.equal(eaJson.schema, "yuanmou.template.assets/v1");
+      assert.equal(eaJson.assetCount, 1, "Identical logos across 2 slides must deduplicate to 1 canonical asset");
+      assert.equal(eaJson.recommendedLogos.length, 1, "Top-right recurring logo must be classified in recommendedLogos");
+      assert.ok((await fs.stat(eaJson.recommendedLogos[0].extractedPath)).size > 50);
+    }
+
+    // --- L2: Pure-Node Unified Physics Kernel (negative sabotage + positive control) ---
+    {
+      const l2Bad = Presentation.create({ title: "L2 Sabotage" });
+      const s1 = l2Bad.slides.add({ background: "#FFFFFF" });
+      // (1) 2.2x stretched screenshot (using allowDistort: true to simulate external/manual distortion)
+      s1.images.add({ name: "slot:squashed_chart", path: logoPng, left: 60, top: 440, width: 240, height: 96, fit: "stretch", allowDistort: true });
+      // (2) Wide title ink crashing into top-right corner logo
+      s1.images.add({ name: "decor:top_logo", path: logoPng, left: 1000, top: 28, width: 220, height: 33, fit: "contain" });
+      s1.shapes.add({
+        name: "slot:wide_title",
+        left: 60, top: 24, width: 1120, height: 42,
+        text: "【② 人群破圈】6,968 万「社交人群」核心画像 × 独居校园职场交叉渗透与投放增长矩阵全解析",
+        textStyle: { fontSize: 22, bold: true, color: "#111827" },
+      });
+      // (3) Rotated 42deg text occluded by opaque red circle WITH text drawn after it
+      s1.shapes.add({
+        name: "slot:spoke_1",
+        left: 454, top: 280, width: 164, height: 50, rotation: -42,
+        text: "单篇1252评沉淀口碑\n游戏博主共鸣7.14%",
+        textStyle: { fontSize: 12, color: "#111827" },
+      });
+      s1.shapes.add({
+        name: "slot:node_1", geometry: "ellipse",
+        left: 416, top: 188, width: 132, height: 132, fill: "#FF2442",
+        text: "01 种草千评帖", textStyle: { fontSize: 14, bold: true, color: "#FFFFFF", alignment: "center", verticalAlignment: "middle" },
+      });
+      // (4) Table row vertical overflow (2 wrapped lines crammed into 32px row)
+      s1.tables.add({
+        left: 660, top: 180, width: 540, height: 100,
+        rowHeights: [32, 32, 32],
+        columnTracks: [fixed(120), fr(1), fr(1)],
+        values: [
+          ["赛道", "AIPS渗透(前→后)与多行撑破", "增量明细"],
+          ["泛社交", "6.1%→20.6% (+239%)\n第二行继续撑破行高溢出", "增1,547万"],
+          ["垂类", "7.3%→24.9% (+243%)", "增2,685万"],
+        ],
+      });
+      // (5) Explicit blind pie chart (both showCategory=false AND hasLegend=false)
+      const s2 = l2Bad.slides.add({ background: "#FFFFFF" });
+      s2.charts.add("pie", {
+        left: 100, top: 120, width: 380, height: 300, title: "盲饼图测试",
+        hasLegend: false,
+        dataLabels: { showValue: true, showCategory: false },
+        categories: ["A", "B", "C"],
+        series: [{ name: "S", values: [50, 30, 20] }],
+      });
+
+      const badVal = await validateDeckBuffer(l2Bad.toPptxBuffer());
+      const failCodes = new Set(badVal.issues.filter((i) => i.severity === "fail").map((i) => i.code));
+      assert.ok(failCodes.has("image_aspect_distortion"), `Expected image_aspect_distortion, got ${[...failCodes]}`);
+      assert.ok(failCodes.has("text_pic_collision"), `Expected text_pic_collision (title->logo), got ${[...failCodes]}`);
+      assert.ok(failCodes.has("z_order_text_occluded"), `Expected z_order_text_occluded (rotated spoke->red circle), got ${[...failCodes]}`);
+      assert.ok(failCodes.has("table_row_vertical_overflow"), `Expected table_row_vertical_overflow, got ${[...failCodes]}`);
+      assert.ok(failCodes.has("blind_pie_chart"), `Expected blind_pie_chart, got ${[...failCodes]}`);
+
+      // Positive control: short title inside wide textbox whose EMPTY right space overlaps corner logo must NOT false-fail!
+      const posDeck = Presentation.create({ title: "L2 Positive Control" });
+      const ps = posDeck.slides.add({ background: "#FFFFFF" });
+      ps.images.add({ name: "decor:top_logo", path: logoPng, left: 1000, top: 28, width: 220, height: 33, fit: "contain" });
+      ps.shapes.add({ name: "slot:short_title", left: 60, top: 24, width: 1120, height: 42, text: "核心策略洞察", textStyle: { fontSize: 22, bold: true, color: "#111827" } });
+      ps.shapes.add({
+        name: "slot:grad_card", geometry: "roundRect", borderRadius: 12,
+        left: 60, top: 120, width: 360, height: 64,
+        fill: "linear(135deg, #FF2442, #FF6B81)", shadow: "card",
+        text: "平滑红粉渐变标题卡（零误报对照）",
+        textStyle: { fontSize: 16, bold: true, color: "#FFFFFF", alignment: "center", verticalAlignment: "middle" },
+      });
+      const posVal = await validateDeckBuffer(posDeck.toPptxBuffer());
+      assert.equal(posVal.failCount, 0, `Positive control must have 0 L2 fails, got: ${JSON.stringify(posVal.issues.filter((i) => i.severity === "fail"))}`);
+    }
+
+    // --- L3 (Pre-Text Real-Pixel Audit) & L4 (`critic-pack`) when Python+Pillow is present ---
+    const envCheck = spawnSync(process.execPath, [deckCliPath, "check-env", "--no-update-check"], { env: cleanEnv, encoding: "utf8" });
+    const envJson = JSON.parse(envCheck.stdout);
+    if (envJson.toolchain?.python3 && envJson.toolchain?.hasPillow) {
+      const l3Deck = Presentation.create({ title: "L3 Pixel Audit & L4 Critic Pack" });
+      // Slide 1: cluttered photo under translucent red card + pale pink low-contrast banner + clean smooth gradient control
+      const ls1 = l3Deck.slides.add({ background: "#FFFFFF" });
+      ls1.images.add({ name: "slot:clutter_bg", path: noisyPng, left: 80, top: 120, width: 320, height: 180, fit: "cover" });
+      ls1.shapes.add({
+        name: "slot:clutter_card", geometry: "roundRect", borderRadius: 10,
+        left: 80, top: 120, width: 320, height: 180,
+        fill: { color: "#B91C1C", opacity: 0.52 },
+        text: "守品牌 SOV > 80%\n品牌+靠谱吗/虚拟伴侣词",
+        textStyle: { fontSize: 15, bold: true, color: "#FFFFFF", alignment: "center", verticalAlignment: "middle" },
+      });
+      ls1.shapes.add({
+        name: "slot:pale_banner", geometry: "roundRect", borderRadius: 14,
+        left: 460, top: 120, width: 480, height: 42,
+        fill: "#F9D8E2",
+        text: "智能出价提纯：保浅优深 × 无 API 新客兜底",
+        textStyle: { fontSize: 14, bold: true, color: "#FFFFFF", alignment: "center", verticalAlignment: "middle" },
+      });
+      ls1.shapes.add({
+        name: "slot:clean_grad_ctrl", geometry: "roundRect", borderRadius: 12,
+        left: 460, top: 200, width: 480, height: 56,
+        fill: "linear(90deg, #D91B3A, #FF4D6D)", shadow: "card",
+        text: "平滑渐变高对比正对照卡片（必须零误报）",
+        textStyle: { fontSize: 15, bold: true, color: "#FFFFFF", alignment: "center", verticalAlignment: "middle" },
+      });
+      // Add 5 more clean slides so totalSlides === 6 (>=6 triggers recommendedSubagentCritic: true)
+      for (let k = 2; k <= 6; k++) {
+        const sk = l3Deck.slides.add({ background: "#FFFFFF" });
+        sk.shapes.add({ name: `slot:title_${k}`, left: 64, top: 48, width: 640, height: 48, text: `第 ${k} 页：干净达标内容页`, textStyle: { fontSize: 22, bold: true, color: "#0F172A" } });
+        sk.shapes.add({
+          name: `slot:card_${k}`, geometry: "roundRect", borderRadius: 12,
+          left: 64, top: 140, width: 520, height: 160,
+          fill: "linear(135deg, #1E3A8A, #2563EB)", shadow: "sm",
+          text: `第 ${k} 页核心结论与高对比度正文验证`,
+          textStyle: { fontSize: 15, color: "#FFFFFF", alignment: "center", verticalAlignment: "middle" },
+        });
+      }
+      const l3Path = path.join(tmpDir, "l3_l4_deck.pptx");
+      await l3Deck.save(l3Path);
+
+      const cpOut = path.join(tmpDir, "critic_pack_out");
+      const cpRes = spawnSync(process.execPath, [deckCliPath, "critic-pack", "--pptx", l3Path, "--out", cpOut, "--batch-size", "5"], { env: cleanEnv, encoding: "utf8" });
+      assert.equal(cpRes.status, 0, `critic-pack failed: ${cpRes.stderr}`);
+      const cpJson = JSON.parse(cpRes.stdout);
+      assert.equal(cpJson.schema, "yuanmou.critic.pack/v1");
+      assert.equal(cpJson.totalSlides, 6);
+      assert.equal(cpJson.recommendedSubagentCritic, true, ">=6 slides must set recommendedSubagentCritic: true");
+      assert.equal(cpJson.maxCriticRounds, 2);
+      assert.equal(cpJson.batches.length, 2, "6 slides with batchSize=5 must split into 2 batches (5 + 1)");
+      const b1Issues = cpJson.batches[0].issues;
+      assert.ok(b1Issues.some((i) => i.code === "pixel_busy_background" && i.element === "slot:clutter_card"), `Expected pixel_busy_background on clutter_card, got ${JSON.stringify(b1Issues)}`);
+      assert.ok(b1Issues.some((i) => i.code === "pixel_low_contrast" && i.element === "slot:pale_banner"), `Expected pixel_low_contrast on pale_banner, got ${JSON.stringify(b1Issues)}`);
+      assert.equal(b1Issues.some((i) => i.element === "slot:clean_grad_ctrl"), false, "Smooth red-pink gradient card must have ZERO false positives");
+      assert.equal(cpJson.batches[1].failCount, 0, "Clean slide 6 gradient card must have ZERO pixel/L2 false positives");
+      const promptTxt = await fs.readFile(cpJson.promptPath, "utf8");
+      assert.ok(promptTxt.includes("Cold-Start Red-Team Visual Critic") && promptTxt.includes("max **2**"), "CRITIC_PROMPT.md must include cold-start critic protocol and 2-round circuit breaker");
+    }
+
+    console.log("  [PASS] v0.9.2 4-Layer Architecture verified! (L1 stretch/pie/extract-assets, L2 unified physics kernel, L3 pre-text pixel clutter/contrast audit with 0% gradient false positives, L4 critic-pack)");
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+}
+
 async function main() {
   await testPluggableProviders();
   await testM3Finalizer();
@@ -5110,7 +5329,8 @@ async function main() {
   await testRedTeamFidelityAndReceiptHardeningV073();
   await testV080ZeroLibreOfficeAndUnifiedSceneUpgrades();
   await testV090NativeRendererAndDefaultEngine();
-  console.log("\nALL 17 PROVIDER SPI + M3 FINALIZER + SKILL UPDATER + SELECTION ENGINE 2.1 + CROSS-LINGUAL I18N + DIAGRAM FIDELITY + RED-TEAM + ZERO-LIBREOFFICE NATIVE RENDERER TESTS PASSED!");
+  await testV092FourLayerArchitecture();
+  console.log("\nALL 18 PROVIDER SPI + M3 FINALIZER + SKILL UPDATER + SELECTION ENGINE 2.1 + CROSS-LINGUAL I18N + DIAGRAM FIDELITY + RED-TEAM + ZERO-LIBREOFFICE + V0.9.2 4-LAYER TESTS PASSED!");
 }
 
 main().catch((err) => {

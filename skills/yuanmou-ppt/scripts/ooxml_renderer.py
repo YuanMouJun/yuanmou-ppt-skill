@@ -545,7 +545,75 @@ def render_ooxml_preview(cfg):
     out_dir = cfg["outDir"]
     out_w = int(cfg.get("width", 1280))
     out_h = int(cfg.get("height", 720))
+    pixel_audit_enabled = bool(cfg.get("pixelAudit", False))
     os.makedirs(out_dir, exist_ok=True)
+    audit_state = {"enabled": pixel_audit_enabled, "active": False, "slide": 0, "issues": []}
+
+    def _srgb_rel_lum(r, g, b):
+        def _lin(c):
+            x = c / 255.0
+            return x / 12.92 if x <= 0.03928 else ((x + 0.055) / 1.055) ** 2.4
+        return 0.2126 * _lin(r) + 0.7152 * _lin(g) + 0.0722 * _lin(b)
+
+    def _wcag_cr(lum1, lum2):
+        hi = lum1 if lum1 >= lum2 else lum2
+        lo = lum2 if lum1 >= lum2 else lum1
+        return (hi + 0.05) / (lo + 0.05)
+
+    def _audit_line_background_pixels(canvas_img, x0, y0, x1, y1, fg_rgb):
+        cw_i, ch_i = canvas_img.size
+        ix0 = max(0, min(cw_i - 1, int(round(x0 + 2))))
+        iy0 = max(0, min(ch_i - 1, int(round(y0 + 2))))
+        ix1 = max(ix0, min(cw_i, int(round(x1 - 2))))
+        iy1 = max(iy0, min(ch_i, int(round(y1 - 2))))
+        pw = ix1 - ix0
+        ph = iy1 - iy0
+        if pw < 14 or ph < 6:
+            return None
+        crop_rgb = canvas_img.crop((ix0, iy0, ix1, iy1)).convert("RGB")
+        raw = crop_rgb.tobytes()
+        fg_lum = _srgb_rel_lum(fg_rgb[0], fg_rgb[1], fg_rgb[2])
+        # Strided 2px sampling for both WCAG contrast & 2px high-frequency step density (smooth gradients have delta <= 2)
+        step = 2 if (pw >= 16 and ph >= 8) else 1
+        crs = []
+        lumas = []
+        hf_hits = 0
+        hf_total = 0
+        for yy in range(0, ph, step):
+            row_off = yy * pw * 3
+            prev_l = None
+            for xx in range(0, pw, step):
+                o = row_off + xx * 3
+                r, g, b = raw[o], raw[o + 1], raw[o + 2]
+                l_val = 0.299 * r + 0.587 * g + 0.114 * b
+                lumas.append(l_val)
+                crs.append(_wcag_cr(fg_lum, _srgb_rel_lum(r, g, b)))
+                if prev_l is not None:
+                    hf_total += 1
+                    if abs(l_val - prev_l) >= 22.0:
+                        hf_hits += 1
+                prev_l = l_val
+                if yy + step < ph:
+                    o_dn = (yy + step) * pw * 3 + xx * 3
+                    l_dn = 0.299 * raw[o_dn] + 0.587 * raw[o_dn + 1] + 0.114 * raw[o_dn + 2]
+                    hf_total += 1
+                    if abs(l_dn - l_val) >= 22.0:
+                        hf_hits += 1
+        if len(crs) < 8:
+            return None
+        crs.sort()
+        lumas.sort()
+        n = len(crs)
+        median_cr = crs[n // 2]
+        p15_cr = crs[max(0, int(n * 0.15))]
+        luma_span = lumas[min(n - 1, int(n * 0.90))] - lumas[max(0, int(n * 0.10))]
+        hf_ratio = (hf_hits / hf_total) if hf_total > 0 else 0.0
+        return {
+            "median_cr": median_cr,
+            "p15_cr": p15_cr,
+            "luma_span": luma_span,
+            "hf_ratio": hf_ratio,
+        }
 
     NS = {
         "p": "http://schemas.openxmlformats.org/presentationml/2006/main",
@@ -957,7 +1025,7 @@ def render_ooxml_preview(cfg):
         else:
             canvas.alpha_composite(s_img, (int(round(x - pad - spad + sh_dx)), int(round(y - pad - spad + sh_dy))))
 
-    def draw_txbody(canvas, txbody, box_x, box_y, box_w, box_h, theme_map, rot_deg=0.0, force_horz=False):
+    def draw_txbody(canvas, txbody, box_x, box_y, box_w, box_h, theme_map, rot_deg=0.0, force_horz=False, audit_meta=None):
         if txbody is None or box_w < 4 or box_h < 4:
             return
         if abs(rot_deg) > 0.2:
@@ -965,7 +1033,7 @@ def render_ooxml_preview(cfg):
             tw = max(8, int(round(box_w)) + tpad * 2)
             th = max(8, int(round(box_h)) + tpad * 2)
             tpatch = Image.new("RGBA", (tw, th), (0, 0, 0, 0))
-            draw_txbody(tpatch, txbody, float(tpad), float(tpad), box_w, box_h, theme_map, rot_deg=0.0, force_horz=force_horz)
+            draw_txbody(tpatch, txbody, float(tpad), float(tpad), box_w, box_h, theme_map, rot_deg=0.0, force_horz=force_horz, audit_meta=None)
             tpatch = tpatch.rotate(-rot_deg, resample=Image.Resampling.BICUBIC, expand=True)
             cx_t, cy_t = box_x + box_w * 0.5, box_y + box_h * 0.5
             canvas.alpha_composite(tpatch, (int(round(cx_t - tpatch.width * 0.5)), int(round(cy_t - tpatch.height * 0.5))))
@@ -975,8 +1043,11 @@ def render_ooxml_preview(cfg):
         r_ins = int(bpr.attrib.get("rIns", "91440")) / 9525.0 if bpr is not None else 9.6
         t_ins = int(bpr.attrib.get("tIns", "45720")) / 9525.0 if bpr is not None else 4.8
         b_ins = int(bpr.attrib.get("bIns", "45720")) / 9525.0 if bpr is not None else 4.8
+        if audit_meta and audit_meta.get("cell_insets"):
+            l_ins, r_ins, t_ins, b_ins = audit_meta["cell_insets"]
         anchor = bpr.attrib.get("anchor", "t") if bpr is not None else "t"
         no_wrap = (bpr is not None and bpr.attrib.get("wrap") == "none")
+        has_no_autofit = (bpr is not None and bpr.find(f"{A_NS}noAutofit") is not None)
         vert_mode = "horz" if force_horz else (bpr.attrib.get("vert", "horz") if bpr is not None else "horz")
 
         # Rotated vertical text block (`vert="vert270"` = 90deg CCW reading bottom-to-top; `vert="vert"` = 90deg CW reading top-to-bottom)
@@ -985,7 +1056,7 @@ def render_ooxml_preview(cfg):
             tw = max(8, int(round(box_h)) + tpad * 2)
             th = max(8, int(round(box_w)) + tpad * 2)
             tpatch = Image.new("RGBA", (tw, th), (0, 0, 0, 0))
-            draw_txbody(tpatch, txbody, float(tpad), float(tpad), box_h, box_w, theme_map, rot_deg=0.0, force_horz=True)
+            draw_txbody(tpatch, txbody, float(tpad), float(tpad), box_h, box_w, theme_map, rot_deg=0.0, force_horz=True, audit_meta=None)
             pil_rot = 90.0 if vert_mode == "vert270" else -90.0
             tpatch = tpatch.rotate(pil_rot, resample=Image.Resampling.BICUBIC, expand=True)
             cx_t, cy_t = box_x + box_w * 0.5, box_y + box_h * 0.5
@@ -1172,6 +1243,42 @@ def render_ooxml_preview(cfg):
         else:
             start_y = box_y + t_ins
 
+        # L3 Real-Font Rendered Overflow & Pre-Text Tight-Line-Rect Real-Pixel Audit
+        do_pixel_audit = bool(audit_state["active"] and audit_meta)
+        audit_el_name = (audit_meta or {}).get("name", "")
+        is_decor_audit = bool(re.match(r"^(?:decor|bg|watermark)[:_-]", audit_el_name, re.I))
+        if do_pixel_audit and not is_decor_audit:
+            sample_all = "".join(sp_it[0] for spans_i, *_ in rendered_lines for sp_it in spans_i).strip()
+            is_tbl_cell = bool(audit_meta.get("is_table"))
+            has_frame = bool(audit_meta.get("has_frame"))
+            if is_tbl_cell and total_h > inner_h * 1.15 and (total_h - inner_h) >= 6.0 and sample_all:
+                audit_state["issues"].append({
+                    "gate": "pixel_audit",
+                    "severity": "fail",
+                    "code": "rendered_table_overflow",
+                    "slide": audit_state["slide"],
+                    "element": audit_el_name,
+                    "renderedHeightPx": round(total_h, 1),
+                    "boxInnerHeightPx": round(inner_h, 1),
+                    "message": f"Slide {audit_state['slide']} {audit_el_name} true-font height ({total_h:.0f}px) overflows table row inner height ({inner_h:.0f}px): \"{sample_all[:26]}\"",
+                })
+            elif not is_tbl_cell and has_frame and has_no_autofit and sample_all:
+                over_compact = box_h <= 96.0 and total_h > inner_h * 1.12 and (total_h - inner_h) >= 5.0
+                over_std = box_h > 96.0 and total_h > inner_h * 1.24 and (total_h - inner_h) >= 12.0
+                if over_compact or over_std:
+                    audit_state["issues"].append({
+                        "gate": "pixel_audit",
+                        "severity": "fail",
+                        "code": "rendered_text_overflow",
+                        "slide": audit_state["slide"],
+                        "element": audit_el_name,
+                        "renderedHeightPx": round(total_h, 1),
+                        "boxInnerHeightPx": round(inner_h, 1),
+                        "message": f"Slide {audit_state['slide']} \"{audit_el_name}\" true-font text height ({total_h:.0f}px) overflows container inner height ({inner_h:.0f}px): \"{sample_all[:28]}\"",
+                    })
+
+        contrast_flagged = False
+        clutter_flagged = False
         draw = ImageDraw.Draw(canvas)
         cur_y = start_y
         for spans, algn, lh, max_fpx, extra in rendered_lines:
@@ -1182,6 +1289,52 @@ def render_ooxml_preview(cfg):
                 tx = box_x + box_w - r_ins - lw
             else:
                 tx = box_x + l_ins
+
+            # Sample the EXACT rendered canvas pixels directly behind this tight text line BEFORE drawing text!
+            if do_pixel_audit and not is_decor_audit and (not contrast_flagged or not clutter_flagged):
+                line_text = "".join(sp_it[0] for sp_it in spans if sp_it[0]).strip()
+                if len(line_text) >= 3 and lw >= 20.0 and max_fpx >= 9.0:
+                    dom_clr = max(spans, key=lambda sp_it: len(sp_it[0]))[2]
+                    metrics = _audit_line_background_pixels(canvas, tx, cur_y, tx + lw, cur_y + max_fpx, dom_clr[:3])
+                    if metrics is not None:
+                        if not contrast_flagged and (metrics["median_cr"] < 1.85 or (metrics["p15_cr"] < 1.65 and metrics["median_cr"] < 2.25)):
+                            contrast_flagged = True
+                            audit_state["issues"].append({
+                                "gate": "pixel_audit",
+                                "severity": "fail",
+                                "code": "pixel_low_contrast",
+                                "slide": audit_state["slide"],
+                                "element": audit_el_name,
+                                "medianContrast": round(metrics["median_cr"], 2),
+                                "p15Contrast": round(metrics["p15_cr"], 2),
+                                "message": f"Slide {audit_state['slide']} \"{audit_el_name}\" real-pixel contrast is unreadable (median={metrics['median_cr']:.2f}:1, p15={metrics['p15_cr']:.2f}:1) against rendered background: \"{line_text[:24]}\"",
+                            })
+                        elif not contrast_flagged and metrics["p15_cr"] < 1.80 and metrics["luma_span"] >= 50.0:
+                            contrast_flagged = True
+                            audit_state["issues"].append({
+                                "gate": "pixel_audit",
+                                "severity": "warn",
+                                "code": "pixel_low_contrast",
+                                "slide": audit_state["slide"],
+                                "element": audit_el_name,
+                                "medianContrast": round(metrics["median_cr"], 2),
+                                "p15Contrast": round(metrics["p15_cr"], 2),
+                                "message": f"Slide {audit_state['slide']} \"{audit_el_name}\" partially crosses a low-contrast background region (p15={metrics['p15_cr']:.2f}:1): \"{line_text[:24]}\"",
+                            })
+                        if not clutter_flagged and not audit_meta.get("is_table") and metrics["hf_ratio"] >= 0.075 and metrics["luma_span"] >= 22.0:
+                            clutter_flagged = True
+                            audit_state["issues"].append({
+                                "gate": "pixel_audit",
+                                "severity": "fail",
+                                "code": "pixel_busy_background",
+                                "slide": audit_state["slide"],
+                                "element": audit_el_name,
+                                "hfClutterRatio": round(metrics["hf_ratio"], 3),
+                                "lumaSpan": round(metrics["luma_span"], 1),
+                                "p15Contrast": round(metrics["p15_cr"], 2),
+                                "message": f"Slide {audit_state['slide']} \"{audit_el_name}\" sits over high-frequency photo/text clutter (hf={metrics['hf_ratio']:.2f}, span={metrics['luma_span']:.0f}): \"{line_text[:24]}\" — use a clean solid/higher-opacity scrim or text-free background photo",
+                            })
+
             cx = tx
             for ln, font, clr, is_ital, faux_sw, f_px in spans:
                 if not ln:
@@ -1839,7 +1992,20 @@ def render_ooxml_preview(cfg):
 
         txbody = sp.find(f"{P_NS}txBody")
         if txbody is not None:
-            draw_txbody(canvas, txbody, x, y, w, h, theme_map, rot_deg=rot_deg)
+            cnv = sp.find(f"{P_NS}nvSpPr/{P_NS}cNvPr")
+            sp_name = cnv.attrib.get("name", "") if cnv is not None else ""
+            has_frame = bool((fill_rgba is not None) or (grad_el is not None) or (stroke_rgba is not None and stroke_w > 0))
+            draw_txbody(
+                canvas,
+                txbody,
+                x,
+                y,
+                w,
+                h,
+                theme_map,
+                rot_deg=rot_deg,
+                audit_meta={"name": sp_name, "is_table": False, "has_frame": has_frame},
+            )
 
     def render_pic(canvas, pic, sx, sy, theme_map, zf, rels, slide_part_dir, tx_off=(0.0, 0.0, 1.0, 1.0)):
         sp_pr = pic.find(f"{P_NS}spPr")
@@ -2019,7 +2185,28 @@ def render_ooxml_preview(cfg):
                                     draw.line(seg, fill=bc, width=bw_e)
                     else:
                         draw.rectangle([cx, cy, cx + cw, cy + rh], outline=(226, 232, 240, 255), width=1)
-                    draw_txbody(canvas, tc.find(f"{A_NS}txBody"), cx, cy, cw, rh, theme_map)
+                    cell_insets = None
+                    if tc_pr is not None:
+                        c_l = int(tc_pr.attrib.get("marL", "91440")) / 9525.0
+                        c_r = int(tc_pr.attrib.get("marR", "91440")) / 9525.0
+                        c_t = int(tc_pr.attrib.get("marT", "45720")) / 9525.0
+                        c_b = int(tc_pr.attrib.get("marB", "45720")) / 9525.0
+                        cell_insets = (c_l, c_r, c_t, c_b)
+                    draw_txbody(
+                        canvas,
+                        tc.find(f"{A_NS}txBody"),
+                        cx,
+                        cy,
+                        cw,
+                        rh,
+                        theme_map,
+                        audit_meta={
+                            "name": f"table_r{ri_idx + 1}_c{ci_idx + 1}",
+                            "is_table": True,
+                            "has_frame": True,
+                            "cell_insets": cell_insets,
+                        },
+                    )
                     cx += col_ws[ci_idx] if ci_idx < len(col_ws) else cw
                 cy += rh
             return
@@ -2267,11 +2454,22 @@ def render_ooxml_preview(cfg):
                 if slide_show_master:
                     walk_tree(canvas, lroot.find(f"{P_NS}cSld/{P_NS}spTree"), sx, sy, theme_map, zf, lrels, l_dir, skip_placeholders=True)
 
-            # 3) Slide foreground elements
+            # 3) Slide foreground elements (enable L3 pixel audit strictly on foreground slide elements)
+            audit_state["slide"] = idx
+            audit_state["active"] = audit_state["enabled"]
             walk_tree(canvas, sroot.find(f"{P_NS}cSld/{P_NS}spTree"), sx, sy, theme_map, zf, srels, s_dir, ph_box_map=ph_box_map)
+            audit_state["active"] = False
 
             out_png = os.path.join(out_dir, f"{stem}-{idx}.png")
             canvas.convert("RGB").save(out_png, format="PNG")
             png_files.append(out_png)
 
-    return {"renderer": "ooxml-preview", "slideCount": len(png_files), "pngFiles": png_files}
+    res = {"renderer": "ooxml-preview", "slideCount": len(png_files), "pngFiles": png_files}
+    if pixel_audit_enabled:
+        p_issues = audit_state["issues"]
+        res["pixelAudit"] = {
+            "failCount": sum(1 for i in p_issues if i.get("severity") == "fail"),
+            "warnCount": sum(1 for i in p_issues if i.get("severity") == "warn"),
+            "issues": p_issues,
+        }
+    return res

@@ -30,6 +30,8 @@ import {
   parsePageSelectionSpec,
   compilePdfVectorSpecToMasterPptx,
   extractDesignSpec,
+  extractTemplateAssets,
+  readZipBuffer,
   checkSkillUpdate,
   selfUpdateSkill,
 } from "../packages/pptx-kit/index.mjs";
@@ -110,12 +112,13 @@ function assertRenderDeps(depInfo = inspectRenderDeps()) {
 const OOXML_PREVIEW_NOTICE =
   "Rendered via zero-LibreOffice native OOXML preview engine (ooxml_renderer.py: EMF vectors, 3-layer slideMaster/slideLayout inheritance, cached installed fonts, combo/stacked/pie charts, drop shadows). Pass --engine libreoffice for optional LibreOffice rendering.";
 
-async function renderSlidesForPreview(pptxPath, outDir, depInfo, dpi = 220) {
+async function renderSlidesForPreview(pptxPath, outDir, depInfo, dpi = 220, { pixelAudit = false } = {}) {
   if (depInfo.previewEngine === "libreoffice") {
     const renderRes = await renderDeckToPngs(pptxPath, { outDir, dpi });
     return {
       engine: "libreoffice",
       pngFiles: numericSortPaths(renderRes.pngFiles || renderRes.pngPaths || []),
+      pixelAudit: null,
       raw: renderRes,
     };
   }
@@ -123,12 +126,19 @@ async function renderSlidesForPreview(pptxPath, outDir, depInfo, dpi = 220) {
     await fs.mkdir(outDir, { recursive: true });
     const res = runVisionKernel(
       "render-ooxml-preview",
-      { pptxPath: path.resolve(pptxPath), outDir: path.resolve(outDir), width: 1280, height: 720 },
+      {
+        pptxPath: path.resolve(pptxPath),
+        outDir: path.resolve(outDir),
+        width: 1280,
+        height: 720,
+        pixelAudit: Boolean(pixelAudit),
+      },
       depInfo.toolchain.python3
     );
     return {
       engine: "ooxml-preview",
       pngFiles: numericSortPaths(res.pngFiles || []),
+      pixelAudit: res.pixelAudit || null,
       raw: res,
     };
   }
@@ -479,6 +489,11 @@ async function main() {
       "dry-run": { type: "boolean" },
       force: { type: "boolean" },
       "no-update-check": { type: "boolean" },
+      "pixel-audit": { type: "boolean" },
+      "no-pixel-audit": { type: "boolean" },
+      "assets-dir": { type: "string" },
+      outline: { type: "string" },
+      "batch-size": { type: "string" },
     },
   });
 
@@ -598,11 +613,22 @@ async function main() {
     return;
   }
 
+  if (cmd === "extract-assets") {
+    const rawSource = values.source || values.pptx || positionals[1] || "";
+    if (!rawSource) {
+      throw new Error("extract-assets requires --source <template.pptx> [--out ./work/template_assets]");
+    }
+    const outDir = path.resolve(values.out || "./work/template_assets");
+    const manifest = await extractTemplateAssets(rawSource, outDir);
+    console.log(JSON.stringify({ ok: true, outDir, ...manifest }, null, 2));
+    return;
+  }
+
   if (cmd === "extract-spec") {
     const rawSource = values.source || values.pptx || values.pdf || values.ref || positionals[1] || "";
     if (!rawSource) {
       throw new Error(
-        "extract-spec requires --source <path.pptx|path.pdf> [--target-lang en|zh] [--out ./work/design_spec.json]"
+        "extract-spec requires --source <path.pptx|path.pdf> [--target-lang en|zh] [--out ./work/design_spec.json] [--assets-dir ./work/template_assets]"
       );
     }
     const spec = await extractDesignSpec(rawSource, {
@@ -612,6 +638,16 @@ async function main() {
       pages: values.pages,
       outPath: values.out,
     });
+    let assetsSummary = null;
+    if (values["assets-dir"] && path.extname(rawSource).toLowerCase() === ".pptx") {
+      const assetsManifest = await extractTemplateAssets(rawSource, path.resolve(values["assets-dir"]));
+      assetsSummary = {
+        outDir: path.resolve(values["assets-dir"]),
+        assetCount: assetsManifest.assetCount,
+        vectorCount: assetsManifest.vectorCount,
+        recommendedLogos: assetsManifest.recommendedLogos.slice(0, 4),
+      };
+    }
     if (values.out) {
       console.log(
         JSON.stringify(
@@ -624,13 +660,14 @@ async function main() {
             slotCount: spec.slotContracts.length,
             imageCount: spec.imageAudit.length,
             reviewImageCount: spec.imageAudit.filter((x) => x.classification !== "photo_or_asset_keep").length,
+            ...(assetsSummary ? { extractedAssets: assetsSummary } : {}),
           },
           null,
           2
         )
       );
     } else {
-      console.log(JSON.stringify(spec, null, 2));
+      console.log(JSON.stringify(assetsSummary ? { ...spec, extractedAssets: assetsSummary } : spec, null, 2));
     }
     return;
   }
@@ -796,13 +833,161 @@ async function main() {
     return;
   }
 
+  if (cmd === "critic-pack") {
+    const pptxTarget = path.resolve(values.pptx || positionals[1] || "");
+    if (!existsSync(pptxTarget)) {
+      throw new Error(`critic-pack requires an existing --pptx <deck.pptx> (got: ${pptxTarget})`);
+    }
+    const outDir = path.resolve(values.out || path.join(path.dirname(pptxTarget), "critic_pack"));
+    const batchSize = Math.max(1, Math.min(8, Number(values["batch-size"] || 5)));
+    await fs.mkdir(outDir, { recursive: true });
+
+    const buf = await fs.readFile(pptxTarget);
+    const validation = await validateDeckBuffer(buf, {
+      antiSlop: values["anti-slop"] || "warn",
+      fontPolicy: values["font-policy"] || "warn",
+      allowFullBgPic: Boolean(values["allow-full-bg-pic"]),
+    });
+
+    // Extract per-slide text digest directly from the PPTX so the cold-start critic catches semantic/count mismatches (e.g. "4 deliverables" listing only 3)
+    const zipMap = readZipBuffer(buf);
+    const slideXmlParts = [...zipMap.keys()]
+      .filter((k) => /^ppt\/slides\/slide\d+\.xml$/.test(k))
+      .sort((a, b) => Number(a.match(/\d+/)[0]) - Number(b.match(/\d+/)[0]));
+    const slideDigests = slideXmlParts.map((partName, idx) => {
+      const slideNo = idx + 1;
+      const xml = zipMap.get(partName).toString("utf8");
+      const texts = [...xml.matchAll(/<p:sp\b[^>]*>([\s\S]*?)<\/p:sp>/g)]
+        .map((m) =>
+          [...m[1].matchAll(/<a:t>([\s\S]*?)<\/a:t>/g)]
+            .map((t) => t[1].replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&").replace(/&quot;/g, '"'))
+            .join("")
+            .trim()
+        )
+        .filter(Boolean);
+      const picCount = (xml.match(/<p:pic\b/g) || []).length;
+      return {
+        slide: slideNo,
+        headline: texts[0]?.slice(0, 80) || "",
+        textBlockCount: texts.length,
+        picCount,
+        snippets: texts.slice(0, 10).map((t) => t.slice(0, 72)),
+      };
+    });
+
+    // Render high-res slides + run L3 real-pixel audit when visual renderer is available
+    let renderedPngs = [];
+    let pixelAudit = null;
+    let comparePairs = null;
+    if (depInfo.canVisualPreview) {
+      const renderRes = await renderSlidesForPreview(pptxTarget, path.join(outDir, "slides_png"), depInfo, 180, {
+        pixelAudit: !Boolean(values["no-pixel-audit"]),
+      });
+      renderedPngs = renderRes?.pngFiles || [];
+      pixelAudit = renderRes?.pixelAudit || null;
+      if (values["ref-dir"] && renderedPngs.length > 0 && toolchain.hasPillow) {
+        const refDirAbs = path.resolve(values["ref-dir"]);
+        const refFiles = numericSortPaths(
+          (await fs.readdir(refDirAbs))
+            .filter((f) => /\.(png|jpe?g|webp)$/i.test(f))
+            .map((f) => path.join(refDirAbs, f))
+        );
+        if (refFiles.length > 0) {
+          const multi = runVisionKernel(
+            "multi-compare",
+            { refs: refFiles, gens: renderedPngs, outDir: path.join(outDir, "compare"), batchSize: 4, xrayMode: "none" },
+            toolchain.python3
+          );
+          comparePairs = multi.pairs || null;
+        }
+      }
+    }
+
+    const allIssues = [...(validation.issues || []), ...(pixelAudit?.issues || [])];
+    const batches = [];
+    const totalSlides = Math.max(slideDigests.length, renderedPngs.length);
+    for (let start = 1; start <= totalSlides; start += batchSize) {
+      const end = Math.min(totalSlides, start + batchSize - 1);
+      const slideNums = [];
+      for (let s = start; s <= end; s++) slideNums.push(s);
+      const batchIssues = allIssues.filter((i) => i.slide >= start && i.slide <= end);
+      batches.push({
+        batchIndex: batches.length + 1,
+        slides: slideNums,
+        imagePaths: slideNums.map((s) => {
+          const pair = comparePairs?.find((p) => p.slide === s);
+          return pair?.pairJpg || renderedPngs[s - 1] || null;
+        }).filter(Boolean),
+        digests: slideDigests.filter((d) => d.slide >= start && d.slide <= end),
+        failCount: batchIssues.filter((i) => i.severity === "fail").length,
+        warnCount: batchIssues.filter((i) => i.severity === "warn").length,
+        issues: batchIssues.slice(0, 20),
+      });
+    }
+
+    const outlinePath = values.outline ? path.resolve(values.outline) : null;
+    const criticPrompt = [
+      "# Cold-Start Red-Team Visual Critic Protocol (Zero Author Bias)",
+      "",
+      `Target Deck: ${path.basename(pptxTarget)} (${totalSlides} slides, L2 fails=${validation.failCount}, L3 pixel fails=${pixelAudit?.failCount ?? 0}, warns=${validation.warnCount})`,
+      ...(outlinePath ? [`Reference Outline: ${outlinePath}`] : []),
+      "",
+      "## Strict Role Rules",
+      "- You are an **independent Red-Team visual critic** with ZERO sunk cost in this deck. Do NOT read build scripts.",
+      "- Inspect EVERY slide image in each 5-slide batch at high resolution (`read_file` / image view).",
+      "- Reject aggressively on ANY client-embarrassing P0 defect:",
+      "  1. **Cropped / distorted visuals**: half-cut logos/characters, stretched/squashed screenshots, or unresolved grey placeholder icons.",
+      "  2. **Semantic & count integrity**: heading claims N items (e.g. '4 deliverables') while slide lists fewer/more, broken numbers across lines, or missing chart legends/units.",
+      "  3. **Collision & overflow**: text touching/crossing logos, photos, circles, borders, or table rows smashing into adjacent rows.",
+      "  4. **Background clutter & contrast**: busy photos/handwritten text bleeding behind foreground text, or unreadable light-on-light banners.",
+      "  5. **Visual fidelity**: stripped gradients/shadows or obvious visual drift vs reference (when side-by-side compare images are present).",
+      "",
+      "## Output Format (Concise & Actionable)",
+      "- Verdict: `PASS` (zero P0 defects) or `REJECT` (list exact `Slide XX | P0 category | exact coordinate/fix`).",
+      "- Circuit breaker: max **2** critic→repair rounds total.",
+      "",
+      "## Batches to Inspect",
+      ...batches.map(
+        (b) =>
+          `- **Batch ${b.batchIndex} (Slides ${b.slides[0]}–${b.slides[b.slides.length - 1]})** [fails=${b.failCount}, warns=${b.warnCount}]:\n` +
+          b.imagePaths.map((p) => `  - ${p}`).join("\n")
+      ),
+    ].join("\n");
+
+    const promptPath = path.join(outDir, "CRITIC_PROMPT.md");
+    const manifestPath = path.join(outDir, "critic_manifest.json");
+    const manifest = {
+      schema: "yuanmou.critic.pack/v1",
+      pptx: pptxTarget,
+      totalSlides,
+      batchSize,
+      recommendedSubagentCritic: totalSlides >= 6,
+      maxCriticRounds: 2,
+      l2FailCount: validation.failCount,
+      l2WarnCount: validation.warnCount,
+      l3PixelFailCount: pixelAudit?.failCount ?? 0,
+      l3PixelWarnCount: pixelAudit?.warnCount ?? 0,
+      outlinePath,
+      promptPath,
+      manifestPath,
+      batches,
+    };
+    await fs.writeFile(promptPath, criticPrompt + "\n", "utf8");
+    await fs.writeFile(manifestPath, JSON.stringify(manifest, null, 2) + "\n", "utf8");
+
+    console.log(JSON.stringify({ ok: true, ...manifest }, null, 2));
+    return;
+  }
+
   if (cmd === "render") {
     if (values["require-render"] || !depInfo.canVisualPreview) {
       assertRenderDeps(depInfo);
     }
     const pptxTarget = path.resolve(values.pptx || positionals[1] || "");
     const outDir = path.resolve(values.out || path.join(path.dirname(pptxTarget), "slides_png"));
-    const res = await renderSlidesForPreview(pptxTarget, outDir, depInfo, values.dpi ? Number(values.dpi) : 220);
+    const res = await renderSlidesForPreview(pptxTarget, outDir, depInfo, values.dpi ? Number(values.dpi) : 220, {
+      pixelAudit: Boolean(values["pixel-audit"]),
+    });
     if (res.engine === "libreoffice") {
       console.log(JSON.stringify({ renderer: "libreoffice", ...res.raw }, null, 2));
     } else {
@@ -813,6 +998,7 @@ async function main() {
             outDir,
             slideCount: res.pngFiles.length,
             pngFiles: res.pngFiles,
+            ...(res.pixelAudit ? { pixelAudit: res.pixelAudit } : {}),
             notice: OOXML_PREVIEW_NOTICE,
           },
           null,
@@ -1797,7 +1983,11 @@ async function main() {
     }
 
     const renderDir = path.join(outDir, "slides_png");
-    const renderRes = await renderSlidesForPreview(targetPptx, renderDir, depInfo, values.dpi ? Number(values.dpi) : 220);
+    const renderRes = await renderSlidesForPreview(targetPptx, renderDir, depInfo, values.dpi ? Number(values.dpi) : 220, {
+      pixelAudit: !Boolean(values["no-pixel-audit"]),
+    });
+    const pixelAudit = renderRes.pixelAudit || null;
+    const pixelAuditPassed = !pixelAudit || pixelAudit.failCount === 0;
 
     // 4) Stitch 1-image QA contact sheet ONLY when no `--ref-dir` compare batches exist (avoids redundant postage-stamp renders & token waste)
     const renderedPngs = renderRes.pngFiles;
@@ -1931,10 +2121,15 @@ async function main() {
       );
     }
 
+    const overallPassed = Boolean(validation.passed && pixelAuditPassed);
+    if (!overallPassed) {
+      process.exitCode = 1;
+    }
+
     console.log(
       JSON.stringify(
         {
-          passed: validation.passed,
+          passed: overallPassed,
           verificationMode: renderRes.engine === "libreoffice" ? "full-visual" : "ooxml-preview",
           visualVerified: true,
           visualRenderer: renderRes.engine,
@@ -1965,6 +2160,22 @@ async function main() {
           gates: validation.gates,
           failCount: validation.failCount,
           warnCount: validation.warnCount,
+          ...(pixelAudit
+            ? {
+                pixelAuditPassed,
+                pixelAudit: {
+                  failCount: pixelAudit.failCount,
+                  warnCount: pixelAudit.warnCount,
+                  issues: pixelAudit.issues.slice(0, 20),
+                },
+              }
+            : {}),
+          ...(renderedPngs.length >= 6
+            ? {
+                recommendedNextStep:
+                  "Deck has >=6 slides — run `deck_cli.mjs critic-pack` and invoke an independent cold-start Red-Team Visual Critic subagent (5 slides/batch, max 2 rounds) before final delivery.",
+              }
+            : {}),
           warnings: validation.issues.filter((i) => i.severity === "warn").slice(0, 12),
           sourceIntegrity,
           renderedSlides: renderedPngs,
@@ -1982,7 +2193,7 @@ async function main() {
   }
 
   throw new Error(
-    `Unknown command "${cmd}". Expected: check-env | check-update | update | extract-spec | pdf-to-master | verify-master | verify | assemble | make-brush | mask-image | inspect | validate-plan | prepare-starter | audit-fidelity | finalize | render | inspect-ref | diff`
+    `Unknown command "${cmd}". Expected: check-env | check-update | update | extract-spec | extract-assets | critic-pack | audit-receipt | pdf-to-master | verify-master | verify | assemble | make-brush | mask-image | inspect | validate-plan | prepare-starter | audit-fidelity | finalize | render | inspect-ref | diff`
   );
 }
 

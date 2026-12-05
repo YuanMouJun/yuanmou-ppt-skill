@@ -480,6 +480,15 @@ function extractTopLevelShapeBoxes(slideXml) {
 
     const isPic = tag === "p:pic";
     const blipEmbedId = isPic ? blk.match(/<a:blip\b[^>]*\br:embed="([^"]+)"/)?.[1] || null : null;
+    let srcRect = { l: 0, t: 0, r: 0, b: 0 };
+    if (isPic) {
+      const srTag = blk.match(/<a:srcRect\b([^>]*)\/?>/)?.[1] || "";
+      const parseSr = (k) => {
+        const raw = srTag.match(new RegExp(`\\b${k}="(-?\\d+)"`))?.[1];
+        return raw ? Math.max(0, Math.min(0.49, Number.parseInt(raw, 10) / 100000)) : 0;
+      };
+      srcRect = { l: parseSr("l"), t: parseSr("t"), r: parseSr("r"), b: parseSr("b") };
+    }
     const isTable = tag === "p:graphicFrame" && blk.includes("<a:tbl");
     const isChart = tag === "p:graphicFrame" && blk.includes(":chart");
     const isTextbox = /<p:cNvSpPr\b[^>]*\btxBox="1"/.test(blk);
@@ -528,11 +537,18 @@ function extractTopLevelShapeBoxes(slideXml) {
     const rIns = emuToPx(Number.parseInt(getAttr(bodyPrTag, "rIns") ?? "91440", 10));
     const tIns = emuToPx(Number.parseInt(getAttr(bodyPrTag, "tIns") ?? "45720", 10));
     const bIns = emuToPx(Number.parseInt(getAttr(bodyPrTag, "bIns") ?? "45720", 10));
+    const anchor = getAttr(bodyPrTag, "anchor") || "t";
 
     const paras = [];
     if (tag === "p:sp") {
       for (const pm of blk.matchAll(/<a:p\b[^>]*>([\s\S]*?)<\/a:p>/g)) {
         const pInner = pm[1];
+        const pPrTag = pInner.match(/<a:pPr\b[^>]*>/)?.[0] || "";
+        const algn = getAttr(pPrTag, "algn") || "l";
+        const spcBefVal = pInner.match(/<a:spcBef>[\s\S]*?<a:spcPts\b[^>]*\bval="(\d+)"/)?.[1];
+        const spcAftVal = pInner.match(/<a:spcAft>[\s\S]*?<a:spcPts\b[^>]*\bval="(\d+)"/)?.[1];
+        const spcBefPx = spcBefVal ? (Number.parseInt(spcBefVal, 10) / 100) / 0.75 : 0;
+        const spcAftPx = spcAftVal ? (Number.parseInt(spcAftVal, 10) / 100) / 0.75 : 0;
         const runs = [];
         for (const rm of pInner.matchAll(/<a:r\b[^>]*>([\s\S]*?)<\/a:r>/g)) {
           const rInner = rm[1];
@@ -559,7 +575,7 @@ function extractTopLevelShapeBoxes(slideXml) {
         const lineMult = spcPct ? Number.parseInt(spcPct, 10) / 100000 : 1.22;
         const hasBuNone = /<a:buNone\b/.test(pInner);
         const hasNativeBullet = /<a:buChar\b|<a:buAutoNum\b/.test(pInner);
-        paras.push({ text, fontPt, lineMult, hasBuNone, hasNativeBullet, runs });
+        paras.push({ text, fontPt, lineMult, algn, spcBefPx, spcAftPx, hasBuNone, hasNativeBullet, runs });
       }
     }
 
@@ -577,6 +593,7 @@ function extractTopLevelShapeBoxes(slideXml) {
       flipV,
       aabb,
       blipEmbedId,
+      srcRect,
       isPic,
       isTable,
       isChart,
@@ -593,6 +610,7 @@ function extractTopLevelShapeBoxes(slideXml) {
       vertMode,
       isVerticalText,
       hasNoAutofit,
+      anchor,
       insets: isTextbox ? { l: 0, r: 0, t: 0, b: 0 } : { l: lIns, r: rIns, t: tIns, b: bIns },
       paras,
       plainText,
@@ -605,6 +623,83 @@ function aabbIntersectionArea(boxA, boxB) {
   const ix = Math.max(0, Math.min(boxA.right, boxB.right) - Math.max(boxA.left, boxB.left));
   const iy = Math.max(0, Math.min(boxA.bottom, boxB.bottom) - Math.max(boxA.top, boxB.top));
   return { ix, iy, area: ix * iy };
+}
+
+function trueShapeArea(shape) {
+  const w = Math.max(1, shape.width || 1);
+  const h = Math.max(1, shape.height || 1);
+  const prst = shape.prst || "rect";
+  if (prst === "ellipse") return (Math.PI / 4) * w * h;
+  if (prst === "diamond" || prst === "triangle" || prst === "rtTriangle") return 0.5 * w * h;
+  return w * h;
+}
+
+function probeImageNaturalDims(buf, relTarget = "") {
+  if (!buf || buf.length < 24) return { width: 0, height: 0 };
+  const lower = String(relTarget || "").toLowerCase();
+  if ((lower.endsWith(".png") || (buf[0] === 0x89 && buf[1] === 0x50)) && buf.length >= 24) {
+    return { width: buf.readUInt32BE(16), height: buf.readUInt32BE(20) };
+  }
+  if (buf[0] === 0xff && buf[1] === 0xd8) {
+    let off = 2;
+    while (off + 9 < buf.length) {
+      if (buf[off] !== 0xff) {
+        off++;
+        continue;
+      }
+      const marker = buf[off + 1];
+      if (marker === 0xd9 || marker === 0xda) break;
+      const segLen = buf.readUInt16BE(off + 2);
+      if (
+        (marker >= 0xc0 && marker <= 0xc3) ||
+        (marker >= 0xc5 && marker <= 0xc7) ||
+        (marker >= 0xc9 && marker <= 0xcb) ||
+        (marker >= 0xcd && marker <= 0xcf)
+      ) {
+        return { width: buf.readUInt16BE(off + 7), height: buf.readUInt16BE(off + 5) };
+      }
+      if (segLen < 2) break;
+      off += 2 + segLen;
+    }
+  }
+  return { width: 0, height: 0 };
+}
+
+function computeTextInkRect(tb, { includeOverflow = false } = {}) {
+  if (Math.abs(tb.rotation || 0) >= 8 || tb.isVerticalText) {
+    return tb.aabb;
+  }
+  const innerW = Math.max(12, tb.inscribed?.effW ?? tb.width - tb.insets.l - tb.insets.r);
+  const innerH = Math.max(12, tb.inscribed?.effH ?? tb.height - tb.insets.t - tb.insets.b);
+  const maxW = Math.min(innerW, Math.max(12, tb.maxRenderedLineW || innerW));
+  const estH = tb.estTextH || innerH;
+  const effH = includeOverflow && tb.hasNoAutofit ? Math.max(Math.min(innerH, estH), estH) : Math.min(innerH, estH);
+
+  const nonEmptyParas = (tb.paras || []).filter((p) => (p.text || "").trim().length > 0);
+  const algn = nonEmptyParas.length > 0 ? nonEmptyParas[0].algn || "l" : "l";
+  const boxLeft = tb.left + tb.insets.l;
+  let inkLeft = boxLeft;
+  if (algn === "ctr") {
+    inkLeft = tb.left + (tb.width - maxW) * 0.5;
+  } else if (algn === "r") {
+    inkLeft = tb.left + tb.width - tb.insets.r - maxW;
+  }
+
+  let inkTop = tb.top + tb.insets.t;
+  if (tb.anchor === "ctr") {
+    inkTop = tb.top + Math.max(0, (tb.height - effH) * 0.5);
+  } else if (tb.anchor === "b") {
+    inkTop = tb.top + Math.max(0, tb.height - tb.insets.b - effH);
+  }
+
+  return {
+    left: inkLeft,
+    top: inkTop,
+    right: inkLeft + maxW,
+    bottom: inkTop + effH,
+    width: maxW,
+    height: effH,
+  };
 }
 
 const NON_RECT_COLLISION_GEOMS = new Set(["ellipse", "triangle", "rtTriangle", "diamond", "trapezoid"]);
@@ -770,17 +865,27 @@ function buildSlideSceneModel(slideXml, slideNo, slideW, slideH, zipMap) {
     const isBackgroundDecor = role === "decor";
 
     // Opaque occluder classification (used by z-order occlusion gate)
+    // Includes opaque filled `<p:sp>` whether empty OR carrying text (e.g. overlapping red circle nodes
+    // drawn AFTER rotated labels or adjacent circles!), plus opaque/framed `<p:pic>`.
     let isOpaqueOccluder = false;
-    if (it.tag === "p:sp" && it.fillOpacity >= 0.85 && !it.plainText) {
+    let naturalWidth = 0;
+    let naturalHeight = 0;
+    let relTarget = "";
+    if (it.tag === "p:sp" && it.fillOpacity >= 0.85) {
       isOpaqueOccluder = true;
     } else if (it.isPic) {
-      const relTarget = it.blipEmbedId ? relTargetById.get(it.blipEmbedId) || "" : "";
+      relTarget = it.blipEmbedId ? relTargetById.get(it.blipEmbedId) || "" : "";
+      const resolvedPic = relTarget ? resolvePosixTarget(`ppt/slides/slide${slideNo}.xml`, relTarget) : "";
+      const pBuf = resolvedPic ? zipMap.get(resolvedPic) : null;
+      if (pBuf) {
+        const dims = probeImageNaturalDims(pBuf, relTarget);
+        naturalWidth = dims.width;
+        naturalHeight = dims.height;
+      }
       const isOpaqueJpeg = /\.(?:jpe?g|bmp|webp)$/i.test(relTarget);
       const isFramedPic = it.hasVisibleBorder;
       let isOpaquePng = false;
       if (!isOpaqueJpeg && !isFramedPic && relTarget.endsWith(".png")) {
-        const resolvedPic = resolvePosixTarget(`ppt/slides/slide${slideNo}.xml`, relTarget);
-        const pBuf = zipMap.get(resolvedPic);
         // PNG IHDR byte 25 = colorType: 0 (Grayscale) or 2 (RGB) has NO alpha channel -> 100% opaque
         if (pBuf && pBuf.length > 26 && pBuf[0] === 0x89 && pBuf[1] === 0x50) {
           const colorType = pBuf[25];
@@ -834,8 +939,13 @@ function buildSlideSceneModel(slideXml, slideNo, slideW, slideH, zipMap) {
       isBackgroundDecor,
       isStrokeOnlyCustomPath,
       isOpaqueOccluder,
+      relTarget,
+      naturalWidth,
+      naturalHeight,
       inscribed: { isNarrowGeom, effW: effLineW, effH: effBlockH },
       effectiveBgRgb: null,
+      estTextH: 0,
+      maxRenderedLineW: 0,
     };
   });
 
@@ -886,9 +996,35 @@ function runGates2And4GeometryAndText(
     const xml = buf.toString("utf8");
     const { items } = buildSlideSceneModel(xml, slideNo, slideW, slideH, zipMap);
 
-    // 1) Out-of-bounds, Fake Bullets, Space-Padding, Overflow, Inscribed Width, Contrast & Anti-Slop
+    // 1) Image Aspect Distortion, Out-of-bounds, Fake Bullets, Space-Padding, Overflow, Inscribed Width, Contrast & Anti-Slop
     for (const it of items) {
-      if (it.isPic) continue;
+      if (it.isPic) {
+        if (
+          it.naturalWidth > 0 &&
+          it.naturalHeight > 0 &&
+          Math.min(it.width, it.height) >= 20 &&
+          it.width * it.height < slideW * slideH * 0.85
+        ) {
+          const sr = it.srcRect || { l: 0, t: 0, r: 0, b: 0 };
+          const effSrcW = it.naturalWidth * Math.max(0.05, 1 - sr.l - sr.r);
+          const effSrcH = it.naturalHeight * Math.max(0.05, 1 - sr.t - sr.b);
+          const srcAspect = effSrcW / effSrcH;
+          const boxAspect = it.width / it.height;
+          const distortion = Math.max(srcAspect / boxAspect, boxAspect / srcAspect);
+          if (distortion > 1.32) {
+            issues.push({
+              gate: "layout_geometry",
+              severity: "fail",
+              code: "image_aspect_distortion",
+              slide: slideNo,
+              element: it.name,
+              distortion: Number(distortion.toFixed(2)),
+              message: `Slide ${slideNo} image "${it.name}" is distorted ${distortion.toFixed(2)}x (cropped source ratio ${srcAspect.toFixed(2)} vs frame ${Math.round(it.width)}x${Math.round(it.height)}px ratio ${boxAspect.toFixed(2)}) — use fit: "contain" or "cover" instead of stretching`,
+            });
+          }
+        }
+        continue;
+      }
       const hasMeaningfulContent = Boolean(it.plainText) || it.isTable || it.isChart;
       if (hasMeaningfulContent && it.width > 4 && it.height > 4) {
         const tol = 12; // 12px tolerance for edge-hugging labels/page numbers
@@ -951,7 +1087,7 @@ function runGates2And4GeometryAndText(
             const txtRgb = parseHexRgb(r.colorHex);
             if (!txtRgb) continue;
             const cr = wcagContrastRatio(txtRgb, shapeBgRgb);
-            if (cr < 1.35) {
+            if (cr < 1.45) {
               contrastFlagged = true;
               issues.push({
                 gate: "layout_geometry",
@@ -960,10 +1096,10 @@ function runGates2And4GeometryAndText(
                 slide: slideNo,
                 element: it.name,
                 contrastRatio: Number(cr.toFixed(2)),
-                message: `Slide ${slideNo} "${it.name}" text (#${r.colorHex}) is nearly invisible against background (${cr.toFixed(2)}:1): "${r.text.trim().slice(0, 20)}"`,
+                message: `Slide ${slideNo} "${it.name}" text (#${r.colorHex}) has unreadable contrast against background (${cr.toFixed(2)}:1): "${r.text.trim().slice(0, 20)}"`,
               });
               break;
-            } else if (cr < 1.9) {
+            } else if (cr < 2.0) {
               contrastFlagged = true;
               issues.push({
                 gate: "layout_geometry",
@@ -1175,15 +1311,20 @@ function runGates2And4GeometryAndText(
       }
 
       // Vertical text overflow & single-character widow/orphan wrap check (uses unified scene `it.inscribed` & `it.paraMetrics`)
+      if (it.plainText) {
+        it.maxRenderedLineW = it.paraMetrics.reduce((mx, pm) => Math.max(mx, pm.lineW), 0);
+      }
       if (checkTextOverflow && it.plainText && !it.noWrap && inlineDim >= 40 && blockDim >= 24) {
         const isNarrowGeom = Boolean(it.inscribed?.isNarrowGeom);
         const isCompactFilledBox = Boolean(it.hasVisibleFillOrBorder) && blockDim <= 84;
         const innerW = Math.max(16, it.inscribed ? it.inscribed.effW : inlineDim - it.insets.l - it.insets.r);
         const innerH = Math.max(12, it.inscribed ? it.inscribed.effH : blockDim - it.insets.t - it.insets.b);
-        const wrapW = isNarrowGeom || isCompactFilledBox ? innerW : innerW * 1.04;
+        const wrapW = isNarrowGeom ? innerW : innerW * 1.06;
         let estH = 0;
         let widowFlagged = false;
         let narrowOrphanFlagged = false;
+        const nonEmptyCount = it.paraMetrics.filter((pm) => pm.cleanText.length > 0).length;
+        let seenNonEmpty = 0;
         for (const pm of it.paraMetrics) {
           const fontPx = pm.maxPt / 0.75;
           const charCount = Math.max(1, [...pm.cleanText].length);
@@ -1191,7 +1332,14 @@ function runGates2And4GeometryAndText(
           const lines = hasMultiCharLatin
             ? measureLatinWordWrap(pm.cleanText, fontPx, wrapW).lines
             : Math.min(charCount, Math.max(1, Math.ceil(pm.lineW / wrapW)));
-          estH += lines * fontPx * pm.p.lineMult;
+          if (pm.cleanText.length > 0) {
+            if (seenNonEmpty > 0) estH += pm.p.spcBefPx || 0;
+            seenNonEmpty++;
+            estH += lines * fontPx * pm.p.lineMult;
+            if (seenNonEmpty < nonEmptyCount) estH += pm.p.spcAftPx || 0;
+          } else {
+            estH += fontPx * pm.p.lineMult * 0.6;
+          }
           const cleanNoSpace = pm.cleanText.replace(/\s+/g, "");
           const cjkCount = (cleanNoSpace.match(/[\u4e00-\u9fff]/g) || []).length;
           if (!masterMode && lines >= 2 && cleanNoSpace.length >= 3) {
@@ -1237,7 +1385,8 @@ function runGates2And4GeometryAndText(
             }
           }
         }
-        const overCompact = isCompactFilledBox && estH > innerH * 1.2 && estH - innerH > 10;
+        it.estTextH = estH;
+        const overCompact = isCompactFilledBox && estH > innerH * 1.2 && estH - innerH >= 8;
         const overStandard = estH > innerH * 1.32 && estH - innerH > 18;
         if (it.hasNoAutofit && (overCompact || overStandard)) {
           issues.push({
@@ -1401,30 +1550,123 @@ function runGates2And4GeometryAndText(
       }
     }
 
-    // 3c) Z-order Occlusion Check (uses unified scene `isBackgroundDecor`, `isOpaqueOccluder`, exact non-rect geometry)
+    // 3c) Z-order Occlusion Check (unified scene: exact rotated/non-rect area + text ink rect occlusion)
     for (let ti = 0; ti < items.length; ti++) {
       const tb = items[ti];
       if (tb.tag !== "p:sp" || tb.plainText.length < 2 || tb.width <= 12 || tb.height <= 12) continue;
       if (tb.isBackgroundDecor) continue;
-      const tbArea = Math.max(1, tb.aabb.width * tb.aabb.height);
+      const tbArea = trueShapeArea(tb);
+      const tbInk = computeTextInkRect(tb, { includeOverflow: true });
+      const tbInkShape = {
+        left: tbInk.left,
+        top: tbInk.top,
+        width: tbInk.width,
+        height: tbInk.height,
+        rotation: 0,
+        flipH: false,
+        flipV: false,
+        prst: "rect",
+        adjVal: 0,
+        aabb: tbInk,
+      };
+      const tbInkArea = Math.max(1, tbInk.width * tbInk.height);
+      const isUnrotatedFreeText = !tb.hasVisibleFillOrBorder && Math.abs(tb.rotation || 0) < 8 && !tb.isVerticalText;
+      const tbEvalShape = isUnrotatedFreeText ? tbInkShape : tb;
+      const tbEvalArea = isUnrotatedFreeText ? tbInkArea : tbArea;
 
       for (let oi = ti + 1; oi < items.length; oi++) {
         const ov = items[oi];
         if (!ov.isOpaqueOccluder) continue;
-        const { ix, iy, area } = estimateShapeIntersectionArea(tb, ov);
-        if (ix <= 6 || iy <= 6 || area <= 0) continue;
-        const covRatio = area / tbArea;
-        if (covRatio >= 0.18) {
+        const ovArea = trueShapeArea(ov);
+        // Exempt intentional small nested badge inside a huge filled container card
+        if (ov.plainText && tb.hasVisibleFillOrBorder && tb.height >= 96 && tbArea / ovArea > 4.5) continue;
+
+        const { ix, iy, area } = estimateShapeIntersectionArea(tbEvalShape, ov);
+        const covRatio = area / tbEvalArea;
+        let inkHit = false;
+        let inkPct = 0;
+        if (!isUnrotatedFreeText && Math.abs(tb.rotation || 0) < 8 && !tb.isVerticalText && (tb.prst === "ellipse" || tb.height <= 130)) {
+          const inkRes = estimateShapeIntersectionArea(tbInkShape, ov);
+          inkPct = inkRes.area / tbInkArea;
+          if (inkRes.ix >= 6 && inkRes.iy >= 8 && inkPct >= 0.08) {
+            inkHit = true;
+          }
+        }
+        const isRotatedOrFreeTextOccluded =
+          (!tb.hasVisibleFillOrBorder || Math.abs(tb.rotation || 0) >= 8) &&
+          area >= 650 &&
+          covRatio >= 0.10;
+        if ((ix > 6 && iy > 6 && (covRatio >= 0.16 || isRotatedOrFreeTextOccluded)) || inkHit) {
+          const pct = Math.round(Math.max(covRatio, inkPct) * 100);
           issues.push({
             gate: "layout_geometry",
             severity: "fail",
             code: "z_order_text_occluded",
             slide: slideNo,
             elements: [tb.name, ov.name],
-            overlapPct: Math.round(covRatio * 100),
-            message: `Slide ${slideNo} foreground "${ov.name}" (drawn after "${tb.name}") occludes ${Math.round(covRatio * 100)}% of text "${tb.plainText.slice(0, 24)}" — draw chrome/text AFTER foreground images or move text out of overlap`,
+            overlapPct: pct,
+            message: `Slide ${slideNo} foreground "${ov.name}" (drawn after "${tb.name}") occludes ${pct}% of text "${tb.plainText.slice(0, 24)}" — separate coordinates or adjust z-order`,
           });
           break;
+        }
+      }
+    }
+
+    // 3d) Unified Text-vs-Image Collision Check (both Z-orders: catches title crashing into corner logo OR overflowing body spilling into photo below)
+    {
+      const slideArea = slideW * slideH;
+      // Check opaque photos/thumbnails + compact chrome/logos; exempt large transparent RGBA hero artwork (e.g. cover petals)
+      const nonBgPics = items.filter((x) => {
+        if (!x.isPic || x.width < 16 || x.height < 16) return false;
+        const pArea = x.width * x.height;
+        if (pArea >= slideArea * 0.45) return false;
+        if (pArea >= slideArea * 0.22 && !x.isOpaqueOccluder) return false;
+        return true;
+      });
+      if (nonBgPics.length > 0) {
+        for (const tb of items) {
+          if (tb.tag !== "p:sp" || tb.plainText.length < 2 || tb.width <= 12 || tb.height <= 12) continue;
+          if (tb.isBackgroundDecor) continue;
+          const tbInk = computeTextInkRect(tb, { includeOverflow: true });
+          const tbInkShape = {
+            left: tbInk.left,
+            top: tbInk.top,
+            width: tbInk.width,
+            height: tbInk.height,
+            rotation: 0,
+            flipH: false,
+            flipV: false,
+            prst: "rect",
+            adjVal: 0,
+            aabb: tbInk,
+          };
+          const inkArea = Math.max(1, tbInk.width * tbInk.height);
+          for (const pic of nonBgPics) {
+            // Use exact non-rect geometry so circular (`ellipse`) avatars do not false-trigger on transparent bounding corners
+            const { ix, iy, area } = estimateShapeIntersectionArea(tbInkShape, pic);
+            if (ix < 8 || iy < 6 || area <= 0) continue;
+            const picArea = trueShapeArea(pic);
+            const inkCovRatio = area / inkArea;
+            const picCovRatio = area / picArea;
+            // Exempt intentional hero/overlay text centered cleanly INSIDE a larger background photo card
+            // (contrast/clutter on intentional text-over-photo cards is audited by L3 pixel audit).
+            if (inkCovRatio >= 0.78 && pic.width >= tbInk.width * 0.88 && pic.height >= tbInk.height * 0.88) {
+              continue;
+            }
+            const isOverflowSpill = tb.estTextH > tb.height && iy >= 6 && ix >= 32 && picCovRatio >= 0.08;
+            if (picCovRatio >= 0.14 || (inkCovRatio >= 0.10 && iy >= 8 && ix >= 16) || isOverflowSpill) {
+              issues.push({
+                gate: "layout_geometry",
+                severity: "fail",
+                code: "text_pic_collision",
+                slide: slideNo,
+                elements: [tb.name, pic.name],
+                overlapPct: Math.round(Math.max(picCovRatio, inkCovRatio) * 100),
+                message: `Slide ${slideNo} text "${tb.name}" ("${tb.plainText.slice(0, 22)}") collides with image "${pic.name}" — shorten/narrow text, move image, or increase gap`,
+              });
+              break;
+            }
+          }
         }
       }
     }
@@ -1458,7 +1700,7 @@ function runGates2And4GeometryAndText(
       }
     }
 
-    // 4) Substantive Text-on-Text Collision Check (exact geometry for ellipse/triangle/diamond/trapezoid/rotated boxes)
+    // 4) Substantive Text-on-Text Collision Check (exact geometry & true shape area for ellipse/triangle/diamond/trapezoid/rotated boxes)
     const textBoxes = items.filter(
       (x) => !x.isPic && x.plainText.length >= 2 && x.width > 12 && x.height > 12 && !x.isBackgroundDecor
     );
@@ -1468,8 +1710,8 @@ function runGates2And4GeometryAndText(
         const b = textBoxes[j];
         const { ix, iy, area: interArea } = estimateShapeIntersectionArea(a, b);
         if (ix <= 4 || iy <= 4 || interArea <= 0) continue;
-        const aArea = Math.max(1, a.aabb.width * a.aabb.height);
-        const bArea = Math.max(1, b.aabb.width * b.aabb.height);
+        const aArea = trueShapeArea(a);
+        const bArea = trueShapeArea(b);
         const minArea = Math.min(aArea, bArea);
         // Ignore painted multi-line container card vs inner label ONLY when the larger shape actually has a visible fill/border
         // and card-like height (>=96px); never exempt a flat title textbox crashing into a top-right chrome/logo pill!
@@ -1477,14 +1719,14 @@ function runGates2And4GeometryAndText(
         const maxArea = Math.max(aArea, bArea);
         if (maxArea / minArea > 4.5 && larger.hasVisibleFillOrBorder && larger.height >= 96) continue;
 
-        const minH = Math.min(a.aabb.height, b.aabb.height);
+        const minH = Math.min(a.height, b.height);
         const isSevereLineCrash =
           ix >= 24 &&
           iy >= 12 &&
           iy >= minH * 0.28 &&
           interArea / minArea >= 0.08 &&
           !larger.hasVisibleFillOrBorder;
-        if (interArea / minArea > 0.25 || isSevereLineCrash) {
+        if (interArea / minArea > 0.22 || isSevereLineCrash) {
           issues.push({
             gate: "layout_geometry",
             severity: "fail",
@@ -1497,7 +1739,7 @@ function runGates2And4GeometryAndText(
       }
     }
 
-    // 5) Native `<a:tbl>` Table Cell Minimum Font Size Check (<9pt fail, 9–11.9pt warn) & Narrow Column Word Clip
+    // 5) Native `<a:tbl>` Table Cell Minimum Font Size, Narrow Column Word Clip & Row Vertical Overflow
     for (const tblMatch of xml.matchAll(/<a:tbl>([\s\S]*?)<\/a:tbl>/g)) {
       const tblInner = tblMatch[1];
       const colWidthsPx = [];
@@ -1507,12 +1749,19 @@ function runGates2And4GeometryAndText(
       let minTblPt = Infinity;
       let sampleCellText = "";
       let tblWordClipFlagged = false;
-      for (const trMatch of tblInner.matchAll(/<a:tr\b[^>]*>([\s\S]*?)<\/a:tr>/g)) {
+      let tblRowOverflowCount = 0;
+      let rowIdx = 0;
+      for (const trMatch of tblInner.matchAll(/<a:tr\b([^>]*)>([\s\S]*?)<\/a:tr>/g)) {
+        rowIdx++;
+        const trAttrs = trMatch[1] || "";
+        const trHAttr = trAttrs.match(/\bh="(\d+)"/)?.[1];
+        const rowHPx = trHAttr ? emuToPx(Number.parseInt(trHAttr, 10)) : 0;
         let colIdx = 0;
-        for (const tcMatch of trMatch[1].matchAll(/<a:tc\b([^>]*)>([\s\S]*?)<\/a:tc>/g)) {
+        for (const tcMatch of trMatch[2].matchAll(/<a:tc\b([^>]*)>([\s\S]*?)<\/a:tc>/g)) {
           const tcAttrs = tcMatch[1] || "";
           const tcInner = tcMatch[2];
           const isMergedFollower = /\b(?:hMerge|vMerge)="(?:1|true)"/i.test(tcAttrs);
+          const rowSpan = Math.max(1, Number.parseInt(tcAttrs.match(/\browSpan="(\d+)"/)?.[1] || "1", 10));
           const gridSpan = Math.max(1, Number.parseInt(tcAttrs.match(/\bgridSpan="(\d+)"/)?.[1] || "1", 10));
           const cellSpanW =
             colWidthsPx.length > 0
@@ -1523,24 +1772,85 @@ function runGates2And4GeometryAndText(
           const tcPrXml = tcInner.match(/<a:tcPr\b[^>]*>/)?.[0] || "";
           const marLAttr = tcPrXml.match(/\bmarL="(\d+)"/)?.[1];
           const marRAttr = tcPrXml.match(/\bmarR="(\d+)"/)?.[1];
+          const marTAttr = tcPrXml.match(/\bmarT="(\d+)"/)?.[1];
+          const marBAttr = tcPrXml.match(/\bmarB="(\d+)"/)?.[1];
           const marLPx = marLAttr !== undefined ? emuToPx(Number.parseInt(marLAttr, 10)) : 8;
           const marRPx = marRAttr !== undefined ? emuToPx(Number.parseInt(marRAttr, 10)) : 8;
+          const marTPx = marTAttr !== undefined ? emuToPx(Number.parseInt(marTAttr, 10)) : 4.8;
+          const marBPx = marBAttr !== undefined ? emuToPx(Number.parseInt(marBAttr, 10)) : 4.8;
           const effCellW = Math.max(16, cellSpanW - marLPx - marRPx);
 
           let cellMaxPt = 12;
           const cellTexts = [];
-          for (const rMatch of tcInner.matchAll(/<a:r\b[^>]*>([\s\S]*?)<\/a:r>/g)) {
-            const rInner = rMatch[1];
-            const rTxt = decodeXml(rInner.match(/<a:t>([\s\S]*?)<\/a:t>/)?.[1] || "");
-            if (!rTxt.trim()) continue;
-            cellTexts.push(rTxt);
-            const szAttr = rInner.match(/<a:rPr\b[^>]*\bsz="(\d+)"/)?.[1];
-            if (!szAttr) continue;
-            const pt = Number.parseInt(szAttr, 10) / 100;
-            if (pt > cellMaxPt) cellMaxPt = pt;
-            if (pt < minTblPt) {
-              minTblPt = pt;
-              sampleCellText = rTxt.trim();
+          const cellParas = [];
+          for (const pm of tcInner.matchAll(/<a:p\b[^>]*>([\s\S]*?)<\/a:p>/g)) {
+            const pInner = pm[1];
+            const runs = [];
+            for (const rMatch of pInner.matchAll(/<a:r\b[^>]*>([\s\S]*?)<\/a:r>/g)) {
+              const rInner = rMatch[1];
+              const rTxt = decodeXml(rInner.match(/<a:t>([\s\S]*?)<\/a:t>/)?.[1] || "");
+              if (!rTxt.trim()) continue;
+              cellTexts.push(rTxt);
+              const szAttr = rInner.match(/<a:rPr\b[^>]*\bsz="(\d+)"/)?.[1];
+              const pt = szAttr ? Number.parseInt(szAttr, 10) / 100 : 12;
+              if (pt > cellMaxPt) cellMaxPt = pt;
+              if (szAttr && pt < minTblPt) {
+                minTblPt = pt;
+                sampleCellText = rTxt.trim();
+              }
+              runs.push({ text: rTxt, fontPt: pt });
+            }
+            const pText = runs.map((r) => r.text).join("").trim();
+            if (pText) {
+              const spcPct = pInner.match(/<a:spcPct\b[^>]*\bval="(\d+)"/)?.[1];
+              const lineMult = spcPct ? Number.parseInt(spcPct, 10) / 100000 : 1.18;
+              const spcBefVal = pInner.match(/<a:spcBef>[\s\S]*?<a:spcPts\b[^>]*\bval="(\d+)"/)?.[1];
+              const spcAftVal = pInner.match(/<a:spcAft>[\s\S]*?<a:spcPts\b[^>]*\bval="(\d+)"/)?.[1];
+              const maxPt = runs.reduce((mx, r) => Math.max(mx, r.fontPt), 12);
+              cellParas.push({
+                text: pText,
+                runs,
+                maxPt,
+                lineMult,
+                spcBefPx: spcBefVal ? (Number.parseInt(spcBefVal, 10) / 100) / 0.75 : 0,
+                spcAftPx: spcAftVal ? (Number.parseInt(spcAftVal, 10) / 100) / 0.75 : 0,
+              });
+            }
+          }
+
+          // Table row vertical overflow check (catches cells spilling into next row, e.g. 2+ wrapped lines inside 34px row)
+          if (
+            checkTextOverflow &&
+            !isMergedFollower &&
+            rowSpan === 1 &&
+            rowHPx >= 16 &&
+            cellSpanW > 0 &&
+            cellParas.length > 0 &&
+            tblRowOverflowCount < 3
+          ) {
+            const effRowH = Math.max(10, rowHPx - marTPx - marBPx);
+            let estCellH = 0;
+            for (let pi = 0; pi < cellParas.length; pi++) {
+              const cp = cellParas[pi];
+              const fontPx = cp.maxPt / 0.75;
+              const lineW = measureParagraphWidthPx({ text: cp.text, fontPt: cp.maxPt, runs: cp.runs });
+              const lines = /[A-Za-z]{2,}/.test(cp.text)
+                ? measureLatinWordWrap(cp.text, fontPx, effCellW * 1.08).lines
+                : Math.max(1, Math.ceil(lineW / (effCellW * 1.08)));
+              if (pi > 0) estCellH += cp.spcBefPx;
+              estCellH += lines * fontPx * cp.lineMult;
+              if (pi < cellParas.length - 1) estCellH += cp.spcAftPx;
+            }
+            if (estCellH > effRowH * 1.2 && estCellH - effRowH >= 8) {
+              tblRowOverflowCount++;
+              issues.push({
+                gate: "text_overflow",
+                severity: "fail",
+                code: "table_row_vertical_overflow",
+                slide: slideNo,
+                element: `table_r${rowIdx}_c${colIdx}`,
+                message: `Slide ${slideNo} table row ${rowIdx} col ${colIdx} text height (~${Math.round(estCellH)}px) overflows row inner height (${Math.round(effRowH)}px): "${cellParas[0].text.slice(0, 26)}" — increase rowHeight, widen column, or tighten copy`,
+              });
             }
           }
 
@@ -1649,6 +1959,21 @@ function runGate5DataEvidence(zipMap) {
         part: partName,
         message: `Chart ${partName} has no title text and lacks <c:autoTitleDeleted val="1"/>`,
       });
+    }
+
+    // Blind pie/doughnut chart check: slices with neither category labels (`showCatName="1"`) nor `<c:legend>` are unreadable
+    if (/<c:(?:pieChart|doughnutChart)\b/.test(xml)) {
+      const hasLegend = /<c:legend\b/.test(xml);
+      const hasCatLabels = /<c:showCatName\b[^>]*\bval="1"/.test(xml);
+      if (!hasLegend && !hasCatLabels) {
+        issues.push({
+          gate: "data_evidence",
+          severity: "fail",
+          code: "blind_pie_chart",
+          part: partName,
+          message: `Pie/doughnut chart ${partName} has neither category labels (showCatName="1") nor a legend — readers cannot tell what each slice represents`,
+        });
+      }
     }
 
     // Verify embedded `.xlsx` workbook exists & matches `<c:numCache>` values

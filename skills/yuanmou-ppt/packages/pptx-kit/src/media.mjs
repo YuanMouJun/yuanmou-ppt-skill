@@ -179,7 +179,13 @@ export function computeImagePlacementAndCrop({
   frame,
   fit = "contain",
   crop,
+  allowDistort = false,
 }) {
+  if (fit !== "contain" && fit !== "cover" && fit !== "stretch") {
+    throw new Error(
+      `Invalid image fit "${fit}". Expected "contain", "cover", or explicit "stretch" (with allowDistort: true if aspect ratio differs >25%).`
+    );
+  }
   const boxLeft = frame.left ?? 0;
   const boxTop = frame.top ?? 0;
   const boxW = Math.max(1, frame.width ?? sourceWidth ?? 200);
@@ -219,6 +225,13 @@ export function computeImagePlacementAndCrop({
       const extraEach = ((1 - cropT - cropB) * (1 - keepRatio)) / 2;
       cropT += extraEach;
       cropB += extraEach;
+    }
+  } else if (fit === "stretch") {
+    const distortion = Math.max(srcAspect / boxAspect, boxAspect / srcAspect);
+    if (!allowDistort && Math.min(boxW, boxH) >= 24 && distortion > 1.25) {
+      throw new Error(
+        `Refusing silent ${distortion.toFixed(2)}x aspect distortion on fit="stretch" (source ${Math.round(effSrcW)}x${Math.round(effSrcH)} ratio ${srcAspect.toFixed(2)} vs frame ${Math.round(boxW)}x${Math.round(boxH)} ratio ${boxAspect.toFixed(2)}). Use fit="contain" or fit="cover", or pass allowDistort: true for intentional abstract textures.`
+      );
     }
   }
 

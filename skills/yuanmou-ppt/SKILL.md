@@ -1,6 +1,6 @@
 ---
 name: yuanmou-ppt
-version: 0.9.1
+version: 0.9.2
 description: All-in-One Editable PPTX Generator, 1:1 Screenshot/PDF Layout Replica & Cross-Lingual (ZH↔EN) Deck Skill — purpose-built for Marketing Campaigns (IMC), Brand Strategy, Product Launches (GTM), Agency Pitch Decks, and Data-Driven Business Presentations. Powered by zero-dependency native ECMA-376 OOXML engine @yuanmou/pptx-kit with 13,000+ 4A commercial & campaign layouts, two-stage 1:1 vector redraw, lossless .pptx template surgery, style-preserving cross-lingual reflow, embedded .xlsx spreadsheet charts, and 6 automated QA gate groups for coding agents.
 ---
 
@@ -69,7 +69,8 @@ Keep **Phase 1 (pure 1:1 layout skeleton)** strictly decoupled from **Phase 2 (u
    - Run `verify-master --pptx ... --ref-dir ...` (exact 1:1 slide-to-ref count) to sign `master_verified.json` (`masterSha256`, `comparedSlideCount`) and inspect crisp 2-panel `compare_batch_*.jpg` + **`lowestPages`**. Hard floors block layout drift (`edgeSimilarityPct >= 32%` per slide, batch avg `>= 38%`, proportional `<p:pic>` area when `refPhotoTilePct >= 20%`). Normal slides only need 2-panel comparison; re-run manually with **`--xray`** only if `lowestPages` flags `<38%` edge similarity or tilted/masked elements need pixel overlay checks. Never advance to the next batch or Phase 2 while any slide fails `verify-master` (for `>12`-slide decks, keep each 3–4 slide Phase-1 batch strictly isolated from business scripts to prevent drift).
 
 #### Phase 2 · User-Provided Master Template Shell, Brand Theme Colors & Slot Population
-1. **Assemble onto User-Provided `.pptx` Master Template & Recolor**:
+1. **Extract Native Template Assets, Assemble Shell & Recolor**:
+   - **Never hand-crop logos or chrome from screenshots when a `.pptx` template exists**: run `deck_cli.mjs extract-assets --source ./user_template.pptx --out ./work/template_assets` first to extract deduplicated verbatim vector (`.emf`/`.svg`) & PNG brand logos/backgrounds (`recommendedLogos` in `assets_manifest.json`).
    - Use **`assembleDeck()`** to **clone** untouched cover/TOC/divider/closing slides directly from the user's `.pptx` template (`{ from: "tpl", slide: k }`)—never manually redraw `.pptx` template pages from scratch—and edit only their text/image slots in place.
    - When interior slides must inherit the user-provided `.pptx` template's interior canvas (logo, footer, background chrome) and brand palette, graft the **already-locked Phase-1 interior body** via **`bodyFrom: { from: "masters", slide: k, stripShellNames: [...], bodyTop, bodyBottom, recolor: { "#OLD": "#BRAND" } }`** (or `slide.recolor()`), preserving every `slot:*` coordinate and rotation 1:1.
 2. **Slot-Fitted Copy, Speaker Notes & Density Alignment**:
@@ -98,13 +99,19 @@ node "<SKILL_DIR>/scripts/deck_cli.mjs" inspect-ref --ref-dir ./refs --out ./wor
 node "<SKILL_DIR>/scripts/deck_cli.mjs" verify-master --pptx ./work/phase1/masters.pptx --ref-dir ./work/phase1/master_refs \
   --out ./work/phase1/qa_master --pdf ./work/phase1/master_compare.pdf
 
-# Phase 2: 6-gate QA + atomic publish (auto-archives previous output to history/)
+# Phase 2: Extract native .pptx template logos/assets + 6-gate L2+L3 QA & atomic publish (auto-archives previous output to history/)
+node "<SKILL_DIR>/scripts/deck_cli.mjs" extract-assets --source ./user_template.pptx --out ./work/template_assets
 node "<SKILL_DIR>/scripts/deck_cli.mjs" verify --pptx ./work/candidate.pptx --final ./output/final.pptx \
   --master ./work/phase1/masters.pptx --master-map "2:1,3:2,4:3" \
   --out ./work/qa --ref-dir ./refs --pdf ./output/qa_compare.pdf --anti-slop fail
+
+# Stage 3 (>=6 slides or final delivery): 1-command Red-Team Critic bundle for independent cold-start subagent audit
+node "<SKILL_DIR>/scripts/deck_cli.mjs" critic-pack --pptx ./output/final.pptx --out ./work/critic [--ref-dir ./refs] [--outline ./outline.md]
 ```
 
-**Batched Visual QA (`visualVerified: true`)**: Load `<=2` `compare_batch_*.jpg` (`<=8` slides) per turn + check `diff.lowestPages`, `diff.localHotspots` (3×3 body-grid local drift/Z-order hotspots even when whole-slide edge > 50%), and `warnings`: ① layout topology, **foreground/background Z-order on overlapping frames/diagrams (which layer sits on top!)**, **box interior fills (keep hollow dashed frames `fill: "none"`)**, **bold/italic/gradient accents (including white→pastel fade shapes)** vs reference (use `--xray` when `<38%`, `localHotspots` flagged, or tilt/mask drift) ② tilt direction/angle (`<5°`) & rotated child alignment ③ zero text/chrome occlusion ④ numeric consistency ⑤ zero clipped words, orphan wraps, or unframed dark screenshots. Fix in `./work/candidate.pptx` and re-run `verify`.
+**L2 + L3 Automated Physics + Stage 3 Cold-Start Red-Team Visual Critic (`visualVerified: true`)**:
+- `verify` automatically combines **L2 pure-Node physics** (`image_aspect_distortion`, `table_row_vertical_overflow`, `text_pic_collision`, rotated/opaque `z_order_text_occluded`, `blind_pie_chart`) with **L3 `ooxml-preview` pre-text real-pixel audit** (`pixel_low_contrast`, `pixel_busy_background` for photo/handwriting clutter behind text without false-failing smooth gradients, and true-font `rendered_table_overflow` / `rendered_text_overflow`).
+- **Cold-Start Red-Team Critic Gate (`>=6` slides or final delivery)**: Author agents suffer context fatigue and confirmation bias on long decks. After `verify` passes (`0 fail`), run `deck_cli.mjs critic-pack` and **dispatch an independent zero-history Red-Team Visual Critic subagent** (supported on Gemini Desktop, Antigravity, Claude Code, Codex) feeding ONLY `CRITIC_PROMPT.md` + 5-slide high-res PNG/compare batches + outline + warnings (**never build scripts**). The critic hunts semantic/count mismatches (e.g. "4 deliverables" listing 3), cropped logos/characters, unresolved placeholder icons, and aesthetic drift, returning `PASS` or exact per-slide `REJECT` fixes (hard cap: **max 2** critic→repair rounds; gracefully fall back to per-batch 5-slide self-audit only on hosts without a subagent tool). For `1–5` slides, direct full-res inspection of all rendered PNGs suffices.
 
 ## 6. `@yuanmou/pptx-kit` Zero-Source-Read API Cheat Sheet (`px` 1280×720 · `fontSize` in `pt`)
 

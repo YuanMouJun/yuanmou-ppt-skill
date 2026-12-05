@@ -384,6 +384,7 @@ export class ImageElement extends BaseSlideElement {
     this.alt = src.alt;
     this.name = options.name || `image-${ooxmlId}`;
     this.fit = options.fit || "contain";
+    this.allowDistort = Boolean(options.allowDistort);
     this.crop = options.crop || null;
     this.geometry = options.geometry || "rect";
     this.borderRadius = options.borderRadius;
@@ -433,6 +434,7 @@ export class ImageElement extends BaseSlideElement {
     this.contentType = src.contentType;
     if (options.alt !== undefined) this.alt = options.alt;
     if (options.fit !== undefined) this.fit = options.fit;
+    if (options.allowDistort !== undefined) this.allowDistort = Boolean(options.allowDistort);
     return this;
   }
 
@@ -448,6 +450,7 @@ export class ImageElement extends BaseSlideElement {
       frame: this._frame,
       fit: this.fit,
       crop: this.crop,
+      allowDistort: this.allowDistort,
     });
 
     const hlinkXml =

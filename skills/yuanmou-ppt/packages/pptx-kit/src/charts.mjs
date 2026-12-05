@@ -256,10 +256,15 @@ export class ChartElement {
       lineWidth: s.lineWidth ?? 2.5,
     }));
 
-    this.hasLegend = cfg.hasLegend !== undefined ? Boolean(cfg.hasLegend) : this._series.length > 1;
+    const isPieLike = this.chartType === "pie" || this.chartType === "doughnut";
+    const showCategory =
+      cfg.dataLabels?.showCategory !== undefined ? Boolean(cfg.dataLabels.showCategory) : isPieLike;
+    this.hasLegend =
+      cfg.hasLegend !== undefined ? Boolean(cfg.hasLegend) : isPieLike ? !showCategory : this._series.length > 1;
     this.legend = { position: "t", textStyle: { fontSize: 12, color: "#475569" }, ...(cfg.legend || {}) };
     this.dataLabels = {
       showValue: cfg.dataLabels?.showValue ?? true,
+      showCategory,
       showPercent: Boolean(cfg.dataLabels?.showPercent),
       position: cfg.dataLabels?.position,
       numberFormatCode: cfg.dataLabels?.numberFormatCode,

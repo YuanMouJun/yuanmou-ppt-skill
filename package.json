@@ -1,7 +1,7 @@
 {
   "name": "@yuanmou/pptx-kit",
-  "version": "0.9.1",
-  "latestHighlights": "修复 DB1/EB 粗黑字体双描边糊字与 vert270 竖排渲染；收紧宽标题擦边碰撞与紧凑色块垂直溢出硬门禁；新增 4–5 页双轨分片规范、视觉扁平化预警与 audit-receipt 验收单防篡改核验",
+  "version": "0.9.2",
+  "latestHighlights": "4-layer QA architecture: L1 anti-stretch/pie-labels/extract-assets, L2 pure-Node unified physics kernel, L3 pre-text real-pixel clutter & contrast audit, L4 critic-pack cold-start Red-Team visual critic + lightweight Gemini Desktop release ZIP | 四层架构闭环：L1防静默拉伸/饼图默认标签/母版原生资产直提、L2纯Node统一物理核（图变形/表撞行/字撞图/旋转遮挡/盲饼图）、L3落字前紧致行框真像素对比度与底图杂乱度审计、L4一键critic-pack冷启动红方审稿子代理协议与GitHub官方Gemini轻量包",
   "description": "Agency-grade Editable PPTX Generator, 1:1 Screenshot/PDF Layout Compiler & Cross-Lingual ZH↔EN Deck Engine for Marketing Campaigns (IMC), Brand Strategy, Product Launches, and Executive Pitch Decks — 13,000+ commercial layouts, live .xlsx Excel charts, lossless .pptx surgery, zero npm dependencies",
   "keywords": [
     "ppt-generator",
@@ -44,6 +44,7 @@
     "install:hooks": "node scripts/release.mjs --install-hooks",
     "install:skill": "node scripts/install.mjs --target all",
     "pack:zip": "node scripts/pack_zip.mjs",
+    "pack:gemini": "node scripts/pack_gemini_skill.mjs",
     "pack:workbuddy": "node scripts/pack_workbuddy_marketplace.mjs",
     "showcase:m1": "node examples/m1-showcase/build_m1_showcase.mjs",
     "benchmark:m1": "node examples/m1-1to1-clone/build_1to1_clones.mjs",

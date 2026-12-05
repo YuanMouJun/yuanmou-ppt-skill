@@ -116,6 +116,7 @@ npx skills add YuanMouJun/yuanmou-ppt-skill
 <summary><strong>更多安装方式（WorkBuddy 拖包导入 / 本地克隆 / 真机渲染环境 / 增量升级）</strong></summary>
 
 - **WorkBuddy / 非命令行客户端零配置导入**：前往 [Latest Releases](https://github.com/YuanMouJun/yuanmou-ppt-skill/releases/latest) 下载 `yuanmou-ppt-skill.zip`，拖入腾讯 WorkBuddy、Claude、OpenClaw、Trae 或 Qoder「上传技能」即用。
+- **Gemini 桌面端专用轻量包（~25 KB）**：前往 [Latest Releases](https://github.com/YuanMouJun/yuanmou-ppt-skill/releases/latest) 下载 `yuanmou-ppt-gemini-skill.zip` 拖入上传——仅含 4 个核心文档彻底避免 35 文件解包触发上下文压缩，首次运行自动一步拉取官方引擎到本地持久缓存。
 - **本地克隆多端同步**：
   ```bash
   git clone https://github.com/YuanMouJun/yuanmou-ppt-skill.git
