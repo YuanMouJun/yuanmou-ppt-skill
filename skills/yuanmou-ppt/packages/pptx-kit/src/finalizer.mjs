@@ -11,6 +11,11 @@ import { emuToPx } from "./units.mjs";
 import { rotatedBoundingBox } from "./geometry.mjs";
 import { buildPptxBuffer } from "./package-builder.mjs";
 import { readZipBuffer } from "./xml.mjs";
+import {
+  computeSlideGeometryFingerprint,
+  parseTplFingerprintsXml,
+  TPL_FINGERPRINTS_PART,
+} from "./deck-surgery.mjs";
 
 // ============================================================================
 // Weapon 19: Chinese & English Anti-AI-Slop Lexicon
@@ -25,7 +30,7 @@ export const CHINESE_AI_SLOP_PATTERNS = Object.freeze([
     label: "Generic English AI buzzword cliché",
   },
   { id: "slop_emdash_abuse", re: /——[\s\S]{1,40}——/g, label: "单段重复破折号连接" },
-  { id: "slop_bullet_chain", re: /[^\s•·]+\s*[•·]\s*[^\s•·]+\s*[•·]\s*[^\s•·]+/g, label: "行内假圆点串词(A • B • C)" },
+  { id: "slop_bullet_chain", re: /[^\s•·]+[ \t]*[•·][ \t]*[^\s•·]+[ \t]*[•·][ \t]*[^\s•·]+/g, label: "行内假圆点串词(A • B • C)" },
   { id: "client_placeholder_leak", re: /\[待补充[^\]]*\]|【待补充[^】]*】|待补数据|\b(?:TBD|TODO|Lorem\s+ipsum)\b|XXX%/gi, label: "面向客户页内遗留待补占位符" },
 ]);
 
@@ -419,7 +424,7 @@ function measureLatinWordWrap(str, fontPx, wrapW) {
     }
   }
 
-  return { lines: Math.max(1, lines), maxUnbrokenWordPx, maxUnbrokenWord };
+  return { lines: Math.max(1, lines), maxUnbrokenWordPx, maxUnbrokenWord, lastLineW: curW };
 }
 
 function parseHexRgb(hex) {
@@ -802,17 +807,151 @@ function measureParagraphWidthPx(p) {
  * alpha detection), per-run paragraph metrics, and ECMA-376 inscribed text rects ONCE per slide
  * so all validation gates operate on a single consistent physical & semantic representation.
  */
+function resolveThemeSchemeColorsFromZip(zipMap, masterPath = "") {
+  let themeXml = "";
+  if (masterPath) {
+    const masterRelsPath = path.posix.join(
+      path.posix.dirname(masterPath),
+      "_rels",
+      `${path.posix.basename(masterPath)}.rels`
+    );
+    const mRelsXml = zipMap.get(masterRelsPath)?.toString("utf8") || "";
+    for (const rm of mRelsXml.matchAll(/<Relationship\b[^>]*\/?>/g)) {
+      if ((getAttr(rm[0], "Type") || "").endsWith("/theme")) {
+        const tgt = getAttr(rm[0], "Target");
+        if (tgt) {
+          themeXml = zipMap.get(resolvePosixTarget(masterPath, tgt))?.toString("utf8") || "";
+          break;
+        }
+      }
+    }
+  }
+  if (!themeXml) themeXml = zipMap.get("ppt/theme/theme1.xml")?.toString("utf8") || "";
+  const masterXml = (masterPath && zipMap.get(masterPath)?.toString("utf8")) || zipMap.get("ppt/slideMasters/slideMaster1.xml")?.toString("utf8") || "";
+  const clrScheme = themeXml.match(/<a:clrScheme\b[^>]*>([\s\S]*?)<\/a:clrScheme>/)?.[1] || "";
+  if (!clrScheme) return null;
+  const base = {};
+  for (const slot of ["dk1", "lt1", "dk2", "lt2", "accent1", "accent2", "accent3", "accent4", "accent5", "accent6", "hlink", "folHlink"]) {
+    const m = clrScheme.match(new RegExp(`<a:${slot}\\b[^>]*>([\\s\\S]*?)<\\/a:${slot}>`));
+    if (!m) continue;
+    const hex =
+      m[1].match(/<a:srgbClr\b[^>]*\bval="([0-9A-Fa-f]{6})"/)?.[1] ||
+      m[1].match(/<a:sysClr\b[^>]*\blastClr="([0-9A-Fa-f]{6})"/)?.[1];
+    if (hex) base[slot] = hex.toUpperCase();
+  }
+  const clrMapTag = masterXml.match(/<p:clrMap\b[^>]*\/?>/)?.[0] || "";
+  const mapAlias = (k, fb) => getAttr(clrMapTag, k) || fb;
+  const out = { ...base };
+  for (const [alias, fb] of [
+    ["bg1", "lt1"],
+    ["tx1", "dk1"],
+    ["bg2", "lt2"],
+    ["tx2", "dk2"],
+    ["accent1", "accent1"],
+    ["accent2", "accent2"],
+    ["accent3", "accent3"],
+    ["accent4", "accent4"],
+    ["accent5", "accent5"],
+    ["accent6", "accent6"],
+  ]) {
+    const tgt = mapAlias(alias, fb);
+    if (base[tgt]) out[alias] = base[tgt];
+  }
+  return out;
+}
+
+function inspectBgTagHex(xmlStr, schemeMap) {
+  const bgBlock = xmlStr.match(/<p:bg\b[^>]*>([\s\S]*?)<\/p:bg>/)?.[1] || "";
+  if (!bgBlock) return { found: false, hex: null };
+  if (/<a:(?:gradFill|blipFill|pattFill)\b/.test(bgBlock)) {
+    return { found: true, hex: null };
+  }
+  const srgb = bgBlock.match(/<a:srgbClr\b[^>]*\bval="([0-9A-Fa-f]{6})"/)?.[1];
+  if (srgb) return { found: true, hex: srgb.toUpperCase() };
+  const schemeM = bgBlock.match(/<a:schemeClr\b[^>]*\bval="([^"]+)"[^>]*>([\s\S]*?)<\/a:schemeClr>|<a:schemeClr\b[^>]*\bval="([^"]+)"[^>]*\/>/);
+  if (schemeM) {
+    const key = schemeM[1] || schemeM[3];
+    const inner = schemeM[2] || "";
+    // If color transforms (lumMod/tint/shade) modify the scheme bg, treat effective bg as unknown (null) rather than asserting false contrast
+    if (/<a:(?:lumMod|lumOff|tint|shade|satMod|alpha)\b/.test(inner)) {
+      return { found: true, hex: null };
+    }
+    const resolved = schemeMap && key ? schemeMap[key] || null : null;
+    return { found: true, hex: resolved };
+  }
+  return { found: true, hex: null };
+}
+
+function hasFullBleedBgArtwork(xmlStr, slideW, slideH) {
+  if (!xmlStr || !/<p:pic\b|<a:blipFill\b/.test(xmlStr)) return false;
+  const slideArea = Math.max(1, slideW * slideH);
+  const boxes = extractTopLevelShapeBoxes(xmlStr);
+  for (const b of boxes) {
+    if ((b.isPic || b.hasGradOrBlipFill) && b.width * b.height >= slideArea * 0.78) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function resolveInheritedSlideBgHex(slideXml, slideNo, slideW, slideH, zipMap) {
+  const slidePart = `ppt/slides/slide${slideNo}.xml`;
+  const slideRelsXml = zipMap.get(`ppt/slides/_rels/slide${slideNo}.xml.rels`)?.toString("utf8") || "";
+  let layoutPath = "";
+  for (const rm of slideRelsXml.matchAll(/<Relationship\b[^>]*\/?>/g)) {
+    if ((getAttr(rm[0], "Type") || "").endsWith("/slideLayout")) {
+      const tgt = getAttr(rm[0], "Target");
+      if (tgt) {
+        layoutPath = resolvePosixTarget(slidePart, tgt);
+        break;
+      }
+    }
+  }
+  let masterPath = "";
+  if (layoutPath) {
+    const layoutRelsPath = path.posix.join(
+      path.posix.dirname(layoutPath),
+      "_rels",
+      `${path.posix.basename(layoutPath)}.rels`
+    );
+    const lRelsXml = zipMap.get(layoutRelsPath)?.toString("utf8") || "";
+    for (const rm of lRelsXml.matchAll(/<Relationship\b[^>]*\/?>/g)) {
+      if ((getAttr(rm[0], "Type") || "").endsWith("/slideMaster")) {
+        const tgt = getAttr(rm[0], "Target");
+        if (tgt) {
+          masterPath = resolvePosixTarget(layoutPath, tgt);
+          break;
+        }
+      }
+    }
+  }
+  const schemeMap = resolveThemeSchemeColorsFromZip(zipMap, masterPath);
+
+  const ownBg = inspectBgTagHex(slideXml, schemeMap);
+  if (ownBg.found) return ownBg.hex;
+
+  if (layoutPath) {
+    const layoutXml = zipMap.get(layoutPath)?.toString("utf8") || "";
+    if (hasFullBleedBgArtwork(layoutXml, slideW, slideH)) return null;
+    const layoutBg = inspectBgTagHex(layoutXml, schemeMap);
+    if (layoutBg.found) return layoutBg.hex;
+  }
+
+  if (masterPath) {
+    const masterXml = zipMap.get(masterPath)?.toString("utf8") || "";
+    if (hasFullBleedBgArtwork(masterXml, slideW, slideH)) return null;
+    const masterBg = inspectBgTagHex(masterXml, schemeMap);
+    if (masterBg.found) return masterBg.hex;
+  }
+
+  return "FFFFFF";
+}
+
 function buildSlideSceneModel(slideXml, slideNo, slideW, slideH, zipMap) {
   const rawItems = extractTopLevelShapeBoxes(slideXml);
 
-  // Resolve slide solid background color (default white `#FFFFFF`)
-  const bgBlock = slideXml.match(/<p:bg\b[^>]*>([\s\S]*?)<\/p:bg>/)?.[1] || "";
-  const slideBgHex =
-    bgBlock && !/<a:(?:gradFill|blipFill)\b/.test(bgBlock)
-      ? bgBlock.match(/<a:srgbClr\b[^>]*\bval="([0-9A-Fa-f]{6})"/)?.[1] || "FFFFFF"
-      : !bgBlock
-        ? "FFFFFF"
-        : null;
+  // Resolve slide background color across slide -> slideLayout -> slideMaster (including full-bleed master/layout bg artwork)
+  const slideBgHex = resolveInheritedSlideBgHex(slideXml, slideNo, slideW, slideH, zipMap);
   const slideBgRgb = slideBgHex ? parseHexRgb(slideBgHex) : null;
 
   // Map slide relationship IDs -> media targets for PNG IHDR alpha channel inspection
@@ -981,7 +1120,14 @@ function buildSlideSceneModel(slideXml, slideNo, slideW, slideH, zipMap) {
 
 function runGates2And4GeometryAndText(
   zipMap,
-  { antiSlop = "warn", checkTextOverflow = true, strictInShape = true, allowFullBgPic = false, masterMode = false } = {}
+  {
+    antiSlop = "warn",
+    checkTextOverflow = true,
+    strictInShape = true,
+    allowFullBgPic = false,
+    masterMode = false,
+    externalTplFingerprintMap = null,
+  } = {}
 ) {
   const issues = [];
   const presXml = zipMap.get("ppt/presentation.xml")?.toString("utf8") || "";
@@ -989,11 +1135,25 @@ function runGates2And4GeometryAndText(
   const slideW = szM ? emuToPx(Number.parseInt(szM[1], 10)) : 1280;
   const slideH = szM ? emuToPx(Number.parseInt(szM[2], 10)) : 720;
 
+  const embeddedTplFpMap = parseTplFingerprintsXml(zipMap.get(TPL_FINGERPRINTS_PART)?.toString("utf8") || "");
+
   for (const [partName, buf] of zipMap.entries()) {
     const sm = partName.match(/^ppt\/slides\/slide(\d+)\.xml$/);
     if (!sm) continue;
     const slideNo = Number.parseInt(sm[1], 10);
     const xml = buf.toString("utf8");
+    const liveSlideFp =
+      embeddedTplFpMap.size > 0 || (externalTplFingerprintMap && externalTplFingerprintMap.size > 0)
+        ? computeSlideGeometryFingerprint(xml)
+        : "";
+    const embeddedRec = embeddedTplFpMap.get(slideNo);
+    const externalRec = liveSlideFp && externalTplFingerprintMap ? externalTplFingerprintMap.get(liveSlideFp) : null;
+    const tplCloneRec =
+      liveSlideFp && embeddedRec && embeddedRec.fp === liveSlideFp
+        ? embeddedRec
+        : externalRec || null;
+    const isVerifiedTplClone = Boolean(tplCloneRec);
+
     const { items } = buildSlideSceneModel(xml, slideNo, slideW, slideH, zipMap);
 
     // 1) Image Aspect Distortion, Out-of-bounds, Fake Bullets, Space-Padding, Overflow, Inscribed Width, Contrast & Anti-Slop
@@ -1028,11 +1188,19 @@ function runGates2And4GeometryAndText(
       const hasMeaningfulContent = Boolean(it.plainText) || it.isTable || it.isChart;
       if (hasMeaningfulContent && it.width > 4 && it.height > 4) {
         const tol = 12; // 12px tolerance for edge-hugging labels/page numbers
+        const box = it.aabb || {
+          left: it.left,
+          top: it.top,
+          right: it.left + it.width,
+          bottom: it.top + it.height,
+          width: it.width,
+          height: it.height,
+        };
         if (
-          it.left < -tol ||
-          it.top < -tol ||
-          it.left + it.width > slideW + tol ||
-          it.top + it.height > slideH + tol
+          box.left < -tol ||
+          box.top < -tol ||
+          box.right > slideW + tol ||
+          box.bottom > slideH + tol
         ) {
           issues.push({
             gate: "layout_geometry",
@@ -1040,8 +1208,14 @@ function runGates2And4GeometryAndText(
             code: "element_out_of_bounds",
             slide: slideNo,
             element: it.name,
-            bounds: { left: Math.round(it.left), top: Math.round(it.top), width: Math.round(it.width), height: Math.round(it.height) },
-            message: `Slide ${slideNo} element "${it.name}" (${Math.round(it.left)},${Math.round(it.top)} ${Math.round(it.width)}x${Math.round(it.height)}) overflows slide canvas ${Math.round(slideW)}x${Math.round(slideH)}`,
+            bounds: {
+              left: Math.round(box.left),
+              top: Math.round(box.top),
+              width: Math.round(box.width),
+              height: Math.round(box.height),
+              rotation: it.rotation || 0,
+            },
+            message: `Slide ${slideNo} element "${it.name}" (AABB ${Math.round(box.left)},${Math.round(box.top)} ${Math.round(box.width)}x${Math.round(box.height)}${it.rotation ? ` rot=${it.rotation}°` : ""}) overflows slide canvas ${Math.round(slideW)}x${Math.round(slideH)}`,
           });
         }
       }
@@ -1127,31 +1301,47 @@ function runGates2And4GeometryAndText(
           const pm0 = nonEmptyMetrics[0];
           const fontPx = pm0.maxPt / 0.75;
           const lineW = pm0.lineW;
-          const ratio = lineW / effW;
+          // Small circle/ellipse micro-badges (<=2 chars, e.g. "+", "VS", "01", "S级") sit along the full diameter,
+          // NOT squeezed into the 0.707x corner-inscribed square meant for multi-line wrapped paragraphs.
+          const isShortEllipseBadge = it.prst === "ellipse" && [...pm0.cleanText].length <= 2;
+          const effWCheck = isShortEllipseBadge
+            ? Math.max(effW, inlineDim * 0.92 - it.insets.l - it.insets.r)
+            : effW;
+          const effHCheck = isShortEllipseBadge
+            ? Math.max(inscribedH, blockDim * 0.92 - it.insets.t - it.insets.b)
+            : inscribedH;
+          const ratio = lineW / Math.max(12, effWCheck);
           const hasMultiCharLatin0 = /[A-Za-z]{2,}/.test(pm0.cleanText);
           const wrappedLines = it.noWrap
             ? 1
             : hasMultiCharLatin0
-              ? measureLatinWordWrap(pm0.cleanText, fontPx, effW).lines
-              : Math.max(1, Math.ceil(lineW / effW));
+              ? measureLatinWordWrap(pm0.cleanText, fontPx, effWCheck).lines
+              : Math.max(1, Math.ceil(lineW / Math.max(12, effWCheck)));
           const estHInscribed = wrappedLines * fontPx * pm0.p.lineMult;
 
-          if (
-            (it.noWrap && ratio > 1.38) ||
-            (it.prst === "diamond" && (ratio > 1.25 || estHInscribed > inscribedH * 1.15)) ||
-            (isNarrowGeom && estHInscribed > inscribedH * 1.25)
-          ) {
+          const horizFail = (it.noWrap && ratio > 1.38) || (it.prst === "diamond" && ratio > 1.25);
+          const vertFail =
+            (it.prst === "diamond" && estHInscribed > effHCheck * 1.15) ||
+            (isNarrowGeom &&
+              estHInscribed > effHCheck * 1.25 &&
+              !(it.prst === "roundRect" && wrappedLines === 1 && fontPx <= blockDim * 0.95));
+          if (horizFail || vertFail) {
+            const detailMsg =
+              !horizFail && vertFail
+                ? `text height (~${Math.round(estHInscribed)}px) overflows inscribed height (${Math.round(effHCheck)}px)`
+                : `text width (~${Math.round(lineW)}px) overflows inscribed width (${Math.round(effWCheck)}px)`;
             issues.push({
               gate: "text_overflow",
               severity: "fail",
               code: "inscribed_width_overflow",
               slide: slideNo,
               element: it.name,
-              message: `Slide ${slideNo} "${it.name}" (${it.prst}, ${Math.round(it.width)}x${Math.round(it.height)}px) text overflows inscribed area (~${Math.round(lineW)}px vs ${Math.round(effW)}px): "${pm0.cleanText.slice(0, 24)}"`,
+              bounds: { left: Math.round(it.left), top: Math.round(it.top), width: Math.round(it.width), height: Math.round(it.height) },
+              message: `Slide ${slideNo} "${it.name}" (${it.prst}, ${Math.round(it.left)},${Math.round(it.top)} ${Math.round(it.width)}x${Math.round(it.height)}px) ${detailMsg}: "${pm0.cleanText.slice(0, 24)}"`,
             });
           } else if (
             (it.noWrap && ratio > 1.15) ||
-            (isNarrowGeom && ratio > 1.12) ||
+            (isNarrowGeom && !isShortEllipseBadge && ratio > 1.12) ||
             (it.hasVisibleFillOrBorder && blockDim <= fontPx * 2.1 && ratio > 1.15)
           ) {
             issues.push({
@@ -1160,7 +1350,7 @@ function runGates2And4GeometryAndText(
               code: "inscribed_width_overflow",
               slide: slideNo,
               element: it.name,
-              message: `Slide ${slideNo} "${it.name}" (${it.prst}) label width (~${Math.round(lineW)}px) is tight for inscribed box (${Math.round(effW)}px) — risk of orphan wrap across fonts`,
+              message: `Slide ${slideNo} "${it.name}" (${it.prst}) label width (~${Math.round(lineW)}px) is tight for inscribed box (${Math.round(effWCheck)}px) — risk of orphan wrap across fonts`,
             });
           }
         } else if (nonEmptyMetrics.length > 1 && (it.prst === "diamond" || it.prst === "triangle")) {
@@ -1297,7 +1487,7 @@ function runGates2And4GeometryAndText(
               element: it.name,
               message: `Slide ${slideNo} "${it.name}" uses unreadable ${minRunPt}pt body text ("${it.plainText.slice(0, 24)}") — body text must be >=9pt (recommended >=12pt)`,
             });
-          } else if (minRunPt < 12) {
+          } else if (minRunPt < 12 && !(minRunPt >= 10 && it.plainText.length <= 14)) {
             issues.push({
               gate: "layout_geometry",
               severity: "warn",
@@ -1329,8 +1519,9 @@ function runGates2And4GeometryAndText(
           const fontPx = pm.maxPt / 0.75;
           const charCount = Math.max(1, [...pm.cleanText].length);
           const hasMultiCharLatin = /[A-Za-z]{2,}/.test(pm.cleanText);
+          const latinWrap = hasMultiCharLatin ? measureLatinWordWrap(pm.cleanText, fontPx, wrapW) : null;
           const lines = hasMultiCharLatin
-            ? measureLatinWordWrap(pm.cleanText, fontPx, wrapW).lines
+            ? latinWrap.lines
             : Math.min(charCount, Math.max(1, Math.ceil(pm.lineW / wrapW)));
           if (pm.cleanText.length > 0) {
             if (seenNonEmpty > 0) estH += pm.p.spcBefPx || 0;
@@ -1344,6 +1535,7 @@ function runGates2And4GeometryAndText(
           const cjkCount = (cleanNoSpace.match(/[\u4e00-\u9fff]/g) || []).length;
           if (!masterMode && lines >= 2 && cleanNoSpace.length >= 3) {
             const remainderPx = pm.lineW - (lines - 1) * innerW;
+            const lastLinePx = hasMultiCharLatin ? latinWrap.lastLineW : pm.lineW - (lines - 1) * wrapW;
             if (
               !narrowOrphanFlagged &&
               isNarrowGeom &&
@@ -1362,6 +1554,25 @@ function runGates2And4GeometryAndText(
                 slide: slideNo,
                 element: it.name,
                 message: `Slide ${slideNo} "${it.name}" (${it.prst}) breaks short CJK phrase "${pm.cleanText}" into a 1-char orphan wrap inside inscribed width (${Math.round(innerW)}px) — shorten to 2–3 chars, lower fontSize, or widen shape`,
+              });
+            } else if (
+              !widowFlagged &&
+              !isVerifiedTplClone &&
+              pm.maxPt >= 20 &&
+              innerW >= fontPx * 2.2 &&
+              lastLinePx > fontPx * 0.35 &&
+              lastLinePx <= fontPx * 1.15 &&
+              /[\u4e00-\u9fff%％万亿+＋倍]$/.test(cleanNoSpace)
+            ) {
+              widowFlagged = true;
+              issues.push({
+                gate: "text_overflow",
+                severity: "fail",
+                code: "headline_orphan_wrap",
+                slide: slideNo,
+                element: it.name,
+                bounds: { left: Math.round(it.left), top: Math.round(it.top), width: Math.round(it.width), height: Math.round(it.height) },
+                message: `Slide ${slideNo} "${it.name}" (${Math.round(pm.maxPt)}pt at ${Math.round(it.left)},${Math.round(it.top)} ${Math.round(it.width)}x${Math.round(it.height)}) wraps trailing single char/unit onto a new line ("...${pm.cleanText.slice(-8)}") — widen box, reduce fontSize slightly, or tighten copy`,
               });
             } else if (
               !widowFlagged &&
@@ -1395,7 +1606,8 @@ function runGates2And4GeometryAndText(
             code: "vertical_text_overflow",
             slide: slideNo,
             element: it.name,
-            message: `Slide ${slideNo} "${it.name}" text height (~${Math.round(estH)}px) overflows box height (${Math.round(innerH)}px): "${it.plainText.slice(0, 36)}..."`,
+            bounds: { left: Math.round(it.left), top: Math.round(it.top), width: Math.round(it.width), height: Math.round(it.height) },
+            message: `Slide ${slideNo} "${it.name}" at (${Math.round(it.left)},${Math.round(it.top)} ${Math.round(it.width)}x${Math.round(it.height)}) text height (~${Math.round(estH)}px) overflows box height (${Math.round(innerH)}px): "${it.plainText.slice(0, 36)}..."`,
           });
         }
       }
@@ -1406,6 +1618,15 @@ function runGates2And4GeometryAndText(
           rule.re.lastIndex = 0;
           const hit = rule.re.exec(it.plainText);
           if (hit) {
+            // Exempt concise single-line Chinese title/nav/pill middot separators (`趋势 · 人群 · 打法`, <=28 chars, no `•`)
+            if (
+              rule.id === "slop_bullet_chain" &&
+              !hit[0].includes("•") &&
+              !it.plainText.includes("\n") &&
+              it.plainText.trim().length <= 28
+            ) {
+              continue;
+            }
             issues.push({
               gate: "anti_slop",
               severity: antiSlop === "fail" ? "fail" : "warn",
@@ -1420,49 +1641,54 @@ function runGates2And4GeometryAndText(
     }
 
     // 2) Nested-Textbox-Inside-Colored-Shape Detector (uses unified scene zIndex & isStrokeOnlyCustomPath)
-    const emptyPaintedShapes = items.filter((x) => {
-      if (x.tag !== "p:sp" || x.plainText || !x.hasVisibleFillOrBorder || x.width < 24 || x.height < 16) return false;
-      const isHollowDecorFrame = !x.hasSolidFill && !x.hasGradOrBlipFill && (x.width >= 300 || x.height >= 180);
-      const isLargeZonePanel = x.width * x.height >= slideW * slideH * 0.26;
-      return !x.isStrokeOnlyCustomPath && !isHollowDecorFrame && !isLargeZonePanel;
-    });
-    const transparentTextShapes = items.filter(
-      (x) => x.tag === "p:sp" && x.plainText.length >= 1 && (x.isTextbox || !x.hasVisibleFillOrBorder) && x.width >= 16 && x.height >= 12
-    );
-    for (const bg of emptyPaintedShapes) {
-      const bgArea = Math.max(1, bg.aabb.width * bg.aabb.height);
-      const containedCandidates = [];
-      for (const tb of transparentTextShapes) {
-        if (bg.zIndex > tb.zIndex) continue; // Only flag painted container drawn BEHIND textbox
-        const tbArea = Math.max(1, tb.aabb.width * tb.aabb.height);
-        const { ix, iy, area: interArea } = aabbIntersectionArea(bg.aabb, tb.aabb);
-        if (ix <= 4 || iy <= 4) continue;
-        const tbContainedRatio = interArea / tbArea;
-        if (tbContainedRatio >= 0.7) {
-          containedCandidates.push({ tb, tbArea, tbContainedRatio });
+    // Exempt slides whose untouched geometry matches a cryptographically fingerprinted external `.pptx` template clone.
+    if (!isVerifiedTplClone) {
+      const emptyPaintedShapes = items.filter((x) => {
+        if (x.tag !== "p:sp" || x.plainText || !x.hasVisibleFillOrBorder || x.width < 24 || x.height < 16) return false;
+        const isHollowDecorFrame = !x.hasSolidFill && !x.hasGradOrBlipFill && (x.width >= 300 || x.height >= 180);
+        const isHollowRingGeom = x.prst === "donut" || x.prst === "blockArc" || x.prst === "arc";
+        const isLargeZonePanel = x.width * x.height >= slideW * slideH * 0.26;
+        return !x.isStrokeOnlyCustomPath && !isHollowDecorFrame && !isHollowRingGeom && !isLargeZonePanel;
+      });
+      const transparentTextShapes = items.filter(
+        (x) => x.tag === "p:sp" && x.plainText.length >= 1 && (x.isTextbox || !x.hasVisibleFillOrBorder) && x.width >= 16 && x.height >= 12
+      );
+      for (const bg of emptyPaintedShapes) {
+        const bgArea = Math.max(1, bg.aabb.width * bg.aabb.height);
+        const containedCandidates = [];
+        for (const tb of transparentTextShapes) {
+          if (bg.zIndex > tb.zIndex) continue; // Only flag painted container drawn BEHIND textbox
+          const tbArea = Math.max(1, tb.aabb.width * tb.aabb.height);
+          const { ix, iy, area: interArea } = aabbIntersectionArea(bg.aabb, tb.aabb);
+          if (ix <= 4 || iy <= 4) continue;
+          const tbContainedRatio = interArea / tbArea;
+          if (tbContainedRatio >= 0.7) {
+            containedCandidates.push({ tb, tbArea, tbContainedRatio });
+          }
         }
-      }
-      // Exempt genuine multi-textbox design cards (>=2 independent transparent textboxes inside one painted card,
-      // e.g. giant KPI number + small caption, which physically cannot merge into a single `<p:sp>`).
-      if (containedCandidates.length !== 1) continue;
-      const { tb, tbArea } = containedCandidates[0];
-      const areaRatio = Math.max(bgArea, tbArea) / Math.min(bgArea, tbArea);
-      // Only flag when the textbox is actually nested inside a container large enough to host it (exempts shorter editorial highlighter strips behind giant display titles)
-      const containerCanHoldText = bg.aabb.height >= tb.aabb.height * 0.78 && bg.aabb.width >= tb.aabb.width * 0.78;
-      if (areaRatio <= 2.4 && containerCanHoldText) {
-        issues.push({
-          gate: "layout_geometry",
-          severity: strictInShape ? "fail" : "warn",
-          code: "nested_textbox_in_shape",
-          slide: slideNo,
-          elements: [bg.name, tb.name],
-          message: `Slide ${slideNo} overlays textbox "${tb.name}" ("${tb.plainText.slice(0, 18)}") on empty colored shape "${bg.name}" — put fill + text on a single <p:sp> instead`,
-        });
+        // Exempt genuine multi-textbox design cards (>=2 independent transparent textboxes inside one painted card,
+        // e.g. giant KPI number + small caption, which physically cannot merge into a single `<p:sp>`).
+        if (containedCandidates.length !== 1) continue;
+        const { tb, tbArea } = containedCandidates[0];
+        const areaRatio = Math.max(bgArea, tbArea) / Math.min(bgArea, tbArea);
+        // Only flag when the textbox is actually nested inside a container large enough to host it (exempts shorter editorial highlighter strips behind giant display titles)
+        const containerCanHoldText = bg.aabb.height >= tb.aabb.height * 0.78 && bg.aabb.width >= tb.aabb.width * 0.78;
+        if (areaRatio <= 2.4 && containerCanHoldText) {
+          issues.push({
+            gate: "layout_geometry",
+            severity: strictInShape ? "fail" : "warn",
+            code: "nested_textbox_in_shape",
+            slide: slideNo,
+            elements: [bg.name, tb.name],
+            message: `Slide ${slideNo} overlays textbox "${tb.name}" ("${tb.plainText.slice(0, 18)}") on empty colored shape "${bg.name}" — put fill + text on a single <p:sp> instead`,
+          });
+        }
       }
     }
 
     // 3) Full-bleed & multi-tile sliced bitmap imposter check (严禁整页贴图或切块拼图冒充可编辑重绘；允许“全出血氛围底图 + 真实可编辑标题”与多图画册/笔记墙)
-    if (!allowFullBgPic) {
+    // Pure-graphic slides cloned untouched from an external `.pptx` template (where the original template itself had no editable text, e.g. official THANKS back cover) are exempted via cryptographic geometry fingerprint.
+    if (!allowFullBgPic && !(isVerifiedTplClone && !tplCloneRec.hadEditableText)) {
       const slideArea = slideW * slideH;
       const allPics = items.filter((x) => x.isPic && x.width > 8 && x.height > 8);
       const fullPics = allPics.filter((x) => x.width * x.height >= slideArea * 0.88);
@@ -1662,7 +1888,11 @@ function runGates2And4GeometryAndText(
                 slide: slideNo,
                 elements: [tb.name, pic.name],
                 overlapPct: Math.round(Math.max(picCovRatio, inkCovRatio) * 100),
-                message: `Slide ${slideNo} text "${tb.name}" ("${tb.plainText.slice(0, 22)}") collides with image "${pic.name}" — shorten/narrow text, move image, or increase gap`,
+                bounds: [
+                  { element: tb.name, left: Math.round(tb.left), top: Math.round(tb.top), width: Math.round(tb.width), height: Math.round(tb.height) },
+                  { element: pic.name, left: Math.round(pic.left), top: Math.round(pic.top), width: Math.round(pic.width), height: Math.round(pic.height) },
+                ],
+                message: `Slide ${slideNo} text "${tb.name}" (${Math.round(tb.left)},${Math.round(tb.top)} ${Math.round(tb.width)}x${Math.round(tb.height)}, "${tb.plainText.slice(0, 22)}") collides with image "${pic.name}" (${Math.round(pic.left)},${Math.round(pic.top)} ${Math.round(pic.width)}x${Math.round(pic.height)}) — shorten/narrow text, move image, or increase gap`,
               });
               break;
             }
@@ -1733,7 +1963,11 @@ function runGates2And4GeometryAndText(
             code: "text_box_collision",
             slide: slideNo,
             elements: [a.name, b.name],
-            message: `Slide ${slideNo} text elements "${a.name}" and "${b.name}" collide (${Math.round((interArea / minArea) * 100)}% overlap)`,
+            bounds: [
+              { element: a.name, left: Math.round(a.left), top: Math.round(a.top), width: Math.round(a.width), height: Math.round(a.height) },
+              { element: b.name, left: Math.round(b.left), top: Math.round(b.top), width: Math.round(b.width), height: Math.round(b.height) },
+            ],
+            message: `Slide ${slideNo} text elements "${a.name}" (${Math.round(a.left)},${Math.round(a.top)} ${Math.round(a.width)}x${Math.round(a.height)}) and "${b.name}" (${Math.round(b.left)},${Math.round(b.top)} ${Math.round(b.width)}x${Math.round(b.height)}) collide (${Math.round((interArea / minArea) * 100)}% overlap)`,
           });
         }
       }
@@ -2099,6 +2333,47 @@ function runGate5DataEvidence(zipMap) {
   return issues;
 }
 
+const WARN_CODE_PRIORITY = Object.freeze({
+  widow_orphan_line: 100,
+  inscribed_width_overflow: 95,
+  low_contrast_text: 90,
+  nested_textbox_in_shape: 85,
+  space_padding_alignment: 80,
+  fake_typed_bullet: 75,
+  client_placeholder_leak: 72,
+  slop_not_x_but_y_zh: 65,
+  slop_not_x_but_y_en: 65,
+  slop_jargon_funeng: 60,
+  slop_jargon_en: 60,
+  slop_emdash_abuse: 55,
+  slop_bullet_chain: 55,
+  missing_system_font: 40,
+  tiny_body_font_size: 10,
+});
+
+/**
+ * Prioritizes warnings by risk severity (layout/overflow/contrast/widow first, `tiny_body_font_size` last)
+ * and computes exact per-code totals (`warnByCode`) so high-risk issues are never truncated out of sight.
+ */
+export function summarizePrioritizedWarnings(issues = [], limit = 12) {
+  const warns = (Array.isArray(issues) ? issues : []).filter((i) => i && i.severity === "warn");
+  const warnByCode = {};
+  for (const w of warns) {
+    const code = w.code || "unknown";
+    warnByCode[code] = (warnByCode[code] || 0) + 1;
+  }
+  const sorted = [...warns].sort((a, b) => {
+    const pa = WARN_CODE_PRIORITY[a.code] ?? 50;
+    const pb = WARN_CODE_PRIORITY[b.code] ?? 50;
+    if (pb !== pa) return pb - pa;
+    return (a.slide || 0) - (b.slide || 0);
+  });
+  return {
+    warnByCode,
+    warnings: sorted.slice(0, Math.max(0, limit)),
+  };
+}
+
 /**
  * Runs all 5 validation gates on a `.pptx` Buffer or file path without publishing.
  */
@@ -2107,6 +2382,31 @@ export async function validateDeckBuffer(pptxBuffer, options = {}) {
   const sha256 = createHash("sha256").update(buf).digest("hex");
   const zipMap = readZipBuffer(buf);
 
+  let externalTplFingerprintMap = null;
+  if (options.tplPptxPath && existsSync(path.resolve(options.tplPptxPath))) {
+    try {
+      const tplBuf = await fs.readFile(path.resolve(options.tplPptxPath));
+      const tplZip = readZipBuffer(tplBuf);
+      externalTplFingerprintMap = new Map();
+      for (const [k, v] of tplZip.entries()) {
+        const sm = k.match(/^ppt\/slides\/slide(\d+)\.xml$/);
+        if (!sm) continue;
+        const sx = v.toString("utf8");
+        const fp = computeSlideGeometryFingerprint(sx);
+        if (fp) {
+          const plain = sx.replace(/<[^>]+>/g, "").replace(/\s+/g, "");
+          externalTplFingerprintMap.set(fp, {
+            slide: Number.parseInt(sm[1], 10),
+            fp,
+            hadEditableText: plain.length >= 7,
+          });
+        }
+      }
+    } catch {
+      externalTplFingerprintMap = null;
+    }
+  }
+
   const gate1 = runGate1PackageIntegrity(zipMap);
   const gate2And4 = runGates2And4GeometryAndText(zipMap, {
     antiSlop: options.antiSlop ?? "warn",
@@ -2114,6 +2414,7 @@ export async function validateDeckBuffer(pptxBuffer, options = {}) {
     strictInShape: options.strictInShape !== false,
     allowFullBgPic: Boolean(options.allowFullBgPic),
     masterMode: Boolean(options.masterMode),
+    externalTplFingerprintMap,
   });
   const gate3 = runGate3FontAvailability(zipMap, options.fontPolicy ?? "warn");
   const gate5 = runGate5DataEvidence(zipMap);
@@ -2233,6 +2534,7 @@ export async function finalizeDeck({
   allowFullBgPic = false,
   masterMode = false,
   preserveHistory = true,
+  tplPptxPath = null,
 }) {
   if (!outputPath) {
     throw new Error("finalizeDeck requires `outputPath`");
@@ -2263,6 +2565,7 @@ export async function finalizeDeck({
     strictInShape,
     allowFullBgPic,
     masterMode,
+    tplPptxPath,
   });
   const shortHash = report.sha256.slice(0, 8);
   const stem = path.basename(absOut, path.extname(absOut));

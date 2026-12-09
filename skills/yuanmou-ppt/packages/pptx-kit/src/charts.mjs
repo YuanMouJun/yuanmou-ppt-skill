@@ -252,7 +252,7 @@ export class ChartElement {
       name: s.name || (initialLocale === "en-US" ? `Series ${idx + 1}` : `系列 ${idx + 1}`),
       values: Array.isArray(s.values) ? [...s.values] : [],
       fill: s.fill || s.color || DEFAULT_SERIES_PALETTE[idx % DEFAULT_SERIES_PALETTE.length],
-      pointFills: Array.isArray(s.pointFills) ? s.pointFills : null,
+      pointFills: Array.isArray(s.pointFills) ? s.pointFills : Array.isArray(s.fills) ? s.fills : null,
       lineWidth: s.lineWidth ?? 2.5,
     }));
 
@@ -362,10 +362,12 @@ export class ChartElement {
         spPrXml = `<c:spPr>${renderFillXml(s.fill)}<a:ln w="0"><a:noFill/></a:ln></c:spPr>`;
       }
 
-      // Per-slice colors for pie/doughnut or custom `pointFills`
+      // Per-slice colors for pie/doughnut or custom `pointFills` / `fills` alias
       let dPtXml = "";
       const sliceColors =
-        s.pointFills || (isPieLike ? cats.map((_, i) => DEFAULT_SERIES_PALETTE[i % DEFAULT_SERIES_PALETTE.length]) : null);
+        s.pointFills ||
+        s.fills ||
+        (isPieLike ? cats.map((_, i) => DEFAULT_SERIES_PALETTE[i % DEFAULT_SERIES_PALETTE.length]) : null);
       if (sliceColors) {
         dPtXml = sliceColors
           .slice(0, nCats)
@@ -552,9 +554,24 @@ export class ChartElement {
         ? `<c:numFmt formatCode="${escapeXmlAttr(this.yAxis.numberFormatCode)}" sourceLinked="0"/>`
         : `<c:numFmt formatCode="General" sourceLinked="1"/>`;
 
+      const isZeroBaselineBar =
+        this.chartType === "bar" ||
+        this.chartType === "horizontalBar" ||
+        this.chartType === "barStacked" ||
+        this.chartType === "horizontalBarStacked";
+      const allSeriesValues = resolvedSeries.flatMap((s) =>
+        (s.values || []).map((v) => Number(v)).filter((v) => Number.isFinite(v))
+      );
+      const allNonNegative = allSeriesValues.length > 0 && allSeriesValues.every((v) => v >= 0);
+      const effectiveMin =
+        typeof this.yAxis.min === "number"
+          ? this.yAxis.min
+          : this.yAxis.min === undefined && isZeroBaselineBar && allNonNegative
+            ? 0
+            : undefined;
       const valScalingBounds =
         (typeof this.yAxis.max === "number" ? `<c:max val="${this.yAxis.max}"/>` : "") +
-        (typeof this.yAxis.min === "number" ? `<c:min val="${this.yAxis.min}"/>` : "");
+        (typeof effectiveMin === "number" ? `<c:min val="${effectiveMin}"/>` : "");
       const majorUnitXml =
         typeof this.yAxis.majorUnit === "number"
           ? `<c:majorUnit val="${this.yAxis.majorUnit}"/>`

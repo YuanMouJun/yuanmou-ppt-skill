@@ -122,6 +122,106 @@ function extractInnerSpTreeContent(containerXml, openTagPrefix) {
   return { header: openMatch[0], body: inner, footer: closeSuffix };
 }
 
+export const TPL_FINGERPRINTS_PART = "ppt/yuanmou_tpl_fingerprints.xml";
+
+export function isExternalTemplateZip(zipMap) {
+  if (!zipMap || typeof zipMap.get !== "function") return false;
+  const appXml = zipMap.get("docProps/app.xml")?.toString("utf8") || "";
+  if (/@yuanmou\/pptx-kit/i.test(appXml)) return false;
+  const coreXml = zipMap.get("docProps/core.xml")?.toString("utf8") || "";
+  if (/@yuanmou\/pptx-kit/i.test(coreXml)) return false;
+  const themeXml = zipMap.get("ppt/theme/theme1.xml")?.toString("utf8") || "";
+  if (/name="Yuanmou Clean Theme"/i.test(themeXml)) return false;
+  return true;
+}
+
+function summarizeGeometryTree(treeBodyXml, depth = 0) {
+  const blocks = findTopLevelTagBlocks(treeBodyXml, ["p:sp", "p:pic", "p:graphicFrame", "p:cxnSp", "p:grpSp"]);
+  const sigs = [];
+  const roundPt = (emuStr) => Math.round((Number.parseInt(emuStr || "0", 10) || 0) / 12700);
+  for (const blk of blocks) {
+    const xfrmMatch = blk.xml.match(/<(?:a|p):xfrm\b([^>]*)>([\s\S]*?)<\/(?:a|p):xfrm>/);
+    let xfrmSig = null;
+    if (xfrmMatch) {
+      const xfrmAttrs = xfrmMatch[1] || "";
+      const xfrmInner = xfrmMatch[2] || "";
+      const offTag = xfrmInner.match(/<a:off\b[^>]*\/?>/)?.[0] || "";
+      const extTag = xfrmInner.match(/<a:ext\b[^>]*\/?>/)?.[0] || "";
+      xfrmSig = [
+        roundPt(getAttr(offTag, "x")),
+        roundPt(getAttr(offTag, "y")),
+        roundPt(getAttr(extTag, "cx")),
+        roundPt(getAttr(extTag, "cy")),
+        Math.round((Number.parseInt(getAttr(xfrmAttrs, "rot") || "0", 10) || 0) / 60000),
+        getAttr(xfrmAttrs, "flipH") === "1" ? 1 : 0,
+        getAttr(xfrmAttrs, "flipV") === "1" ? 1 : 0,
+      ];
+    }
+    const prstTag = blk.xml.match(/<a:prstGeom\b[^>]*>/)?.[0] || "";
+    const prst = prstTag ? getAttr(prstTag, "prst") || "" : /<a:custGeom\b/.test(blk.xml) ? "cust" : "";
+    const spPr = blk.xml.match(/<p:spPr\b[^>]*>([\s\S]*?)<\/p:spPr>/)?.[1] || "";
+    const hasFill = /<a:(?:solidFill|gradFill|blipFill|pattFill)\b/.test(spPr) ? 1 : 0;
+    const hasTx = /<p:txBody\b/.test(blk.xml) ? 1 : 0;
+    if (blk.tagName === "p:grpSp" && depth < 3) {
+      const inner = extractInnerSpTreeContent(blk.xml, "p:grpSp").body;
+      sigs.push([blk.tagName, xfrmSig, summarizeGeometryTree(inner, depth + 1)]);
+    } else {
+      sigs.push([blk.tagName, xfrmSig, prst, hasFill, hasTx]);
+    }
+  }
+  return sigs;
+}
+
+/**
+ * Cryptographic read-only geometry fingerprint for a slide (`computeSlideGeometryFingerprint`).
+ * Captures structural tags, rounded coordinates/rotations, geometry presets, fill flags, and txBody presence,
+ * intentionally excluding `<a:t>` text content and shape id/name so pure in-place `.text.set()` preserves
+ * the fingerprint while any shape addition/move/resize/deletion immediately invalidates it.
+ */
+export function computeSlideGeometryFingerprint(slideXml) {
+  const spTrees = findTopLevelTagBlocks(String(slideXml || ""), ["p:spTree"]);
+  if (spTrees.length === 0) return "";
+  const { body } = extractInnerSpTreeContent(spTrees[0].xml, "p:spTree");
+  const sig = summarizeGeometryTree(body, 0);
+  return createHash("sha256").update(JSON.stringify(sig)).digest("hex").slice(0, 24);
+}
+
+function slideHasEditableTextChars(slideXml) {
+  const plain = extractPlainTextFromXml(String(slideXml || "")).replace(/\s+/g, "");
+  return plain.length >= 7;
+}
+
+export function parseTplFingerprintsXml(xmlStr) {
+  const map = new Map();
+  if (!xmlStr) return map;
+  for (const m of String(xmlStr).matchAll(/<slide\b([^>]*)\/>/g)) {
+    const attrs = m[1] || "";
+    const no = Number.parseInt(getAttr(`<s${attrs}>`, "no") || "0", 10);
+    const fp = getAttr(`<s${attrs}>`, "fp") || "";
+    const hadEditableText = getAttr(`<s${attrs}>`, "hadEditableText") === "1";
+    const from = getAttr(`<s${attrs}>`, "from") || "";
+    const srcSlide = Number.parseInt(getAttr(`<s${attrs}>`, "srcSlide") || "0", 10) || 0;
+    if (no >= 1 && /^[0-9a-f]{16,64}$/i.test(fp)) {
+      map.set(no, { slide: no, fp, hadEditableText, from, srcSlide });
+    }
+  }
+  return map;
+}
+
+export function serializeTplFingerprintsXml(entries) {
+  const rows = entries
+    .filter((e) => e && e.slide >= 1 && e.fp)
+    .sort((a, b) => a.slide - b.slide)
+    .map(
+      (e) =>
+        `<slide no="${e.slide}" fp="${escapeXmlAttr(e.fp)}" hadEditableText="${e.hadEditableText ? "1" : "0"}"${
+          e.from ? ` from="${escapeXmlAttr(e.from)}"` : ""
+        }${e.srcSlide ? ` srcSlide="${e.srcSlide}"` : ""}/>`
+    )
+    .join("");
+  return `${XML_HEADER}<ymTplFingerprints version="1">${rows}</ymTplFingerprints>`;
+}
+
 function parseXfrmEmu(blockXml) {
   const xfrmMatch = blockXml.match(/<(?:a|p):xfrm\b[^>]*>([\s\S]*?)<\/(?:a|p):xfrm>/);
   if (!xfrmMatch) return null;
@@ -1061,6 +1161,34 @@ export class ImportedPresentation {
       })
       .filter(Boolean);
 
+    // Snapshot untouched-geometry template fingerprints when loading an external corporate `.pptx` template
+    // (or inherit already-verified fingerprints stored inside `ppt/yuanmou_tpl_fingerprints.xml`).
+    this._isExternalTemplate = isExternalTemplateZip(this._files);
+    this._initialTplFingerprints = new Map();
+    const existingFpXml = this._readText(TPL_FINGERPRINTS_PART);
+    if (existingFpXml) {
+      const parsed = parseTplFingerprintsXml(existingFpXml);
+      for (const sl of this._slides) {
+        const rec = parsed.get(sl.slideNumber);
+        if (rec && rec.fp === computeSlideGeometryFingerprint(sl._xml)) {
+          this._initialTplFingerprints.set(sl.slideNumber, rec);
+        }
+      }
+    } else if (this._isExternalTemplate) {
+      for (const sl of this._slides) {
+        const fp = computeSlideGeometryFingerprint(sl._xml);
+        if (fp) {
+          this._initialTplFingerprints.set(sl.slideNumber, {
+            slide: sl.slideNumber,
+            fp,
+            hadEditableText: slideHasEditableTextChars(sl._xml),
+            from: "tpl",
+            srcSlide: sl.slideNumber,
+          });
+        }
+      }
+    }
+
     const self = this;
     this.slides = {
       get items() {
@@ -1243,6 +1371,9 @@ export class ImportedPresentation {
 
   _gcUnreferencedPackageParts() {
     const reachable = new Set(["[Content_Types].xml", "_rels/.rels"]);
+    if (this._files.has(TPL_FINGERPRINTS_PART)) {
+      reachable.add(TPL_FINGERPRINTS_PART);
+    }
     const queue = [""];
     const relsPathFor = (part) =>
       part === ""
@@ -1583,6 +1714,23 @@ export class ImportedPresentation {
     for (const sl of this._slides) {
       sl._flushToPackage();
     }
+    if (this._initialTplFingerprints && this._initialTplFingerprints.size > 0) {
+      const stillValid = [];
+      for (const sl of this._slides) {
+        const rec = this._initialTplFingerprints.get(sl.slideNumber);
+        if (!rec) continue;
+        const liveFp = computeSlideGeometryFingerprint(this._readText(sl.partPath));
+        if (liveFp && liveFp === rec.fp) {
+          stillValid.push({ ...rec, slide: sl.slideNumber });
+        }
+      }
+      if (stillValid.length > 0) {
+        this._writeText(TPL_FINGERPRINTS_PART, serializeTplFingerprintsXml(stillValid));
+        this._ensureContentTypeDefault("xml", "application/xml");
+      } else {
+        this._files.delete(TPL_FINGERPRINTS_PART);
+      }
+    }
     this._gcUnreferencedPackageParts();
     const orderedEntries = [];
     if (this._files.has("[Content_Types].xml")) {
@@ -1621,8 +1769,16 @@ const ALLOWED_PLAN_ACTIONS = new Set([
 
 /**
  * 武器 08: Full template deck inspection (fonts, media, slide dimensions, element anchors).
+ * Accepts either `inspectTemplateDeck({ pptxPath, outDir })` or `inspectTemplateDeck("path/to/deck.pptx", { outDir })`.
  */
-export async function inspectTemplateDeck({ pptxPath, outDir }) {
+export async function inspectTemplateDeck(arg, extraOpts = {}) {
+  const { pptxPath, outDir } =
+    typeof arg === "string"
+      ? { pptxPath: arg, outDir: extraOpts?.outDir }
+      : { pptxPath: arg?.pptxPath || arg?.path, outDir: arg?.outDir };
+  if (!pptxPath) {
+    throw new Error("inspectTemplateDeck requires a `pptxPath` string or `{ pptxPath, outDir }` object");
+  }
   const absPptx = path.resolve(pptxPath);
   const deck = await ImportedPresentation.load(absPptx);
   const inspection = await deck.inspect();
@@ -2029,23 +2185,42 @@ export function extractThemeColorMap(srcDeck, srcSlide) {
   if (!masterXml) masterXml = srcDeck._readText("ppt/slideMasters/slideMaster1.xml");
 
   const clrScheme = themeXml.match(/<a:clrScheme\b[^>]*>([\s\S]*?)<\/a:clrScheme>/)?.[1] || "";
-  if (!clrScheme) return null;
+  const DEFAULT_OFFICE_SCHEME = {
+    dk1: "000000",
+    lt1: "FFFFFF",
+    dk2: "1F497D",
+    lt2: "EEECE1",
+    accent1: "4F81BD",
+    accent2: "C0504D",
+    accent3: "9BBB59",
+    accent4: "8064A2",
+    accent5: "4BACC6",
+    accent6: "F79646",
+    hlink: "0000FF",
+    folHlink: "800080",
+  };
 
-  const baseColors = {};
+  const baseColors = { ...DEFAULT_OFFICE_SCHEME };
   const schemeSlots = [
     "dk1", "lt1", "dk2", "lt2",
     "accent1", "accent2", "accent3", "accent4", "accent5", "accent6",
     "hlink", "folHlink",
   ];
+  let parsedCount = 0;
   for (const slot of schemeSlots) {
     const m = clrScheme.match(new RegExp(`<a:${slot}\\b[^>]*>([\\s\\S]*?)<\\/a:${slot}>`));
     if (!m) continue;
     const hex =
       m[1].match(/<a:srgbClr\b[^>]*\bval="([0-9A-Fa-f]{6})"/)?.[1] ||
       m[1].match(/<a:sysClr\b[^>]*\blastClr="([0-9A-Fa-f]{6})"/)?.[1];
-    if (hex) baseColors[slot] = hex.toUpperCase();
+    if (hex) {
+      baseColors[slot] = hex.toUpperCase();
+      parsedCount++;
+    }
   }
-  if (Object.keys(baseColors).length === 0) return null;
+  if (parsedCount === 0 && !clrScheme && !masterXml) {
+    // Still return standard Office fallback scheme map so `<a:schemeClr>` recolor never silently no-ops
+  }
 
   const clrMapTag = masterXml.match(/<p:clrMap\b[^>]*\/?>/)?.[0] || "";
   const mapAlias = (k, fallback) => getAttr(clrMapTag, k) || fallback;
@@ -2129,6 +2304,7 @@ export async function assembleDeck({
   sources = {},
   slides = [],
   outPptxPath,
+  templateSources = null,
 }) {
   if (!Array.isArray(slides) || slides.length === 0) {
     throw new Error("assembleDeck requires a non-empty `slides` array of `{ from, slide }` specs");
@@ -2263,20 +2439,38 @@ export async function assembleDeck({
 
   const applySrgbRecolorMap = (xmlStr, colorMap) => {
     if (!colorMap || typeof colorMap !== "object") return xmlStr;
-    const entries = Object.entries(colorMap)
-      .map(([fromHex, toHex]) => [
-        String(fromHex || "").replace(/^#/, "").trim().toUpperCase(),
-        String(toHex || "").replace(/^#/, "").trim().toUpperCase(),
-      ])
-      .filter(([a, b]) => /^[0-9A-F]{6}$/.test(a) && /^[0-9A-F]{6}$/.test(b) && a !== b);
-    if (entries.length === 0) return xmlStr;
+    const hexEntries = [];
+    const schemeMap = new Map();
+    for (const [rawFrom, rawTo] of Object.entries(colorMap)) {
+      const toHex = String(rawTo || "").replace(/^#/, "").trim().toUpperCase();
+      if (!/^[0-9A-F]{6}$/.test(toHex)) continue;
+      const fromKey = String(rawFrom || "").trim();
+      const fromHex = fromKey.replace(/^#/, "").toUpperCase();
+      if (/^[0-9A-F]{6}$/.test(fromHex)) {
+        if (fromHex !== toHex) hexEntries.push([fromHex, toHex]);
+      } else if (/^(?:dk1|lt1|dk2|lt2|bg1|bg2|tx1|tx2|accent[1-6]|hlink|folHlink|phClr)$/i.test(fromKey)) {
+        schemeMap.set(fromKey.toLowerCase(), toHex);
+      }
+    }
     let out = xmlStr;
-    entries.forEach(([fromHex], i) => {
-      out = out.replace(new RegExp(`(<a:srgbClr\\b[^>]*\\bval=")${fromHex}(")`, "gi"), `$1__YM_BCLR_${i}__$2`);
-    });
-    entries.forEach(([, toHex], i) => {
-      out = out.replace(new RegExp(`__YM_BCLR_${i}__`, "g"), toHex);
-    });
+    if (schemeMap.size > 0) {
+      out = out.replace(/<a:schemeClr\b[^>]*\bval="([^"]+)"[^>]*\/>/g, (full, key) => {
+        const rep = schemeMap.get(String(key).toLowerCase());
+        return rep ? `<a:srgbClr val="${rep}"/>` : full;
+      });
+      out = out.replace(/<a:schemeClr\b[^>]*\bval="([^"]+)"[^>]*>([\s\S]*?)<\/a:schemeClr>/g, (full, key, inner) => {
+        const rep = schemeMap.get(String(key).toLowerCase());
+        return rep ? `<a:srgbClr val="${rep}">${inner}</a:srgbClr>` : full;
+      });
+    }
+    if (hexEntries.length > 0) {
+      hexEntries.forEach(([fromHex], i) => {
+        out = out.replace(new RegExp(`(<a:srgbClr\\b[^>]*\\bval=")${fromHex}(")`, "gi"), `$1__YM_BCLR_${i}__$2`);
+      });
+      hexEntries.forEach(([, toHex], i) => {
+        out = out.replace(new RegExp(`__YM_BCLR_${i}__`, "g"), toHex);
+      });
+    }
     return out;
   };
 
@@ -2332,10 +2526,22 @@ export async function assembleDeck({
       }
     }
 
-    // 2) Prepare normalized body source XML (scale to base canvas + materialize scheme colors + optional body-only recolor)
+    // 2) Prepare normalized body source XML (scale to base canvas + apply explicit scheme-key recolor + materialize remaining scheme colors + hex recolor)
     let bXml = bSlide._xml;
     if (Math.abs(bCx - baseCx) / baseCx > 0.01 || Math.abs(bCy - baseCy) / baseCy > 0.01) {
       bXml = scaleSlideXmlCoordinates(bXml, baseCx / bCx, baseCy / bCy);
+    }
+    if (bodyFrom.recolor) {
+      // Apply explicit scheme-key overrides (e.g. `{ accent1: "#FF2442" }`) BEFORE resolving schemeClr -> srgbClr
+      const schemeOnly = {};
+      for (const [k, v] of Object.entries(bodyFrom.recolor)) {
+        if (/^(?:dk1|lt1|dk2|lt2|bg1|bg2|tx1|tx2|accent[1-6]|hlink|folHlink|phClr)$/i.test(String(k).trim())) {
+          schemeOnly[k] = v;
+        }
+      }
+      if (Object.keys(schemeOnly).length > 0) {
+        bXml = applySrgbRecolorMap(bXml, schemeOnly);
+      }
     }
     const bThemeColors = extractThemeColorMap(bDeck, bSlide);
     if (bThemeColors) {
@@ -2463,6 +2669,10 @@ export async function assembleDeck({
     }
     return { xml: nextShellXml, rels: nextRels };
   };
+
+  const explicitTplSourceSet = Array.isArray(templateSources) ? new Set(templateSources) : null;
+  const assembledTplFingerprints = [];
+  const baseIsExternalTpl = isExternalTemplateZip(baseDeck._files);
 
   // Build sequential slides `slide1.xml .. slideN.xml`
   slides.forEach((spec, idx) => {
@@ -2597,6 +2807,26 @@ export async function assembleDeck({
       });
       slideXml = grafted.xml;
       remappedRels = grafted.rels;
+    } else {
+      const srcDeckObj = fromKey === baseKey ? baseDeck : loadedSources.get(fromKey);
+      const isTplSource = explicitTplSourceSet
+        ? explicitTplSourceSet.has(fromKey)
+        : fromKey === baseKey
+          ? baseIsExternalTpl
+          : Boolean(srcDeckObj && isExternalTemplateZip(srcDeckObj._files));
+      const inheritedRec = srcDeckObj?._initialTplFingerprints?.get(srcSlideNo) || null;
+      if (isTplSource || inheritedRec) {
+        const fp = computeSlideGeometryFingerprint(slideXml);
+        if (fp) {
+          assembledTplFingerprints.push({
+            slide: newNo,
+            fp,
+            hadEditableText: inheritedRec ? inheritedRec.hadEditableText : slideHasEditableTextChars(slideXml),
+            from: fromKey,
+            srcSlide: srcSlideNo,
+          });
+        }
+      }
     }
 
     baseDeck._writeText(`ppt/slides/slide${newNo}.xml`, slideXml);
@@ -2648,6 +2878,13 @@ export async function assembleDeck({
     .join("");
   ctXml = ctXml.replace(/<\/Types>/, `${slideOverrides}</Types>`);
   baseDeck._writeText("[Content_Types].xml", ctXml);
+
+  if (assembledTplFingerprints.length > 0) {
+    baseDeck._writeText(TPL_FINGERPRINTS_PART, serializeTplFingerprintsXml(assembledTplFingerprints));
+    baseDeck._ensureContentTypeDefault("xml", "application/xml");
+  } else {
+    baseDeck._files.delete(TPL_FINGERPRINTS_PART);
+  }
 
   baseDeck._gcUnreferencedPackageParts();
 

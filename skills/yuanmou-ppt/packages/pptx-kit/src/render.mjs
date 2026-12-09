@@ -122,6 +122,12 @@ async function ensureChineseFontconfig(workDir) {
   }
   if (process.platform !== "darwin") return undefined;
 
+  // Prefer Homebrew's complete system fontconfig on macOS (includes standard <match> rules & all macOS font dirs,
+  // avoiding LibreOffice 26.8+ font fallback crashes caused by minimal custom fonts.conf files).
+  for (const sysFc of ["/opt/homebrew/etc/fonts/fonts.conf", "/usr/local/etc/fonts/fonts.conf"]) {
+    if (existsSync(sysFc)) return sysFc;
+  }
+
   const home = os.homedir();
   // Persist fontconfig cache across renders (~3-8s faster per headless LibreOffice call!)
   const persistRoot = path.join(home, ".cache", "yuanmou-pptx", "fontconfig");

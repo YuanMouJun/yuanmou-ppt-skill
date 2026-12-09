@@ -420,7 +420,7 @@ def measure_tilt(sub_rgb, min_angle=3, min_share=0.09, min_val=28000.0, max_side
     }
 
 
-def calc_edge_similarity(ri, gi):
+def calc_edge_similarity(ri, gi, mask_boxes_norm=None):
     from PIL import Image, ImageFilter
 
     # Mild 3x3 MaxFilter dilation absorbs 1–2px cross-font baseline jitter so real 1:1 structural layouts
@@ -443,17 +443,58 @@ def calc_edge_similarity(ri, gi):
         .filter(ImageFilter.MaxFilter(3))
         .crop((1, 1, 315, 175))
     )
-    rdata = re.get_flattened_data() if hasattr(re, "get_flattened_data") else re.getdata()
-    gdata = ge.get_flattened_data() if hasattr(ge, "get_flattened_data") else ge.getdata()
-    inter = 0.0
-    union = 0.0
+    ew, eh = re.size  # 314 x 174 (offset by 3px inside 320x180)
+    rdata = re.get_flattened_data() if hasattr(re, "get_flattened_data") else list(re.getdata())
+    gdata = ge.get_flattened_data() if hasattr(ge, "get_flattened_data") else list(ge.getdata())
+    if not isinstance(rdata, list):
+        rdata = list(rdata)
+    if not isinstance(gdata, list):
+        gdata = list(gdata)
+
+    raw_inter = 0.0
+    raw_union = 0.0
     for a, b in zip(rdata, gdata):
         if a > 32 or b > 32:
-            inter += min(a, b)
-            union += max(a, b)
-    if union < 1e-3:
-        return 100.0
-    return round(min(100.0, 100.0 * inter / union), 1)
+            raw_inter += min(a, b)
+            raw_union += max(a, b)
+    raw_sim = 100.0 if raw_union < 1e-3 else round(min(100.0, 100.0 * raw_inter / raw_union), 1)
+
+    if not mask_boxes_norm:
+        return raw_sim
+
+    # Build interior-only photo mask (inset by 2px so the outer frame perimeter of every <p:pic> is STILL audited!)
+    mask = bytearray(ew * eh)
+    masked_pixels = 0
+    for box in mask_boxes_norm:
+        if not isinstance(box, (list, tuple)) or len(box) < 4:
+            continue
+        bx0 = max(0, int(round(float(box[0]) * 320.0)) - 3 + 2)
+        by0 = max(0, int(round(float(box[1]) * 180.0)) - 3 + 2)
+        bx1 = min(ew, int(round(float(box[2]) * 320.0)) - 3 - 2)
+        by1 = min(eh, int(round(float(box[3]) * 180.0)) - 3 - 2)
+        if bx1 <= bx0 or by1 <= by0:
+            continue
+        for py in range(by0, by1):
+            row_off = py * ew
+            for px in range(bx0, bx1):
+                if mask[row_off + px] == 0:
+                    mask[row_off + px] = 1
+                    masked_pixels += 1
+
+    pic_mask_area_pct = round(100.0 * masked_pixels / max(1, ew * eh), 1)
+    if masked_pixels == 0:
+        return {"raw": raw_sim, "structure": raw_sim, "picMaskAreaPct": 0.0}
+
+    s_inter = 0.0
+    s_union = 0.0
+    for idx, (a, b) in enumerate(zip(rdata, gdata)):
+        if mask[idx]:
+            continue
+        if a > 32 or b > 32:
+            s_inter += min(a, b)
+            s_union += max(a, b)
+    struct_sim = raw_sim if s_union < 1e-3 else round(min(100.0, 100.0 * s_inter / s_union), 1)
+    return {"raw": raw_sim, "structure": struct_sim, "picMaskAreaPct": pic_mask_area_pct}
 
 
 def calc_local_edge_hotspots(ri, gi, slide_edge_sim):
@@ -1286,6 +1327,15 @@ def cmd_pdf_extract_master(cfg):
     return {"available": True, "pageCount": total_pages, "pages": out_pages}
 
 
+def cmd_pdf_extract_assets(cfg):
+    """Delegates lossless PDF RGBA asset extraction to sibling `pdf_assets.py`."""
+    script_dir = os.path.dirname(os.path.abspath(__file__))
+    if script_dir not in sys.path:
+        sys.path.insert(0, script_dir)
+    from pdf_assets import extract_pdf_assets
+    return extract_pdf_assets(cfg)
+
+
 def render_grid_1280x720(im_rgb, grid_out):
     from PIL import Image, ImageDraw
 
@@ -1668,6 +1718,7 @@ def cmd_multi_compare(cfg):
     out_dir = cfg["outDir"]
     batch_size = int(cfg.get("batchSize", 4))
     xray_mode = cfg.get("xrayMode", "none")
+    pic_mask_boxes_list = cfg.get("picMaskBoxes") or []
     pairs_dir = os.path.join(out_dir, "compare_pairs")
     os.makedirs(pairs_dir, exist_ok=True)
 
@@ -1684,7 +1735,23 @@ def cmd_multi_compare(cfg):
         diff = ImageChops.difference(ri, gi)
         mae = sum(ImageStat.Stat(diff).mean) / 3.0
         sim = round(max(0.0, 100.0 * (1.0 - mae / 255.0)), 1)
-        edge_sim = calc_edge_similarity(ri, gi)
+        ref_photo_pct = measure_photo_tile_pct(ri)
+        slide_mask_boxes = pic_mask_boxes_list[i] if i < len(pic_mask_boxes_list) else None
+        if slide_mask_boxes:
+            edge_res = calc_edge_similarity(ri, gi, slide_mask_boxes)
+            raw_edge_sim = edge_res["raw"]
+            struct_edge_sim = edge_res["structure"]
+            pic_mask_area_pct = edge_res["picMaskAreaPct"]
+            # Anti-cheat cap: photo mask coverage cannot exceed min(refPhotoTilePct + 20%, 75%)
+            max_allowed_mask = min(ref_photo_pct + 20.0, 75.0)
+            structure_mask_capped = bool(pic_mask_area_pct > max_allowed_mask)
+            edge_sim = raw_edge_sim if structure_mask_capped else struct_edge_sim
+        else:
+            raw_edge_sim = calc_edge_similarity(ri, gi)
+            struct_edge_sim = raw_edge_sim
+            pic_mask_area_pct = 0.0
+            structure_mask_capped = False
+            edge_sim = raw_edge_sim
         worst_zone = calc_local_edge_hotspots(ri, gi, edge_sim)
         if worst_zone and worst_zone.get("isHotspot"):
             local_hotspots.append({
@@ -1693,7 +1760,6 @@ def cmd_multi_compare(cfg):
                 "slideEdgeSimilarityPct": edge_sim,
                 **worst_zone,
             })
-        ref_photo_pct = measure_photo_tile_pct(ri)
 
         slide_angle_issues = []
         for zname, zbox in [("left_zone", (0, 70, pw // 2, ph)), ("right_zone", (pw // 2, 70, pw, ph))]:
@@ -1742,6 +1808,10 @@ def cmd_multi_compare(cfg):
             "genName": os.path.basename(gens[i]),
             "similarityPct": sim,
             "edgeSimilarityPct": edge_sim,
+            "rawEdgeSimilarityPct": raw_edge_sim,
+            "structureEdgeSimilarityPct": struct_edge_sim,
+            "picMaskAreaPct": pic_mask_area_pct,
+            "structureMaskCapped": structure_mask_capped,
             "worstZone": worst_zone,
             "refPhotoTilePct": ref_photo_pct,
             "mae": round(mae, 2),
@@ -1881,6 +1951,7 @@ COMMANDS = {
     "render-pdf-page": cmd_render_pdf_page,
     "pdf-probe": cmd_pdf_probe,
     "pdf-extract-master": cmd_pdf_extract_master,
+    "pdf-extract-assets": cmd_pdf_extract_assets,
     "inspect-ref": cmd_inspect_ref,
     "render-grids": cmd_render_grids,
     "ref-diversity": cmd_ref_diversity,

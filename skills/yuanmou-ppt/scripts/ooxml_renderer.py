@@ -1512,6 +1512,8 @@ def render_ooxml_preview(cfg):
         show_pct = False
         show_cat = False
         dl_is_pct = False
+        dl_prefix = ""
+        dl_suffix = ""
         dl_clr = (51, 65, 85, 255)
         dl_sz = 10.5
         if dlbls is not None:
@@ -1522,8 +1524,18 @@ def render_ooxml_preview(cfg):
             show_pct = sp_el is not None and sp_el.attrib.get("val") in ("1", "true")
             show_cat = sc_el is not None and sc_el.attrib.get("val") in ("1", "true")
             nf_el = dlbls.find(f"{C_NS}numFmt")
-            if nf_el is not None and "%" in nf_el.attrib.get("formatCode", ""):
-                dl_is_pct = True
+            if nf_el is not None:
+                fc = nf_el.attrib.get("formatCode", "")
+                if fc.startswith("+"):
+                    dl_prefix = "+"
+                if "%" in fc:
+                    dl_is_pct = True
+                m_suf = re.search(r'"([^"]+)"\s*$', fc)
+                if m_suf:
+                    dl_suffix = m_suf.group(1)
+                    if dl_suffix == "%":
+                        dl_is_pct = True
+                        dl_suffix = ""
             dl_rpr = dlbls.find(f".//{A_NS}defRPr")
             if dl_rpr is not None:
                 if "sz" in dl_rpr.attrib:
@@ -1618,7 +1630,7 @@ def render_ooxml_preview(cfg):
         if is_horiz_bar:
             max_cat_px = max((cat_font.getlength(str(c)[:14]) for c in cats), default=48.0) if not cat_hidden else 8.0
             left_pad = min(int(bw * 0.36), max(24, int(max_cat_px) + 12))
-            right_pad = (38 if show_val else 14) + leg_right
+            right_pad = (54 if show_val else 14) + leg_right
             bot_pad = (16 if not val_hidden else 8) + leg_bot
             px0, py0 = bx + left_pad, by + top_pad + leg_top + 4
             px1, py1 = bx + bw - right_pad, by + bh - bot_pad
@@ -1640,8 +1652,9 @@ def render_ooxml_preview(cfg):
 
         def fmt_val(v):
             if dl_is_pct:
-                return f"{v:.1f}%"
-            return f"{int(round(v))}" if abs(v - round(v)) < 0.05 else f"{v:.1f}"
+                return f"{dl_prefix}{v:.1f}%"
+            num_s = f"{int(round(v))}" if abs(v - round(v)) < 0.05 else f"{v:.1f}"
+            return f"{dl_prefix}{num_s}{dl_suffix}"
 
         # Horizontal Bar (Clustered / Stacked / PercentStacked)
         if is_horiz_bar and bar_series:
@@ -1689,13 +1702,20 @@ def render_ooxml_preview(cfg):
         is_pct_st = bar_grouping == "percentStacked"
         cat_sums = [sum(max(0.0, s["values"][ci]) for s in bar_series if ci < len(s["values"])) for ci in range(n_cats)] if bar_series else []
         if bar_series:
-            vmax_bar = 100.0 if is_pct_st else (max(max(cat_sums), 1e-6) if is_stacked else max(max(v for s in bar_series for v in s["values"]), 1e-6))
+            raw_max = 100.0 if is_pct_st else (max(max(cat_sums), 1e-6) if is_stacked else max(max(v for s in bar_series for v in s["values"]), 1e-6))
         else:
-            vmax_bar = max(max((v for s in (line_series + area_series) for v in s["values"]), default=1.0), 1e-6)
+            raw_max = max(max((v for s in (line_series + area_series) for v in s["values"]), default=1.0), 1e-6)
+        if is_pct_st:
+            vmax_bar = 100.0
+        else:
+            headroom = raw_max * 1.16
+            mag = 10 ** max(0, int(math.floor(math.log10(max(headroom, 1.0)))) - 1)
+            step = max(2, int(math.ceil(headroom / (4.0 * max(1, mag)))) * max(1, mag))
+            vmax_bar = float(step * 4)
 
         if val_ax is not None and val_ax.find(f"{C_NS}majorGridlines") is not None:
             gl_clr = resolve_clr(val_ax.find(f"{C_NS}majorGridlines/{C_NS}spPr/{A_NS}ln/{A_NS}solidFill"), theme_map) or (203, 213, 225, 130)
-            for gi in range(1, 4):
+            for gi in range(1, 5):
                 gy = py1 - ph_c * (gi / 4.0)
                 draw.line([(px0, gy), (px1, gy)], fill=gl_clr, width=1)
         ax_ln_clr = None
@@ -1716,7 +1736,7 @@ def render_ooxml_preview(cfg):
 
         # Draw Area series (translucent filled polygons)
         for s in area_series:
-            pts = [(px0 + (ci + 0.5) * slot_w, py1 - (max(0.0, v) / vmax_bar) * (ph_c * 0.88)) for ci, v in enumerate(s["values"])]
+            pts = [(px0 + (ci + 0.5) * slot_w, py1 - (max(0.0, v) / vmax_bar) * ph_c) for ci, v in enumerate(s["values"])]
             if len(pts) >= 2:
                 poly_a = [(pts[0][0], py1)] + pts + [(pts[-1][0], py1)]
                 ov = Image.new("RGBA", canvas.size, (0, 0, 0, 0))
@@ -1736,7 +1756,7 @@ def render_ooxml_preview(cfg):
                     denom = max(1e-6, cat_sums[ci]) if is_pct_st else vmax_bar
                     for s in bar_series:
                         v = max(0.0, s["values"][ci]) if ci < len(s["values"]) else 0.0
-                        seg_h = (v / denom) * (ph_c * (0.94 if is_pct_st else 0.88))
+                        seg_h = (v / denom) * ph_c
                         if seg_h >= 1.0:
                             draw.rectangle([x0, cur_y - seg_h, x0 + bar_w, cur_y], fill=s["color"])
                         cur_y -= seg_h
@@ -1749,7 +1769,7 @@ def render_ooxml_preview(cfg):
                 group_w = bar_w * n_ser
                 for si, s in enumerate(bar_series):
                     for ci, v in enumerate(s["values"]):
-                        bh_v = max(2.0, (max(0.0, v) / vmax_bar) * (ph_c * 0.88))
+                        bh_v = max(2.0, (max(0.0, v) / vmax_bar) * ph_c)
                         x0 = px0 + ci * slot_w + (slot_w - group_w) * 0.5 + si * bar_w
                         draw.rectangle([x0, py1 - bh_v, x0 + bar_w - 1, py1], fill=s["color"])
                         if show_val:
@@ -1758,23 +1778,25 @@ def render_ooxml_preview(cfg):
 
         # Draw Line series (works both standalone AND as combo overlay over barChart!)
         if line_series:
-            # Independent secondary-axis scaling when combo chart has a second valAx or drastically different magnitude
             vmax_line_raw = max(max((v for s in line_series for v in s["values"]), default=1.0), 1e-6)
             use_sec = bool(bar_series) and (len(val_axes) > 1 or vmax_line_raw < vmax_bar * 0.25 or vmax_line_raw > vmax_bar * 2.5)
-            vmax_line = vmax_line_raw if use_sec else vmax_bar
+            vmax_line = (vmax_line_raw * 1.15) if use_sec else vmax_bar
             for s in line_series:
                 pts = []
                 for ci, v in enumerate(s["values"]):
                     cx_p = px0 + (ci + 0.5) * slot_w
-                    cy_p = py1 - (max(0.0, v) / vmax_line) * (ph_c * 0.88)
-                    pts.append((cx_p, cy_p))
+                    cy_p = py1 - (max(0.0, v) / vmax_line) * ph_c
+                    pts.append((cx_p, cy_p, v))
                 if len(pts) >= 2:
-                    draw.line(pts, fill=s["color"], width=3)
-                for cx_p, cy_p in pts:
+                    draw.line([(p[0], p[1]) for p in pts], fill=s["color"], width=3)
+                for cx_p, cy_p, v in pts:
                     draw.ellipse([cx_p - 4, cy_p - 4, cx_p + 4, cy_p + 4], fill=s["color"], outline=(255, 255, 255, 255), width=1)
+                    if show_val and not bar_series:
+                        lbl = fmt_val(v)
+                        draw.text((cx_p - dl_font.getlength(lbl) * 0.5, max(by + 2, cy_p - dl_sz - 6)), lbl, fill=dl_clr, font=dl_font)
 
         if not cat_hidden and cats:
-            used_cats = [str(cats[ci] or "") for ci in range(min(n_cats, len(cats)))]
+            used_cats = [str(cats[ci] or "").replace("\n", " ") for ci in range(min(n_cats, len(cats)))]
             max_cat_w = max((cat_font.getlength(t) for t in used_cats if t), default=0.0)
             if max_cat_w > slot_w * 0.92 and max_cat_w > 0:
                 shrink_px = max(7.0, (cat_sz / 0.75 * 0.85) * (slot_w * 0.90 / max_cat_w))

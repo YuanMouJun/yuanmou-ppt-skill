@@ -25,7 +25,11 @@ import {
   validateDeckBuffer,
   finalizeDeck,
   auditStructuralCollapse,
+  summarizePrioritizedWarnings,
   extractTemplateAssets,
+  inspectTemplateDeck,
+  ImportedPresentation,
+  computeSlideGeometryFingerprint,
   renderDeckToPngs,
   buildZipBuffer,
   readZipBuffer,
@@ -5311,6 +5315,427 @@ async function testV092FourLayerArchitecture() {
   }
 }
 
+async function testV093HardeningAndWorkflowUpgrades() {
+  console.log("[19/19] Testing v0.9.3 Gate Precision, Fingerprint Exemptions, Dual-Metric Edge Audit, Shard Receipts, PDF Assets & local-board...");
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "yuanmou-v093-"));
+  const deckCliPath = path.join(REPO_ROOT, "skills/yuanmou-ppt/scripts/deck_cli.mjs");
+  const visionKernelPath = path.join(REPO_ROOT, "skills/yuanmou-ppt/scripts/vision_kernel.py");
+  const cleanEnv = { ...process.env, YUANMOU_SKIP_UPDATE_CHECK: "1" };
+
+  try {
+    // 1) Engine Static Gates Precision: slop_bullet_chain, rotated aabb, small circle badge, donut ring, compact label, headline_orphan_wrap & collision coords
+    const gDeck = Presentation.create({ title: "v0.9.3 Gate Precision" });
+    const gs1 = gDeck.slides.add({ background: "#FFFFFF" });
+    // Multi-line vertical list with `•` must NOT trigger slop_bullet_chain
+    gs1.shapes.add({
+      name: "slot:multiline_bullets",
+      left: 60, top: 80, width: 320, height: 140,
+      text: "• 第一点：聚焦核心场景\n• 第二点：强化内容转化\n• 第三点：沉淀复购资产",
+      textStyle: { fontSize: 14, color: "#0F172A" },
+    });
+    // Concise single-line Chinese title with `·` must NOT trigger slop_bullet_chain
+    gs1.shapes.add({
+      name: "slot:short_middot_title",
+      left: 60, top: 24, width: 420, height: 36,
+      text: "趋势 · 人群 · 精细化打法",
+      textStyle: { fontSize: 16, bold: true, color: "#0F172A" },
+    });
+    // Rotated 90° vertical label near right edge: unrotated left+width (1140+240=1380 > 1280), rotated AABB right = 1260+18 = 1278 <= 1280 -> MUST PASS!
+    gs1.shapes.add({
+      name: "slot:rotated_90_ok",
+      left: 1120, top: 260, width: 240, height: 36,
+      rotation: 90,
+      text: "竖排侧边标识栏",
+      textStyle: { fontSize: 12, color: "#334155", alignment: "center", verticalAlignment: "middle" },
+    });
+    // Small circle 1-2 char badges (`+`, `01`) -> MUST PASS without inscribed_width_overflow
+    gs1.shapes.add({
+      name: "slot:badge_plus",
+      geometry: "ellipse",
+      left: 440, top: 100, width: 34, height: 34,
+      fill: "#FF2442",
+      text: "+",
+      textStyle: { fontSize: 16, bold: true, color: "#FFFFFF", alignment: "center", verticalAlignment: "middle" },
+    });
+    gs1.shapes.add({
+      name: "slot:badge_01",
+      geometry: "ellipse",
+      left: 490, top: 100, width: 36, height: 36,
+      fill: "#0F3A7D",
+      text: "01",
+      textStyle: { fontSize: 14, bold: true, color: "#FFFFFF", alignment: "center", verticalAlignment: "middle" },
+    });
+    // Hollow `donut` ring with centered transparent textbox -> MUST PASS (exempt from nested_textbox_in_shape)
+    gs1.shapes.add({
+      name: "decor:ring_donut",
+      geometry: "donut",
+      left: 580, top: 100, width: 160, height: 160,
+      fill: "#FF2442",
+    });
+    gs1.shapes.add({
+      name: "slot:ring_label",
+      geometry: "textbox",
+      left: 610, top: 150, width: 100, height: 60,
+      text: "82%\n渗透率",
+      textStyle: { fontSize: 14, bold: true, color: "#0F172A", alignment: "center", verticalAlignment: "middle" },
+    });
+    // Compact 10.5pt short label (<=14 chars) -> MUST NOT trigger tiny_body_font_size warning
+    gs1.shapes.add({
+      name: "slot:compact_10pt",
+      left: 60, top: 260, width: 180, height: 28,
+      text: "同比增速 +34%",
+      textStyle: { fontSize: 10.5, color: "#475569" },
+    });
+    // Long 10.5pt body (>14 chars) -> MUST STILL warn tiny_body_font_size
+    gs1.shapes.add({
+      name: "slot:long_10pt_body",
+      left: 60, top: 310, width: 420, height: 48,
+      text: "这是一段超过十四个字符的小字号正文说明用于验证依然保留警告提示",
+      textStyle: { fontSize: 10.5, color: "#475569" },
+    });
+
+    const gVal = await validateDeckBuffer(gDeck.toPptxBuffer(), { antiSlop: "fail", fontPolicy: "off" });
+    assert.equal(gVal.passed, true, `Clean v0.9.3 positive controls must pass, got: ${JSON.stringify(gVal.issues.filter((i) => i.severity === "fail"))}`);
+    assert.equal(gVal.issues.some((i) => i.code === "slop_bullet_chain"), false, "Multiline list & short CJK · title must not trigger slop_bullet_chain");
+    assert.equal(gVal.issues.some((i) => i.code === "element_out_of_bounds"), false, "90° rotated label inside canvas AABB must not trigger element_out_of_bounds");
+    assert.equal(gVal.issues.some((i) => i.code === "inscribed_width_overflow"), false, "Small circle <=2 char badges must not trigger inscribed_width_overflow");
+    assert.equal(gVal.issues.some((i) => i.code === "nested_textbox_in_shape"), false, "Hollow donut ring with centered textbox must not trigger nested_textbox_in_shape");
+    assert.equal(gVal.issues.some((i) => i.element === "slot:compact_10pt" && i.code === "tiny_body_font_size"), false, "Compact 10.5pt <=14-char label must be exempt from tiny_body_font_size warn");
+    assert.equal(gVal.issues.some((i) => i.element === "slot:long_10pt_body" && i.code === "tiny_body_font_size"), true, "Long 10.5pt body must still emit tiny_body_font_size warn");
+
+    // Negative controls: real inline `•` chain, headline_orphan_wrap (>=20pt), collision coords, and rotated AABB overflow
+    const negDeck = Presentation.create({ title: "v0.9.3 Negative Controls" });
+    const ns1 = negDeck.slides.add({ background: "#FFFFFF" });
+    ns1.shapes.add({
+      name: "slot:bad_inline_slop",
+      left: 60, top: 40, width: 460, height: 36,
+      text: "核心洞察 • 策略打法 • 复购闭环",
+      textStyle: { fontSize: 14, color: "#0F172A" },
+    });
+    // 24pt = 32px/char; 7 chars = 224px; box width 196px (wrapW ~207px) -> remainder ~17px (~0.53*fontPx), last char "法" orphans onto line 2 -> MUST FAIL headline_orphan_wrap!
+    ns1.shapes.add({
+      name: "slot:bad_headline_orphan",
+      left: 60, top: 100, width: 196, height: 96,
+      text: "增长策略核心法",
+      textStyle: { fontSize: 24, bold: true, color: "#0F172A" },
+    });
+    // Colliding boxes -> verify error message carries `(x,y wxh)` coords
+    ns1.shapes.add({ name: "slot:col_a", left: 60, top: 240, width: 220, height: 50, text: "左侧重叠文案块", textStyle: { fontSize: 14, color: "#0F172A" } });
+    ns1.shapes.add({ name: "slot:col_b", left: 120, top: 245, width: 220, height: 50, text: "右侧重叠文案块", textStyle: { fontSize: 14, color: "#0F172A" } });
+    // Rotated AABB genuinely sticking off top edge (top=10, height=30, width=220, rot=90 -> aabb.top = 25 - 110 = -85 < -12) -> MUST FAIL element_out_of_bounds
+    ns1.shapes.add({ name: "slot:rot_oob", left: 600, top: 10, width: 220, height: 30, rotation: 90, text: "越界旋转文本", textStyle: { fontSize: 12, color: "#0F172A" } });
+
+    const negVal = await validateDeckBuffer(negDeck.toPptxBuffer(), { antiSlop: "fail", fontPolicy: "off" });
+    assert.equal(negVal.passed, false);
+    assert.ok(negVal.issues.some((i) => i.code === "slop_bullet_chain" && i.element === "slot:bad_inline_slop"), "Real inline A • B • C must still fail slop_bullet_chain");
+    assert.ok(negVal.issues.some((i) => i.code === "headline_orphan_wrap" && i.severity === "fail" && i.element === "slot:bad_headline_orphan"), `>=20pt 1-char orphan wrap must fail headline_orphan_wrap, got: ${JSON.stringify(negVal.issues)}`);
+    const colIssue = negVal.issues.find((i) => i.code === "text_box_collision");
+    assert.ok(colIssue && /\(60,240 220x50\)/.test(colIssue.message) && /\(120,245 220x50\)/.test(colIssue.message), `text_box_collision must include (x,y wxh) coords, got: ${colIssue?.message}`);
+    assert.ok(negVal.issues.some((i) => i.code === "element_out_of_bounds" && i.element === "slot:rot_oob"), "Rotated AABB sticking outside canvas must fail element_out_of_bounds");
+
+    // 2) Master/Layout Dark Background Inheritance + Cryptographic Template Fingerprint Exemption + Tamper Detection
+    const fullPngPath = path.join(tmpDir, "full_cover.png");
+    await makeNeutralPlaceholderPng(fullPngPath, 640, 360);
+    const tplRawDeck = Presentation.create({ title: "Corporate Brand Template" });
+    // Slide 1: dark master bg inheritance + nested textbox on painted circle (like corporate TOC)
+    const ts1 = tplRawDeck.slides.add();
+    ts1.shapes.add({ name: "TOC Circle", geometry: "ellipse", left: 80, top: 140, width: 80, height: 80, fill: "#FF2442" });
+    ts1.shapes.add({ name: "TOC Num", geometry: "textbox", left: 90, top: 155, width: 60, height: 50, text: "01", textStyle: { fontSize: 22, bold: true, color: "#FFFFFF", alignment: "center", verticalAlignment: "middle" } });
+    ts1.shapes.add({ name: "Dark Master Title", geometry: "textbox", left: 200, top: 150, width: 520, height: 60, text: "模板默认标题占位", textStyle: { fontSize: 26, bold: true, color: "#FFFFFF" } });
+    // Slide 2: pure-graphic THANKS back cover (full-bleed pic, 0 editable text)
+    const ts2 = tplRawDeck.slides.add();
+    ts2.images.add({ name: "THANKS Graphic", path: fullPngPath, left: 0, top: 0, width: 1280, height: 720, fit: "cover" });
+
+    // Strip `@yuanmou/pptx-kit` marker + inject dark `#0F172A` <p:bg> on slideMaster1.xml + strip slide1 <p:bg> so it acts as a genuine external PowerPoint corporate template
+    const tplZip = readZipBuffer(tplRawDeck.toPptxBuffer());
+    tplZip.set("docProps/app.xml", Buffer.from('<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/extended-properties"><Application>Microsoft PowerPoint</Application></Properties>', "utf8"));
+    tplZip.set("docProps/core.xml", Buffer.from('<?xml version="1.0" encoding="UTF-8" standalone="yes"?><cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties"><dc:creator xmlns:dc="http://purl.org/dc/elements/1.1/">Brand Studio</dc:creator></cp:coreProperties>', "utf8"));
+    tplZip.set("ppt/theme/theme1.xml", Buffer.from(tplZip.get("ppt/theme/theme1.xml").toString("utf8").replace("Yuanmou Clean Theme", "Corporate Brand Theme"), "utf8"));
+    const mXml = tplZip.get("ppt/slideMasters/slideMaster1.xml").toString("utf8").replace(/<p:bg>[\s\S]*?<\/p:bg>/, '<p:bg><p:bgPr><a:solidFill><a:srgbClr val="0F172A"/></a:solidFill><a:effectLst/></p:bgPr></p:bg>');
+    tplZip.set("ppt/slideMasters/slideMaster1.xml", Buffer.from(mXml, "utf8"));
+    const s1NoBg = tplZip.get("ppt/slides/slide1.xml").toString("utf8").replace(/<p:bg>[\s\S]*?<\/p:bg>/, "");
+    tplZip.set("ppt/slides/slide1.xml", Buffer.from(s1NoBg, "utf8"));
+    const extTplPath = path.join(tmpDir, "external_corporate_tpl.pptx");
+    await fs.writeFile(extTplPath, buildZipBuffer([...tplZip.entries()].map(([name, data]) => ({ name, data }))));
+
+    // String overload for inspectTemplateDeck("path.pptx")!
+    const strInsp = await inspectTemplateDeck(extTplPath);
+    assert.equal(strInsp.manifest.slideCount, 2, "inspectTemplateDeck(stringPath) must work cleanly");
+
+    // Clone untouched slides from external template via assembleDeck & edit text in place
+    const clonedDeck = await assembleDeck({
+      base: "tpl",
+      sources: { tpl: extTplPath },
+      slides: [{ from: "tpl", slide: 1 }, { from: "tpl", slide: 2 }],
+    });
+    clonedDeck.slides.getItem(0).getSlot("Dark Master Title").text.set("真实业务目录标题");
+    const clonedBuf = clonedDeck.toPptxBuffer();
+    const clonedVal = await validateDeckBuffer(clonedBuf, { antiSlop: "fail", fontPolicy: "off" });
+    assert.equal(clonedVal.passed, true, `Pure-text-edited external template clones must pass (dark master bg + nested TOC + graphic THANKS), got: ${JSON.stringify(clonedVal.issues.filter((i) => i.severity === "fail"))}`);
+    assert.equal(clonedVal.issues.some((i) => i.code === "low_contrast_text"), false, "White text over dark slideMaster bg must NOT fail low_contrast_text");
+    assert.equal(clonedVal.issues.some((i) => i.code === "nested_textbox_in_shape"), false, "Verified template clone must exempt original TOC nested textbox");
+    assert.equal(clonedVal.issues.some((i) => i.code === "full_bleed_pic_imposter"), false, "Verified pure-graphic THANKS clone must exempt full_bleed_pic_imposter");
+
+    // Tamper test: mutate Slide 1 geometry (add a new shape) -> fingerprint breaks -> nested_textbox_in_shape MUST re-trigger!
+    const tamperedZip = readZipBuffer(clonedBuf);
+    const tamperedS1 = tamperedZip.get("ppt/slides/slide1.xml").toString("utf8").replace(
+      "</p:spTree>",
+      '<p:sp><p:nvSpPr><p:cNvPr id="999" name="tamper_box"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x="900000" y="900000"/><a:ext cx="900000" cy="400000"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:solidFill><a:srgbClr val="112233"/></a:solidFill></p:spPr></p:sp></p:spTree>'
+    );
+    tamperedZip.set("ppt/slides/slide1.xml", Buffer.from(tamperedS1, "utf8"));
+    const tamperedVal = await validateDeckBuffer(buildZipBuffer([...tamperedZip.entries()].map(([name, data]) => ({ name, data }))), { antiSlop: "fail", fontPolicy: "off" });
+    assert.ok(tamperedVal.issues.some((i) => i.code === "nested_textbox_in_shape"), "Tampering with cloned slide geometry MUST invalidate fingerprint and re-enable nested_textbox_in_shape!");
+
+    // 3) charts.mjs `fills` alias + non-negative bar zero baseline + bodyFrom.recolor `<a:schemeClr>` + summarizePrioritizedWarnings
+    const chartDeck = Presentation.create({ title: "v0.9.3 Charts" });
+    const cs1 = chartDeck.slides.add({ background: "#FFFFFF" });
+    cs1.charts.add("pie", {
+      left: 60, top: 100, width: 420, height: 340,
+      title: "渠道分布",
+      categories: ["小红书", "抖音", "微信"],
+      series: [{ name: "占比", values: [48, 32, 20], fills: ["#FF2442", "#0F3A7D", "#059669"] }],
+    });
+    cs1.charts.add("bar", {
+      left: 540, top: 100, width: 620, height: 340,
+      title: "季度增长",
+      categories: ["Q1", "Q2", "Q3"],
+      series: [{ name: "渗透", values: [317, 337, 341], fill: "#FF2442" }],
+    });
+    const chartZip = readZipBuffer(chartDeck.toPptxBuffer());
+    const chart1Xml = chartZip.get("ppt/charts/chart1.xml").toString("utf8");
+    const chart2Xml = chartZip.get("ppt/charts/chart2.xml").toString("utf8");
+    assert.ok(chart1Xml.includes('val="FF2442"') && chart1Xml.includes('val="0F3A7D"') && chart1Xml.includes('val="059669"'), "charts.mjs `fills` alias must emit per-slice <c:dPt> colors");
+    assert.ok(chart2Xml.includes('<c:min val="0"/>'), "Non-negative bar chart without yAxis.min must default to <c:min val=\"0\"/>");
+
+    // bodyFrom.recolor `<a:schemeClr>` key test
+    const schemeBodyDeck = Presentation.create({ title: "Scheme Body" });
+    schemeBodyDeck.slides.add({ background: "#FFFFFF" }).shapes.add({
+      name: "slot:scheme_card",
+      left: 100, top: 200, width: 300, height: 120,
+      fill: "#0F3A7D",
+      text: "主题色卡片",
+      textStyle: { fontSize: 16, color: "#FFFFFF" },
+    });
+    const sbZip = readZipBuffer(schemeBodyDeck.toPptxBuffer());
+    sbZip.set("ppt/slides/slide1.xml", Buffer.from(sbZip.get("ppt/slides/slide1.xml").toString("utf8").replace('<a:srgbClr val="0F3A7D"/>', '<a:schemeClr val="accent1"/>'), "utf8"));
+    const schemeBodyPath = path.join(tmpDir, "scheme_body.pptx");
+    await fs.writeFile(schemeBodyPath, buildZipBuffer([...sbZip.entries()].map(([name, data]) => ({ name, data }))));
+    const graftedScheme = await assembleDeck({
+      base: "tpl",
+      sources: { tpl: extTplPath, body: schemeBodyPath },
+      slides: [{ from: "tpl", slide: 1, bodyFrom: { from: "body", slide: 1, recolor: { accent1: "#FF2442" } } }],
+    });
+    const graftedS1Xml = readZipBuffer(graftedScheme.toPptxBuffer()).get("ppt/slides/slide1.xml").toString("utf8");
+    assert.ok(graftedS1Xml.includes('val="FF2442"') && !graftedS1Xml.includes('val="accent1"'), "bodyFrom.recolor must support schemeClr keys like accent1");
+
+    // summarizePrioritizedWarnings priority sorting & warnByCode totals
+    const fakeWarns = [
+      ...Array.from({ length: 15 }, (_, k) => ({ severity: "warn", code: "tiny_body_font_size", slide: k + 1, message: "tiny" })),
+      { severity: "warn", code: "widow_orphan_line", slide: 3, message: "widow" },
+      { severity: "warn", code: "low_contrast_text", slide: 2, message: "contrast" },
+    ];
+    const warnSummary = summarizePrioritizedWarnings(fakeWarns, 5);
+    assert.equal(warnSummary.warnByCode.tiny_body_font_size, 15);
+    assert.equal(warnSummary.warnByCode.widow_orphan_line, 1);
+    assert.equal(warnSummary.warnings[0].code, "widow_orphan_line", "High-risk widow_orphan_line must sort ahead of tiny_body_font_size");
+    assert.equal(warnSummary.warnings[1].code, "low_contrast_text", "High-risk low_contrast_text must sort ahead of tiny_body_font_size");
+
+    // 4) Dual-Metric Photo-Masked Edge Similarity + Red-Team Anti-Cheat Cap + Sibling Receipt & Stale Cleanup + Shard Receipt Aggregation
+    const pyCheck = spawnSync("python3", ["-c", "import PIL"], { encoding: "utf8" });
+    if (pyCheck.status === 0) {
+      // Synthesize a photo-rich reference (left half: noisy high-texture photo; right half: clean structural cards)
+      // and a master render (left half: clean gray neutral placeholder box; right half: identical structural cards)
+      const refPhotoPath = path.join(tmpDir, "ref_photo_rich.png");
+      const genMasterPath = path.join(tmpDir, "gen_master_clean.png");
+      const refTextOnlyPath = path.join(tmpDir, "ref_text_only.png");
+      const synthRes = spawnSync(
+        "python3",
+        [
+          "-c",
+          `
+import random
+from PIL import Image, ImageDraw
+W, H = 960, 540
+rng = random.Random(42)
+ref = Image.new("RGB", (W, H), (255, 255, 255))
+gen = Image.new("RGB", (W, H), (255, 255, 255))
+txt = Image.new("RGB", (W, H), (255, 255, 255))
+dr_r, dr_g, dr_t = ImageDraw.Draw(ref), ImageDraw.Draw(gen), ImageDraw.Draw(txt)
+# Right-half identical structural bars on ref & gen
+for y in (60, 180, 300, 420):
+    dr_r.rectangle([500, y, 910, y+70], fill=(240,244,248), outline=(30,41,59), width=3)
+    dr_g.rectangle([500, y, 910, y+70], fill=(240,244,248), outline=(30,41,59), width=3)
+    dr_t.rectangle([500, y, 910, y+70], fill=(240,244,248), outline=(30,41,59), width=3)
+# Left-half noisy high-texture photo on ref, neutral gray placeholder on gen
+px = ref.load()
+for py in range(40, 500):
+    for px_i in range(40, 460):
+        c1 = (px_i * 7 + py * 13 + rng.randint(0, 90)) % 255
+        c2 = (px_i * 11 + py * 5 + rng.randint(0, 90)) % 255
+        c3 = (px_i * 3 + py * 17 + rng.randint(0, 90)) % 255
+        px[px_i, py] = (c1, c2, c3)
+dr_g.rectangle([40, 40, 460, 500], fill=(226, 232, 240), outline=(148, 163, 184), width=2)
+ref.save(${JSON.stringify(refPhotoPath)})
+gen.save(${JSON.stringify(genMasterPath)})
+txt.save(${JSON.stringify(refTextOnlyPath)})
+`,
+        ],
+        { encoding: "utf8" }
+      );
+      assert.equal(synthRes.status, 0, `Synth image failed: ${synthRes.stderr}`);
+
+      // 4a) Legitimate photo mask on photo-rich ref -> structureEdgeSimilarityPct must jump dramatically over rawEdgeSimilarityPct & NOT be capped
+      const mcOut = path.join(tmpDir, "mc_dual");
+      const mcRes = spawnSync(
+        "python3",
+        [visionKernelPath, "multi-compare", "-"],
+        {
+          input: JSON.stringify({
+            refs: [refPhotoPath, refTextOnlyPath],
+            gens: [genMasterPath, genMasterPath],
+            outDir: mcOut,
+            picMaskBoxes: [
+              [[40 / 960, 40 / 540, 460 / 960, 500 / 540]], // legitimate ~36% photo slot on ~37% photo ref
+              [[0.02, 0.02, 0.85, 0.95]], // cheating ~77% dummy pic mask on ~0% photo text-only ref!
+            ],
+          }),
+          encoding: "utf8",
+        }
+      );
+      assert.equal(mcRes.status, 0, `multi-compare dual metric failed: ${mcRes.stderr}`);
+      const mcJson = JSON.parse(mcRes.stdout);
+      const pPhoto = mcJson.pairs[0];
+      const pCheat = mcJson.pairs[1];
+      assert.equal(pPhoto.structureMaskCapped, false, "Legitimate photo placeholder mask must NOT be capped");
+      assert.ok(pPhoto.structureEdgeSimilarityPct > pPhoto.rawEdgeSimilarityPct + 15, `Photo-masked structureEdgeSimilarityPct (${pPhoto.structureEdgeSimilarityPct}%) must clearly beat rawEdgeSimilarityPct (${pPhoto.rawEdgeSimilarityPct}%)`);
+      assert.equal(pPhoto.edgeSimilarityPct, pPhoto.structureEdgeSimilarityPct, "Uncapped effective edgeSimilarityPct must equal structureEdgeSimilarityPct");
+      assert.equal(pCheat.structureMaskCapped, true, "Excessive mask on non-photo slide MUST trigger anti-cheat structureMaskCapped: true");
+      assert.equal(pCheat.edgeSimilarityPct, pCheat.rawEdgeSimilarityPct, "Capped cheat slide MUST fall back to rawEdgeSimilarityPct");
+
+      // 4b) verify-master sibling receipt mirroring + stale sibling cleanup + assemble shard aggregation
+      const shardDir1 = path.join(tmpDir, "shard1");
+      const shardDir2 = path.join(tmpDir, "shard2");
+      await fs.mkdir(shardDir1, { recursive: true });
+      await fs.mkdir(shardDir2, { recursive: true });
+      const makeCleanMaster = async (outPath) => {
+        const md = Presentation.create({ title: "Clean Shard" });
+        const ms = md.slides.add({ background: "#FFFFFF" });
+        ms.shapes.add({ name: "slot:title", left: 64, top: 40, width: 640, height: 48, text: "母版标题占位文本", textStyle: { fontSize: 22, bold: true, color: "#0F172A" } });
+        ms.shapes.add({ name: "slot:card_1", geometry: "roundRect", borderRadius: 12, left: 64, top: 140, width: 520, height: 220, fill: "#1E3A8A", text: "母版卡片内容占位", textStyle: { fontSize: 16, color: "#FFFFFF", alignment: "center", verticalAlignment: "middle" } });
+        await md.save(outPath);
+        return outPath;
+      };
+      const s1Pptx = await makeCleanMaster(path.join(shardDir1, "m1.pptx"));
+      const s2Pptx = await makeCleanMaster(path.join(shardDir2, "m2.pptx"));
+      // Render self-matching refs via ooxml-preview so verify-master passes 100% cleanly
+      const r1Dir = path.join(shardDir1, "refs");
+      const r2Dir = path.join(shardDir2, "refs");
+      spawnSync("python3", [visionKernelPath, "render-ooxml-preview", "-"], { input: JSON.stringify({ pptxPath: s1Pptx, outDir: r1Dir, width: 1280, height: 720 }), encoding: "utf8" });
+      spawnSync("python3", [visionKernelPath, "render-ooxml-preview", "-"], { input: JSON.stringify({ pptxPath: s2Pptx, outDir: r2Dir, width: 1280, height: 720 }), encoding: "utf8" });
+
+      const vm1 = spawnSync(process.execPath, [deckCliPath, "verify-master", "--pptx", s1Pptx, "--ref-dir", r1Dir, "--out", path.join(shardDir1, "custom_qa")], { env: cleanEnv, encoding: "utf8" });
+      assert.equal(vm1.status, 0, `verify-master shard1 failed: ${vm1.stderr}\n${vm1.stdout}`);
+      const sib1 = path.join(shardDir1, "master_verified.json");
+      const sib1Exists = await fs.access(sib1).then(() => true).catch(() => false);
+      assert.equal(sib1Exists, true, "verify-master PASS must mirror master_verified.json beside masters.pptx even when --out is a custom dir");
+
+      const vm2 = spawnSync(process.execPath, [deckCliPath, "verify-master", "--pptx", s2Pptx, "--ref-dir", r2Dir, "--out", path.join(shardDir2, "custom_qa")], { env: cleanEnv, encoding: "utf8" });
+      assert.equal(vm2.status, 0, `verify-master shard2 failed: ${vm2.stderr}\n${vm2.stdout}`);
+
+      // Assemble both verified shards -> must emit aggregated master_verified.json!
+      const mergedDir = path.join(tmpDir, "merged_masters");
+      await fs.mkdir(mergedDir, { recursive: true });
+      const asmPlanPath = path.join(mergedDir, "asm_shards.json");
+      await fs.writeFile(asmPlanPath, JSON.stringify({
+        base: "s1",
+        sources: { s1: s1Pptx, s2: s2Pptx },
+        slides: [{ from: "s1", slide: 1 }, { from: "s2", slide: 1 }],
+      }), "utf8");
+      const mergedPptx = path.join(mergedDir, "masters_all.pptx");
+      const asmRes = spawnSync(process.execPath, [deckCliPath, "assemble", "--plan", asmPlanPath, "--out", mergedPptx], { env: cleanEnv, encoding: "utf8" });
+      assert.equal(asmRes.status, 0, `assemble shards failed: ${asmRes.stderr}`);
+      const asmJson = JSON.parse(asmRes.stdout);
+      assert.equal(asmJson.shardReceiptStatus, "verified_aggregated", "Assembling verified shards must emit aggregated receipt");
+      const aggReceipt = JSON.parse(await fs.readFile(asmJson.aggregatedReceiptPath, "utf8"));
+      assert.equal(aggReceipt.passed, true);
+      assert.equal(aggReceipt.aggregatedFromShards, true);
+      assert.equal(aggReceipt.masterSha256, asmJson.assembledSha256);
+
+      // Stale sibling receipt cleanup check: mutate shard1 ref to a totally mismatched blank image -> verify-master FAILS -> stale sibling master_verified.json MUST be deleted!
+      const badRefDir = path.join(shardDir1, "bad_refs");
+      await fs.mkdir(badRefDir, { recursive: true });
+      await fs.copyFile(refPhotoPath, path.join(badRefDir, "slide_01.png"));
+      const vmFail = spawnSync(process.execPath, [deckCliPath, "verify-master", "--pptx", s1Pptx, "--ref-dir", badRefDir, "--out", path.join(shardDir1, "custom_qa_fail")], { env: cleanEnv, encoding: "utf8" });
+      assert.notEqual(vmFail.status, 0, "Mismatched ref must fail verify-master");
+      const sib1StillThere = await fs.access(sib1).then(() => true).catch(() => false);
+      assert.equal(sib1StillThere, false, "Failing verify-master MUST delete stale sibling master_verified.json!");
+
+      // 5) local-board with --tpl anchor locking
+      const lbPlanPath = path.join(tmpDir, "local_plan.json");
+      const lbOutHtml = path.join(tmpDir, "local_board.html");
+      await fs.writeFile(lbPlanPath, JSON.stringify({
+        deck: { title: "Local Board Test", lang: "zh-CN" },
+        pages: [
+          { pageId: "p1", pageTitle: "封面页", role: "cover", tplSlide: 1, sourceMarkdown: "主标题：Nova Brand 2026" },
+          { pageId: "p2", pageTitle: "正文矩阵页", role: "body", sourceMarkdown: "四象限分析", candidates: [{ image: refPhotoPath, label: "本地参考图" }] },
+          { pageId: "p3", pageTitle: "封底页", role: "closing", tplSlide: 2 },
+        ],
+      }), "utf8");
+      const lbRes = spawnSync(process.execPath, [deckCliPath, "local-board", "--tpl", extTplPath, "--plan", lbPlanPath, "--out", lbOutHtml], { env: cleanEnv, encoding: "utf8" });
+      assert.equal(lbRes.status, 0, `local-board failed: ${lbRes.stderr}\n${lbRes.stdout}`);
+      const lbJson = JSON.parse(lbRes.stdout);
+      assert.equal(lbJson.ok, true);
+      assert.equal(lbJson.lockedAnchorPages.length, 2, "local-board must auto-lock cover & closing anchor pages to official .pptx template");
+      const lbHtml = await fs.readFile(lbOutHtml, "utf8");
+      assert.ok(lbHtml.includes("tpl:slide1") && lbHtml.includes("tpl:slide2"), "local-board HTML must render locked template clone cards");
+
+      // 6) pdf-extract-assets lossless RGBA extraction (only when PyMuPDF is installed)
+      const fitzCheck = spawnSync("python3", ["-c", "import fitz"], { encoding: "utf8" });
+      if (fitzCheck.status === 0) {
+        const testPdfPath = path.join(tmpDir, "rgba_asset_test.pdf");
+        const mkPdf = spawnSync(
+          "python3",
+          [
+            "-c",
+            `
+import fitz
+from PIL import Image, ImageDraw
+im = Image.new("RGBA", (200, 200), (0, 0, 0, 0))
+ImageDraw.Draw(im).ellipse([20, 20, 180, 180], fill=(255, 36, 66, 255))
+png_p = ${JSON.stringify(path.join(tmpDir, "circle_alpha.png"))}
+im.save(png_p)
+doc = fitz.open()
+pg = doc.new_page(width=960, height=540)
+pg.insert_image(fitz.Rect(100, 80, 300, 280), filename=png_p)
+doc.save(${JSON.stringify(testPdfPath)})
+doc.close()
+`,
+          ],
+          { encoding: "utf8" }
+        );
+        assert.equal(mkPdf.status, 0, `Create test RGBA PDF failed: ${mkPdf.stderr}`);
+        const assetsOut = path.join(tmpDir, "pdf_rgba_assets");
+        const exRes = spawnSync("python3", [visionKernelPath, "pdf-extract-assets", "-"], {
+          input: JSON.stringify({ pdfPath: testPdfPath, pages: [1], outDir: assetsOut }),
+          encoding: "utf8",
+        });
+        assert.equal(exRes.status, 0, `pdf-extract-assets failed: ${exRes.stderr}`);
+        const exJson = JSON.parse(exRes.stdout);
+        assert.equal(exJson.available, true);
+        assert.ok(exJson.totalPlacements >= 1, "pdf-extract-assets must extract embedded RGBA graphic");
+        const a0 = exJson.pages[0].assets[0];
+        assert.equal(a0.hasAlpha, true, "Extracted PDF asset must preserve alpha channel");
+        assert.equal(a0.hasTransparentPixels, true, "Extracted PDF asset must preserve real transparent pixels");
+        assert.ok(Math.abs(a0.x - 133.3) < 5 && Math.abs(a0.w - 266.7) < 5, `Expected 1280x720 mapped bbox ~(133, 107, 267x267), got ${JSON.stringify(a0)}`);
+      }
+    }
+
+    console.log("  [PASS] v0.9.3 Gate Precision, Fingerprint Exemptions, Dual-Metric Edge Audit, Shard Receipts, PDF RGBA Assets & local-board verified!");
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+}
+
 async function main() {
   await testPluggableProviders();
   await testM3Finalizer();
@@ -5330,7 +5755,8 @@ async function main() {
   await testV080ZeroLibreOfficeAndUnifiedSceneUpgrades();
   await testV090NativeRendererAndDefaultEngine();
   await testV092FourLayerArchitecture();
-  console.log("\nALL 18 PROVIDER SPI + M3 FINALIZER + SKILL UPDATER + SELECTION ENGINE 2.1 + CROSS-LINGUAL I18N + DIAGRAM FIDELITY + RED-TEAM + ZERO-LIBREOFFICE + V0.9.2 4-LAYER TESTS PASSED!");
+  await testV093HardeningAndWorkflowUpgrades();
+  console.log("\nALL 19 PROVIDER SPI + M3 FINALIZER + SKILL UPDATER + SELECTION ENGINE 2.1 + CROSS-LINGUAL I18N + DIAGRAM FIDELITY + RED-TEAM + ZERO-LIBREOFFICE + V0.9.2 4-LAYER + V0.9.3 HARDENING TESTS PASSED!");
 }
 
 main().catch((err) => {

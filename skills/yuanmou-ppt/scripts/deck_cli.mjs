@@ -21,6 +21,7 @@ import {
   finalizeDeck,
   archivePreviousDeliveredFile,
   auditStructuralCollapse,
+  summarizePrioritizedWarnings,
   renderDeckToPngs,
   buildShowcaseGalleryHtml,
   discoverRenderToolchain,
@@ -39,6 +40,7 @@ import {
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const SKILL_DIR = path.resolve(SCRIPT_DIR, "..");
 const VISION_KERNEL_PATH = path.join(SCRIPT_DIR, "vision_kernel.py");
+const PROVIDER_CLI_PATH = path.join(SCRIPT_DIR, "provider_cli.mjs");
 
 const INSTALL_RENDER_HINT = [
   "默认内置引擎（零 LibreOffice 依赖）：pip install pillow",
@@ -494,6 +496,10 @@ async function main() {
       "assets-dir": { type: "string" },
       outline: { type: "string" },
       "batch-size": { type: "string" },
+      tpl: { type: "string" },
+      portable: { type: "boolean" },
+      lang: { type: "string" },
+      "chrome-policy": { type: "string" },
     },
   });
 
@@ -741,19 +747,139 @@ async function main() {
       rawPlan.base && !resolvedSources[rawPlan.base] && !path.isAbsolute(rawPlan.base)
         ? path.resolve(planDir, rawPlan.base)
         : rawPlan.base;
+    const assembledOutPath = path.resolve(values.out);
     const assembled = await assembleDeck({
       base: baseSpec,
       sources: resolvedSources,
       slides: rawPlan.slides || [],
-      outPptxPath: values.out,
+      outPptxPath: assembledOutPath,
+      templateSources: Array.isArray(rawPlan.templateSources) ? rawPlan.templateSources : null,
     });
+    const assembledSha256 = await sha256File(assembledOutPath);
+
+    // Cryptographic Shard Receipt Aggregation & Auto-Derived Master Map:
+    // 1) Pure Phase-1 shard merge (no bodyFrom): if EVERY referenced source carries a valid, SHA-256-matched
+    //    `master_verified.json` (`passed: true`), emit an aggregated `master_verified.json` beside `assembledOutPath`
+    //    so Phase-2 `verify --master <assembled.pptx>` works seamlessly without re-verifying every shard!
+    // 2) Phase-2 shell+body graft (`bodyFrom`): auto-derive `assembled_master_map.json` mapping final slides -> master slides.
+    const slideSpecs = Array.isArray(rawPlan.slides) ? rawPlan.slides : [];
+    const usesBodyFrom = slideSpecs.some((s) => Boolean(s?.bodyFrom));
+    let aggregatedReceiptPath = null;
+    let shardReceiptStatus = "not_applicable";
+    let autoMasterMapPath = null;
+    let autoMasterMap = [];
+
+    if (usesBodyFrom) {
+      const bodySources = new Set();
+      for (let i = 0; i < slideSpecs.length; i++) {
+        const bf = slideSpecs[i]?.bodyFrom;
+        if (bf && Number.isInteger(Number(bf.slide)) && Number(bf.slide) >= 1) {
+          bodySources.add(bf.from);
+          autoMasterMap.push({ slide: i + 1, masterSlide: Number(bf.slide), source: bf.from });
+        }
+      }
+      if (autoMasterMap.length > 0 && bodySources.size === 1) {
+        const cleanMap = autoMasterMap.map(({ slide, masterSlide }) => ({ slide, masterSlide }));
+        autoMasterMapPath = path.join(path.dirname(assembledOutPath), "assembled_master_map.json");
+        await fs.writeFile(autoMasterMapPath, JSON.stringify(cleanMap, null, 2) + "\n", "utf8");
+        autoMasterMap = cleanMap;
+      }
+    } else if (slideSpecs.length > 0) {
+      const defaultKey = typeof rawPlan.base === "string" && resolvedSources[rawPlan.base] ? rawPlan.base : null;
+      const usedKeys = [...new Set(slideSpecs.map((s) => s.from || defaultKey).filter(Boolean))];
+      const verifiedShards = [];
+      let allShardsVerified = usedKeys.length > 0;
+      let totalCompared = 0;
+      let totalRefs = 0;
+      const shardSlideUsage = new Map();
+      for (const s of slideSpecs) {
+        const k = s.from || defaultKey;
+        shardSlideUsage.set(k, (shardSlideUsage.get(k) || 0) + 1);
+      }
+
+      for (const k of usedKeys) {
+        const srcPath = resolvedSources[k];
+        if (!srcPath || !existsSync(srcPath)) {
+          allShardsVerified = false;
+          continue;
+        }
+        const srcSha = await sha256File(srcPath);
+        const srcDir = path.dirname(srcPath);
+        const candidates = [
+          path.join(srcDir, "master_verified.json"),
+          path.join(srcDir, "qa_master", "master_verified.json"),
+        ];
+        const foundR = candidates.find((p) => existsSync(p)) || null;
+        if (!foundR) {
+          allShardsVerified = false;
+          continue;
+        }
+        try {
+          const parsed = JSON.parse(await fs.readFile(foundR, "utf8"));
+          const shaOk =
+            parsed?.schema === "yuanmou.master.verified/v1" &&
+            parsed?.passed === true &&
+            typeof parsed.masterSha256 === "string" &&
+            parsed.masterSha256.toLowerCase() === srcSha.toLowerCase();
+          if (!shaOk) {
+            allShardsVerified = false;
+            continue;
+          }
+          const usedCount = shardSlideUsage.get(k) || 0;
+          const shardCompared = Number(parsed.comparedSlideCount ?? 0);
+          totalCompared += Math.min(usedCount, shardCompared);
+          totalRefs += Math.min(usedCount, Number(parsed.refCount ?? shardCompared));
+          verifiedShards.push({
+            key: k,
+            masterPptx: srcPath,
+            masterSha256: srcSha,
+            receiptPath: foundR,
+            verificationMode: parsed.verificationMode || "ooxml-preview",
+            usedSlides: usedCount,
+            avgEdgeSimilarityPct: parsed.avgEdgeSimilarityPct ?? null,
+          });
+        } catch {
+          allShardsVerified = false;
+        }
+      }
+
+      if (allShardsVerified && verifiedShards.length > 0) {
+        const nonVisualShard = verifiedShards.some(
+          (sh) => sh.verificationMode === "code-gates-only" || sh.verificationMode === "node-layout-audit"
+        );
+        const aggregatedReceipt = {
+          schema: "yuanmou.master.verified/v1",
+          passed: true,
+          aggregatedFromShards: true,
+          verificationMode: nonVisualShard ? "node-layout-audit" : "aggregated-shards",
+          masterPptx: assembledOutPath,
+          masterSha256: assembledSha256,
+          masterCount: assembled.slides.count,
+          refCount: totalRefs,
+          comparedSlideCount: totalCompared,
+          shards: verifiedShards,
+          autoMasterMap: slideSpecs.map((_, idx) => ({ slide: idx + 1, masterSlide: idx + 1 })),
+        };
+        aggregatedReceiptPath = path.join(path.dirname(assembledOutPath), "master_verified.json");
+        await fs.writeFile(aggregatedReceiptPath, JSON.stringify(aggregatedReceipt, null, 2) + "\n", "utf8");
+        shardReceiptStatus = "verified_aggregated";
+      } else if (verifiedShards.length > 0) {
+        shardReceiptStatus = "incomplete_unverified_shards";
+      }
+    }
+
     console.log(
       JSON.stringify(
         {
           ok: true,
-          assembledPptx: path.resolve(values.out),
+          assembledPptx: assembledOutPath,
+          assembledSha256,
           slideCount: assembled.slides.count,
           slideSize: assembled.slideSize,
+          shardReceiptStatus,
+          aggregatedReceiptPath,
+          autoMasterMapPath,
+          autoMasterMapCount: autoMasterMap.length,
         },
         null,
         2
@@ -1075,8 +1201,89 @@ async function main() {
 
     const extractedPages = extracted.pages || [];
     const needsRebuild = (p) => p.pdfKind === "raster" || p.pdfKind === "png_heavy_diagram";
-    const vectorPages = extractedPages.filter((p) => !needsRebuild(p));
-    const rebuildPages = extractedPages.filter((p) => needsRebuild(p));
+    const initialVectorPages = extractedPages.filter((p) => !needsRebuild(p));
+    const demoteReasonByPage = new Map();
+
+    // Lightweight static self-check & fragmentation triage on compiled vector pages:
+    // Automatically demotes complex/fragmented vector PDFs that fail master-mode static checks into `rebuildPages`
+    // so broken compiled pages never trap downstream Phase-1 workflows.
+    let preflightCompiled = null;
+    if (initialVectorPages.length > 0) {
+      const probePptx = path.join(outDir, "_vector_preflight_probe.pptx");
+      try {
+        preflightCompiled = await compilePdfVectorSpecToMasterPptx({
+          pages: initialVectorPages,
+          outPptxPath: probePptx,
+          placeholdersDir,
+          keepText: Boolean(values["keep-text"]),
+          targetLang: values["target-lang"],
+          latinFont: values["latin-font"],
+          eaFont: values["ea-font"],
+          title: values.title || `Phase-1 Preflight (${path.basename(absPdf)})`,
+        });
+        const probeBuf = await fs.readFile(probePptx);
+        const probeVal = await validateDeckBuffer(probeBuf, {
+          antiSlop: "off",
+          fontPolicy: "off",
+          masterMode: true,
+        });
+        const failCodesBySlide = new Map();
+        for (const iss of probeVal.issues || []) {
+          if (iss.severity === "fail" && iss.slide >= 1) {
+            if (!failCodesBySlide.has(iss.slide)) failCodesBySlide.set(iss.slide, []);
+            failCodesBySlide.get(iss.slide).push(iss.code);
+          }
+        }
+        initialVectorPages.forEach((vp, idx) => {
+          const slideNo = idx + 1;
+          const failCodes = failCodesBySlide.get(slideNo) || [];
+          const fragmentedImages = (vp.rawImageCount || 0) >= 18 && (vp.overlappingImagePairs || 0) >= 1;
+          const hyperFragmentedDrawings = (vp.texts?.length || 0) > 0 && (vp.drawings?.length || 0) > 180;
+          if (failCodes.length > 0) {
+            demoteReasonByPage.set(vp.page, `static_preflight_fail:${[...new Set(failCodes)].join(",")}`);
+          } else if (fragmentedImages) {
+            demoteReasonByPage.set(
+              vp.page,
+              `fragmented_overlapping_images:raw=${vp.rawImageCount},overlap=${vp.overlappingImagePairs}`
+            );
+          } else if (hyperFragmentedDrawings) {
+            demoteReasonByPage.set(vp.page, `hyper_fragmented_drawings:${vp.drawings.length}`);
+          }
+        });
+      } catch {
+        // Non-fatal: keep initial classification if preflight cannot run
+      } finally {
+        await fs.rm(probePptx, { force: true }).catch(() => {});
+      }
+    }
+
+    const vectorPages = extractedPages.filter((p) => !needsRebuild(p) && !demoteReasonByPage.has(p.page));
+    const rebuildPages = extractedPages.filter((p) => needsRebuild(p) || demoteReasonByPage.has(p.page));
+    const demotedPages = extractedPages
+      .filter((p) => demoteReasonByPage.has(p.page))
+      .map((p) => ({ page: p.page, originalKind: p.pdfKind, reason: demoteReasonByPage.get(p.page) }));
+
+    // Automatically extract lossless RGBA embedded decorative assets (xref + smask) for all pages routed to visual rebuild
+    let rebuildAssetsRes = null;
+    const rebuildAssetsDir = path.join(outDir, "rebuild_assets");
+    if (rebuildPages.length > 0 && toolchain.python3) {
+      try {
+        const resAssets = runVisionKernel(
+          "pdf-extract-assets",
+          {
+            pdfPath: absPdf,
+            pages: rebuildPages.map((p) => p.page),
+            outDir: rebuildAssetsDir,
+          },
+          toolchain.python3
+        );
+        if (resAssets?.available) {
+          rebuildAssetsRes = resAssets;
+        }
+      } catch {
+        rebuildAssetsRes = null;
+      }
+    }
 
     if (extractedPages.length > 0 && vectorPages.length === 0) {
       await fs.rm(outPptx, { force: true });
@@ -1115,21 +1322,26 @@ async function main() {
             pdfMasterSpecPath: pdfSpecPath,
             refDir: refsDir,
             rebuildGridDir: gridPathByPage.size > 0 ? rebuildGridsDir : null,
+            rebuildAssetsDir: rebuildAssetsRes ? rebuildAssetsRes.outDir : null,
+            rebuildAssetsManifest: rebuildAssetsRes ? rebuildAssetsRes.manifestPath : null,
+            rebuildAssetCount: rebuildAssetsRes ? rebuildAssetsRes.totalPlacements : 0,
             slideCount: extractedPages.length,
             rasterPages,
             pngHeavyPages,
+            demotedPages,
             pageSummary: extractedPages.map((p, idx) => ({
               masterSlide: idx + 1,
               pdfPage: p.page,
-              pdfKind: p.pdfKind,
+              pdfKind: demoteReasonByPage.has(p.page) ? "demoted_complex_vector" : p.pdfKind,
+              demoteReason: demoteReasonByPage.get(p.page) || null,
               needsVisualRebuild: true,
               refPath: p.refPath,
               gridPath: gridPathByPage.get(p.page) || null,
             })),
             nextStepHint:
               pngHeavyPages.length > 0 && rasterPages.length === 0
-                ? `PNG 叠层伪矢量图示 PDF（第 ${pngHeavyPages.join(",")} 页）：已导出高清参考图至 "${refsDir}"、1280×720 坐标标尺网格至 "${rebuildGridsDir}" 及精确文字/配色坐标尺 "${pdfSpecPath}"，请以 3–4 页/批原生精绘骨架后执行 verify-master。`
-                : `光栅/PNG 图示主导 PDF：已导出高清参考图至 "${refsDir}" 及 1280×720 坐标标尺网格至 "${rebuildGridsDir}"，请以 3–4 页/批按位图复刻路线精绘纯骨架母版并逐批 verify-master。`,
+                ? `PNG 叠层伪矢量图示 PDF（第 ${pngHeavyPages.join(",")} 页）：已导出高清参考图至 "${refsDir}"、1280×720 坐标标尺网格至 "${rebuildGridsDir}"、无损 RGBA 嵌入素材至 "${rebuildAssetsRes ? rebuildAssetsRes.outDir : "(none)"}" 及精确文字/配色坐标尺 "${pdfSpecPath}"，请以 3–4 页/批原生精绘骨架后执行 verify-master。`
+                : `光栅/PNG 图示/自检降级主导 PDF：已导出高清参考图至 "${refsDir}"、1280×720 坐标标尺网格至 "${rebuildGridsDir}" 及无损 RGBA 素材清单 "${rebuildAssetsRes ? rebuildAssetsRes.manifestPath : "(none)"}"，请以 3–4 页/批按位图复刻路线精绘纯骨架母版并逐批 verify-master。`,
           },
           null,
           2
@@ -1138,8 +1350,8 @@ async function main() {
       return;
     }
 
-    // Mixed PDF (both clean vector/hybrid pages AND raster / png_heavy_diagram pages):
-    // Compile ONLY clean vector pages into `masters_vector.pptx` + emit split ref dirs, ruler grids, rebuild manifest & assembleDeck plan!
+    // Mixed PDF (both clean vector/hybrid pages AND raster / png_heavy_diagram / demoted pages):
+    // Compile ONLY clean vector pages into `masters_vector.pptx` + emit split ref dirs, ruler grids, rebuild_assets, rebuild manifest & assembleDeck plan!
     if (vectorPages.length > 0 && rebuildPages.length > 0) {
       const mastersVectorPath = path.resolve(values.pptx || path.join(outDir, "masters_vector.pptx"));
       const vectorRefsDir = path.join(outDir, "vector_refs");
@@ -1171,7 +1383,8 @@ async function main() {
         rebuildEntries.push({
           rebuiltSlide: ri + 1,
           pdfPage: rp.page,
-          pdfKind: rp.pdfKind,
+          pdfKind: demoteReasonByPage.has(rp.page) ? "demoted_complex_vector" : rp.pdfKind,
+          demoteReason: demoteReasonByPage.get(rp.page) || null,
           refPath: dst,
           gridPath: toolchain.hasPillow ? gOut : null,
           batch: Math.floor(ri / 4) + 1,
@@ -1207,6 +1420,8 @@ async function main() {
             schema: "yuanmou.pdf.rebuild.manifest/v1",
             pdfPath: absPdf,
             pdfMasterSpecPath: pdfSpecPath,
+            rebuildAssetsDir: rebuildAssetsRes ? rebuildAssetsRes.outDir : null,
+            rebuildAssetsManifest: rebuildAssetsRes ? rebuildAssetsRes.manifestPath : null,
             batchSizeRecommendation: 4,
             rebuildPages: rebuildEntries,
           },
@@ -1253,6 +1468,9 @@ async function main() {
             vectorRefDir: vectorRefsDir,
             rebuildRefDir: rebuildRefsDir,
             rebuildGridDir: hasRebuildGrids ? rebuildGridsDir : null,
+            rebuildAssetsDir: rebuildAssetsRes ? rebuildAssetsRes.outDir : null,
+            rebuildAssetsManifest: rebuildAssetsRes ? rebuildAssetsRes.manifestPath : null,
+            rebuildAssetCount: rebuildAssetsRes ? rebuildAssetsRes.totalPlacements : 0,
             rebuildManifestPath,
             assemblePlanPath,
             placeholdersDir: compiledVec.placeholdersDir,
@@ -1262,6 +1480,7 @@ async function main() {
             vectorPages: vectorPages.map((p) => p.page),
             rasterPages: rebuildPages.filter((p) => p.pdfKind === "raster").map((p) => p.page),
             pngHeavyPages: rebuildPages.filter((p) => p.pdfKind === "png_heavy_diagram").map((p) => p.page),
+            demotedPages,
             totalImageSlots: compiledVec.totalImageSlots,
             totalTextSlots: compiledVec.totalTextSlots,
             pageSummary: extractedPages.map((p, idx) => {
@@ -1274,12 +1493,13 @@ async function main() {
                 originalOrder: idx + 1,
                 rebuiltSlide: rebuildIdxByPage.get(p.page),
                 pdfPage: p.page,
-                pdfKind: p.pdfKind,
+                pdfKind: demoteReasonByPage.has(p.page) ? "demoted_complex_vector" : p.pdfKind,
+                demoteReason: demoteReasonByPage.get(p.page) || null,
                 needsVisualRebuild: true,
                 refPath: p.refPath,
               };
             }),
-            nextStepHint: `Mixed PDF split: 1) Keep ${vectorPages.length} compiled vector slide(s) in "${compiledVec.outPptxPath}" (verify with --ref-dir "${vectorRefsDir}"); 2) Rebuild ONLY the ${rebuildPages.length} page(s) in "${rebuildManifestPath}" in 3–4 slide batches into "${path.join(outDir, "masters_rebuilt.pptx")}"; 3) Merge via \`deck_cli.mjs assemble --plan "${assemblePlanPath}" --out "${path.join(outDir, "masters.pptx")}"\`.`,
+            nextStepHint: `Mixed PDF split: 1) Keep ${vectorPages.length} compiled vector slide(s) in "${compiledVec.outPptxPath}" (verify with --ref-dir "${vectorRefsDir}"); 2) Rebuild ONLY the ${rebuildPages.length} page(s) in "${rebuildManifestPath}" (with RGBA assets in "${rebuildAssetsRes ? rebuildAssetsRes.outDir : "(none)"}") in 3–4 slide batches into "${path.join(outDir, "masters_rebuilt.pptx")}"; 3) Merge via \`deck_cli.mjs assemble --plan "${assemblePlanPath}" --out "${path.join(outDir, "masters.pptx")}"\`.`,
           },
           null,
           2
@@ -1332,6 +1552,7 @@ async function main() {
       throw new Error(`verify-master requires an existing --pptx <masters.pptx> (got: ${masterPath})`);
     }
     const outDir = path.resolve(values.out || path.join(path.dirname(masterPath), "qa_master"));
+    const siblingReceiptPath = path.join(path.dirname(masterPath), "master_verified.json");
     await fs.mkdir(outDir, { recursive: true });
 
     const buf = await fs.readFile(masterPath);
@@ -1342,6 +1563,9 @@ async function main() {
       masterMode: true,
     });
     if (!validation.passed) {
+      if (existsSync(siblingReceiptPath)) {
+        await fs.rm(siblingReceiptPath, { force: true }).catch(() => {});
+      }
       const summary = validation.issues
         .filter((i) => i.severity === "fail")
         .map((i) => `  - [${i.gate}/${i.code}] ${i.message}`)
@@ -1349,11 +1573,25 @@ async function main() {
       throw new Error(`verify-master blocked by static gates (${validation.failCount} failure(s)):\n${summary}`);
     }
 
-    // Extract per-master slot inventory (with total <p:pic> area %) so Phase-1 photo-slot gate & Phase-2 audit have a signed baseline
+    // Extract per-master slot inventory (with total <p:pic> area % + normalized photo mask boxes for structure edge audit)
     const { inspection } = await inspectTemplateDeck({ pptxPath: masterPath });
-    const slideArea = Math.max(1, (inspection.slideSize?.width || 1280) * (inspection.slideSize?.height || 720));
+    const slideW = Math.max(1, inspection.slideSize?.width || 1280);
+    const slideH = Math.max(1, inspection.slideSize?.height || 720);
+    const slideArea = slideW * slideH;
+    const picMaskBoxesPerSlide = [];
     const masterInventory = inspection.records.map((rec) => {
       const imgEls = rec.elements.filter((e) => e.kind === "image" || e.hasImageFill);
+      const maskBoxes = [];
+      for (const e of imgEls) {
+        const pos = e.position;
+        if (!pos || pos.width <= 8 || pos.height <= 8) continue;
+        const x0 = Math.max(0, Math.min(1, (pos.left ?? 0) / slideW));
+        const y0 = Math.max(0, Math.min(1, (pos.top ?? 0) / slideH));
+        const x1 = Math.max(0, Math.min(1, ((pos.left ?? 0) + pos.width) / slideW));
+        const y1 = Math.max(0, Math.min(1, ((pos.top ?? 0) + pos.height) / slideH));
+        if (x1 > x0 && y1 > y0) maskBoxes.push([x0, y0, x1, y1]);
+      }
+      picMaskBoxesPerSlide.push(maskBoxes);
       const imgArea = imgEls.reduce(
         (acc, e) => acc + Math.max(0, e.position?.width || 0) * Math.max(0, e.position?.height || 0),
         0
@@ -1444,7 +1682,14 @@ async function main() {
         angleMismatches: [],
       };
       await fs.writeFile(manifestPath, JSON.stringify(receipt, null, 2) + "\n", "utf8");
-      console.log(JSON.stringify({ ...receipt, manifestPath }, null, 2));
+      if (siblingReceiptPath !== manifestPath) {
+        if (passed) {
+          await fs.writeFile(siblingReceiptPath, JSON.stringify(receipt, null, 2) + "\n", "utf8");
+        } else if (existsSync(siblingReceiptPath)) {
+          await fs.rm(siblingReceiptPath, { force: true }).catch(() => {});
+        }
+      }
+      console.log(JSON.stringify({ ...receipt, manifestPath, siblingReceiptPath: passed ? siblingReceiptPath : null }, null, 2));
       if (!passed) process.exitCode = 1;
       return;
     }
@@ -1473,6 +1718,7 @@ async function main() {
           outDir,
           batchSize: 4,
           xrayMode: enableXray ? "all" : "none",
+          picMaskBoxes: picMaskBoxesPerSlide,
         },
         toolchain.python3
       );
@@ -1620,6 +1866,10 @@ async function main() {
             slide: x.slide,
             ref: x.refName,
             edgeSimilarityPct: x.edgeSimilarityPct,
+            rawEdgeSimilarityPct: x.rawEdgeSimilarityPct ?? x.edgeSimilarityPct,
+            structureEdgeSimilarityPct: x.structureEdgeSimilarityPct ?? x.edgeSimilarityPct,
+            picMaskAreaPct: x.picMaskAreaPct ?? 0,
+            structureMaskCapped: Boolean(x.structureMaskCapped),
             similarityPct: x.similarityPct,
           }))
       : [];
@@ -1682,8 +1932,16 @@ async function main() {
       masterComparePdf: comparePdf,
       masterInventory,
       manifestPath,
+      siblingReceiptPath: passed ? siblingReceiptPath : null,
     };
     await fs.writeFile(manifestPath, JSON.stringify(receipt, null, 2) + "\n", "utf8");
+    if (siblingReceiptPath !== manifestPath) {
+      if (passed) {
+        await fs.writeFile(siblingReceiptPath, JSON.stringify(receipt, null, 2) + "\n", "utf8");
+      } else if (existsSync(siblingReceiptPath)) {
+        await fs.rm(siblingReceiptPath, { force: true }).catch(() => {});
+      }
+    }
     console.log(JSON.stringify(receipt, null, 2));
     if (!passed) {
       process.exitCode = 1;
@@ -1770,8 +2028,10 @@ async function main() {
         path.join(path.dirname(masterAbs), "qa_master", "master_verified.json"),
       ].filter(Boolean);
       const foundReceiptPath = receiptCandidates.find((p) => existsSync(p)) || null;
+      let parsedMasterReceipt = null;
       if (foundReceiptPath) {
         const parsed = JSON.parse(await fs.readFile(foundReceiptPath, "utf8"));
+        parsedMasterReceipt = parsed;
         if (parsed.schema !== "yuanmou.master.verified/v1" || parsed.passed !== true) {
           throw new Error(
             `[MASTER_RECEIPT_INVALID] Phase-1 receipt "${foundReceiptPath}" has schema=${parsed.schema}, passed=${parsed.passed} — fix Phase-1 masters and re-run \`verify-master\` before Phase 2!`
@@ -1825,6 +2085,18 @@ async function main() {
               return { slide: s, masterSlide: m };
             })
             .filter((x) => Number.isInteger(x.slide) && Number.isInteger(x.masterSlide));
+        }
+      } else {
+        const autoMapCandidate = path.join(path.dirname(candidatePath), "assembled_master_map.json");
+        if (existsSync(autoMapCandidate)) {
+          try {
+            const autoParsed = JSON.parse(await fs.readFile(autoMapCandidate, "utf8"));
+            if (Array.isArray(autoParsed) && autoParsed.length > 0) slideMap = autoParsed;
+          } catch {
+            // ignore
+          }
+        } else if (Array.isArray(parsedMasterReceipt?.autoMasterMap) && parsedMasterReceipt.autoMasterMap.length > 0) {
+          slideMap = parsedMasterReceipt.autoMasterMap;
         }
       }
       masterAudit = await auditMasterSlotIntegrity({
@@ -1895,6 +2167,7 @@ async function main() {
         fontPolicy: values["font-policy"] || "warn",
         allowFullBgPic: Boolean(values["allow-full-bg-pic"]),
         preserveHistory,
+        tplPptxPath: values.source || null,
       });
       validation = finRes.validation;
       targetPptx = finRes.outputPath;
@@ -1905,6 +2178,7 @@ async function main() {
         antiSlop: values["anti-slop"] || "fail",
         fontPolicy: values["font-policy"] || "warn",
         allowFullBgPic: Boolean(values["allow-full-bg-pic"]),
+        tplPptxPath: values.source || null,
       });
       if (!validation.passed) {
         const summary = validation.issues
@@ -1914,6 +2188,7 @@ async function main() {
         throw new Error(`verify blocked (${validation.failCount} failure(s)):\n${summary}`);
       }
     }
+    const prioritizedWarnSummary = summarizePrioritizedWarnings(validation.issues, 12);
 
     // 3) Render all slides via default zero-LibreOffice native OOXML preview OR optional LibreOffice (Tier-3 pure-Node fallback if neither exists)
     const wantStrictLibreOffice =
@@ -1955,7 +2230,8 @@ async function main() {
             gates: validation.gates,
             failCount: validation.failCount,
             warnCount: validation.warnCount,
-            warnings: validation.issues.filter((i) => i.severity === "warn").slice(0, 12),
+            warnByCode: prioritizedWarnSummary.warnByCode,
+            warnings: prioritizedWarnSummary.warnings,
             sourceIntegrity,
             visualVerification: {
               status: "skipped_missing_deps",
@@ -2176,7 +2452,8 @@ async function main() {
                   "Deck has >=6 slides — run `deck_cli.mjs critic-pack` and invoke an independent cold-start Red-Team Visual Critic subagent (5 slides/batch, max 2 rounds) before final delivery.",
               }
             : {}),
-          warnings: validation.issues.filter((i) => i.severity === "warn").slice(0, 12),
+          warnByCode: prioritizedWarnSummary.warnByCode,
+          warnings: prioritizedWarnSummary.warnings,
           sourceIntegrity,
           renderedSlides: renderedPngs,
           qaSheetPng: qaSheet?.qaSheetPng || null,
@@ -2192,8 +2469,209 @@ async function main() {
     return;
   }
 
+  if (cmd === "local-board") {
+    if (!values.out) {
+      throw new Error("local-board requires --out <selection_board.html> and --plan <local_plan.json> (or --tpl <template.pptx>)");
+    }
+    const outHtmlPath = path.resolve(values.out);
+    const cacheDir = path.join(path.dirname(outHtmlPath), "_local_board_cache");
+    await fs.mkdir(cacheDir, { recursive: true });
+
+    let planDir = process.cwd();
+    let rawPlan = {};
+    if (values.plan) {
+      const planPath = path.resolve(values.plan);
+      planDir = path.dirname(planPath);
+      rawPlan = JSON.parse(await fs.readFile(planPath, "utf8"));
+    }
+
+    const resolveRel = (p) => (!p ? null : path.isAbsolute(p) ? p : path.resolve(planDir, p));
+    const tplPath = resolveRel(values.tpl || rawPlan.template || rawPlan.tpl || null);
+    if (!values.plan && !tplPath) {
+      throw new Error("local-board requires --plan <local_plan.json> or --tpl <template.pptx>");
+    }
+
+    const pptxRenderCache = new Map();
+    const renderPptxCached = async (pPath, tag) => {
+      const abs = path.resolve(pPath);
+      if (pptxRenderCache.has(abs)) return pptxRenderCache.get(abs);
+      if (!existsSync(abs)) throw new Error(`local-board PPTX not found: ${abs}`);
+      const h = createHash("sha1").update(abs).digest("hex").slice(0, 8);
+      const subDir = path.join(cacheDir, `${tag}_${h}`);
+      const res = await renderSlidesForPreview(abs, subDir, depInfo, 150);
+      const pngs = res?.pngFiles || [];
+      pptxRenderCache.set(abs, pngs);
+      return pngs;
+    };
+
+    const pdfRenderCache = new Map();
+    const renderPdfPageCached = async (pPath, pageNo) => {
+      const abs = path.resolve(pPath);
+      const key = `${abs}#${pageNo}`;
+      if (pdfRenderCache.has(key)) return pdfRenderCache.get(key);
+      if (!existsSync(abs)) throw new Error(`local-board PDF not found: ${abs}`);
+      const h = createHash("sha1").update(abs).digest("hex").slice(0, 8);
+      const outDirPdf = path.join(cacheDir, `pdf_${h}`);
+      const png = await ensureReferenceImagePath(abs, outDirPdf, pageNo, toolchain);
+      pdfRenderCache.set(key, png);
+      return png;
+    };
+
+    let tplPngs = [];
+    if (tplPath) {
+      tplPngs = await renderPptxCached(tplPath, "tpl");
+    }
+
+    const ANCHOR_ROLES = new Set(["cover", "toc", "divider", "closing"]);
+    const defaultTplSlideForRole = (role) => {
+      if (tplPngs.length === 0) return null;
+      if (role === "cover") return 1;
+      if (role === "closing") return tplPngs.length;
+      if (role === "toc") return Math.min(2, tplPngs.length);
+      if (role === "divider") return Math.min(3, tplPngs.length);
+      return null;
+    };
+
+    const rawPages = Array.isArray(rawPlan.pages)
+      ? rawPlan.pages
+      : Array.isArray(rawPlan.sections)
+        ? rawPlan.sections
+        : tplPngs.map((_, i) => ({
+            pageId: `p${i + 1}`,
+            pageBadge: `P${i + 1}`,
+            pageTitle: `Template Slide ${i + 1}`,
+            role: i === 0 ? "cover" : i === tplPngs.length - 1 ? "closing" : "body",
+            tplSlide: i + 1,
+          }));
+
+    const lockedAnchorPages = [];
+    const boardSections = [];
+    for (let idx = 0; idx < rawPages.length; idx++) {
+      const pg = rawPages[idx];
+      const pageId = pg.pageId || `p${idx + 1}`;
+      const pageBadge = pg.pageBadge || `P${idx + 1}`;
+      const pageTitle = pg.pageTitle || pg.title || `Slide ${idx + 1}`;
+      const role = String(pg.role || pg.pageRole || "body").toLowerCase();
+      const candidates = [];
+
+      // Auto-lock anchor pages (cover/toc/divider/closing) to untouched official `.pptx` template slides
+      if (tplPngs.length > 0 && (ANCHOR_ROLES.has(role) || Number.isInteger(pg.tplSlide))) {
+        const sNo = Number.isInteger(pg.tplSlide) ? pg.tplSlide : defaultTplSlideForRole(role);
+        if (sNo && sNo >= 1 && sNo <= tplPngs.length) {
+          const isAnchor = ANCHOR_ROLES.has(role);
+          if (isAnchor) lockedAnchorPages.push({ pageId, role, tplSlide: sNo });
+          candidates.push({
+            contentPageId: `tpl:slide${sNo}`,
+            localPreviewPath: tplPngs[sNo - 1],
+            archetype: role,
+            deckTitle: path.basename(tplPath),
+            layoutSummary: isAnchor
+              ? `🔒 官方模板锚点直拷锁版（assembleDeck { from: "tpl", slide: ${sNo} }，严禁重画）`
+              : `官方模板内页参考（slide ${sNo}）`,
+            selectionSlotRole: "exact_intent",
+            matchReasons: [
+              isAnchor ? `🔒 官方 .pptx 模板锚点直拷 (slide ${sNo})` : `官方 .pptx 模板页 (slide ${sNo})`,
+            ],
+          });
+        }
+      }
+
+      const rawCands = Array.isArray(pg.candidates) ? pg.candidates : [];
+      for (let ci = 0; ci < rawCands.length; ci++) {
+        const c = rawCands[ci];
+        let localPreviewPath = null;
+        let cid = c.id || c.contentPageId || `${pageId}_c${ci + 1}`;
+        let srcLabel = c.label || "";
+        if (c.image || c.localPreviewPath) {
+          localPreviewPath = resolveRel(c.image || c.localPreviewPath);
+          srcLabel = srcLabel || path.basename(localPreviewPath);
+        } else if (c.source) {
+          const srcAbs = resolveRel(c.source);
+          const ext = path.extname(srcAbs).toLowerCase();
+          if (ext === ".pdf") {
+            const pNo = Number(c.page || 1);
+            localPreviewPath = await renderPdfPageCached(srcAbs, pNo);
+            cid = c.id || `${path.basename(srcAbs, ext)}:p${pNo}`;
+            srcLabel = srcLabel || `${path.basename(srcAbs)} P${pNo}`;
+          } else if (ext === ".pptx") {
+            const sNo = Number(c.slide || c.page || 1);
+            const pngs = await renderPptxCached(srcAbs, "ref");
+            if (sNo >= 1 && sNo <= pngs.length) {
+              localPreviewPath = pngs[sNo - 1];
+            }
+            cid = c.id || `${path.basename(srcAbs, ext)}:s${sNo}`;
+            srcLabel = srcLabel || `${path.basename(srcAbs)} S${sNo}`;
+          } else {
+            localPreviewPath = srcAbs;
+            srcLabel = srcLabel || path.basename(srcAbs);
+          }
+        }
+        candidates.push({
+          contentPageId: cid,
+          localPreviewPath,
+          archetype: c.archetype || role,
+          deckTitle: srcLabel || cid,
+          layoutSummary: c.summary || c.layoutSummary || srcLabel,
+          matchReasons: Array.isArray(c.matchReasons) ? c.matchReasons : c.reason ? [c.reason] : [srcLabel],
+        });
+      }
+
+      boardSections.push({
+        pageId,
+        pageBadge,
+        pageTitle,
+        brief: pg.brief || (ANCHOR_ROLES.has(role) && tplPath ? `官方模板 ${role} 锚点锁版` : ""),
+        copyPolicy: pg.copyPolicy || "distill",
+        sourceImagePath: resolveRel(pg.sourceImagePath || null),
+        sourceMarkdown: pg.sourceMarkdown || undefined,
+        candidates,
+      });
+    }
+
+    const boardPlanPath = path.join(cacheDir, "board_plan.json");
+    await fs.writeFile(
+      boardPlanPath,
+      JSON.stringify({ deck: rawPlan.deck || {}, sections: boardSections }, null, 2) + "\n",
+      "utf8"
+    );
+
+    const buildArgs = [
+      PROVIDER_CLI_PATH,
+      "build-board",
+      "--plan",
+      boardPlanPath,
+      "--out",
+      outHtmlPath,
+    ];
+    if (values.portable) buildArgs.push("--portable");
+    if (values.lang) buildArgs.push("--lang", values.lang);
+    if (values["chrome-policy"]) buildArgs.push("--chrome-policy", values["chrome-policy"]);
+
+    const buildRes = spawnSync(process.execPath, buildArgs, { encoding: "utf8" });
+    if (buildRes.status !== 0) {
+      throw new Error(`local-board failed while calling provider_cli.mjs build-board:\n${buildRes.stderr || buildRes.stdout}`);
+    }
+
+    console.log(
+      JSON.stringify(
+        {
+          ok: true,
+          selectionBoardHtml: outHtmlPath,
+          boardPlanPath,
+          sectionCount: boardSections.length,
+          templatePptx: tplPath,
+          templateSlideCount: tplPngs.length,
+          lockedAnchorPages,
+        },
+        null,
+        2
+      )
+    );
+    return;
+  }
+
   throw new Error(
-    `Unknown command "${cmd}". Expected: check-env | check-update | update | extract-spec | extract-assets | critic-pack | audit-receipt | pdf-to-master | verify-master | verify | assemble | make-brush | mask-image | inspect | validate-plan | prepare-starter | audit-fidelity | finalize | render | inspect-ref | diff`
+    `Unknown command "${cmd}". Expected: check-env | check-update | update | extract-spec | extract-assets | critic-pack | audit-receipt | pdf-to-master | verify-master | verify | assemble | local-board | make-brush | mask-image | inspect | validate-plan | prepare-starter | audit-fidelity | finalize | render | inspect-ref | diff`
   );
 }
 

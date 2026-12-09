@@ -1,6 +1,6 @@
 ---
 name: yuanmou-ppt
-version: 0.9.2
+version: 0.9.3
 description: All-in-One Editable PPTX Generator, 1:1 Screenshot/PDF Layout Replica & Cross-Lingual (ZH↔EN) Deck Skill — purpose-built for Marketing Campaigns (IMC), Brand Strategy, Product Launches (GTM), Agency Pitch Decks, and Data-Driven Business Presentations. Powered by zero-dependency native ECMA-376 OOXML engine @yuanmou/pptx-kit with 13,000+ 4A commercial & campaign layouts, two-stage 1:1 vector redraw, lossless .pptx template surgery, style-preserving cross-lingual reflow, embedded .xlsx spreadsheet charts, and 6 automated QA gate groups for coding agents.
 ---
 
@@ -33,7 +33,7 @@ description: All-in-One Editable PPTX Generator, 1:1 Screenshot/PDF Layout Repli
 
 Never search blindly, write raw SQL, or skip `batch-search` while online. Plan a MECE Action-Title outline first, locking `deliveryMode`, decoupled `coverTone`/`bodyTone`, `copyPolicy` (`distill`/`preserve`), and 3D orthogonal coordinates (`intent` × `pageRole` × `archetype`; `crossDomain: true` for B2B/executive, `allowSceneSpecific: true` for creator/lookbook):
 
-- **Interactive Board (Default)**: Generate `<20KB` `selection_board.html` (`--portable` for sharing; shortlist 3 anchor slides first if `>12` slides). **Every page in `pages.json` MUST pass left-side context** (`sourceImagePath` for `.pptx`/`.pdf`, `sourceMarkdown`/`sourceMarkdownFile` for docs/outlines; omit `targetImages` when image count is open). Wait for confirmation before Phase 1.
+- **Interactive Board (Default)**: Generate `<20KB` `selection_board.html` (`--portable` for sharing; shortlist 3 anchor slides first if `>12` slides; for local PDF/PPTX references + official `.pptx` template, use `deck_cli.mjs local-board --tpl <tpl.pptx> --plan <local_plan.json> --out <board.html>` which auto-locks cover/TOC/divider/closing anchor pages to `tpl` clones). **Every page in `pages.json` MUST pass left-side context** (`sourceImagePath` for `.pptx`/`.pdf`, `sourceMarkdown`/`sourceMarkdownFile` for docs/outlines; omit `targetImages` when image count is open). Wait for confirmation before Phase 1.
 - **Silent Auto-Pick (`--auto-pick`)**: Only when user explicitly opts out of selecting layouts.
 
 ```bash
@@ -152,7 +152,7 @@ s.shapes.add({ name: "decor:halo", geometry: "ellipse", left: 60, top: 140, widt
 s.shapes.add({ name: "decor:loop", svgPath: "M 0 0 L 0 42 L 260 42 L 260 6", viewBox: [0, 0, 260, 42], left: 120, top: 480, width: 260, height: 42, fill: "none", line: { color: "#E85D04", width: 2, style: "dashed", tail: { type: "triangle", width: "med", length: "med" } } });
 s.shapes.add({ name: "decor:link", geometry: "connector", kind: "straight", startPoint: { x: 260, y: 300 }, endPoint: { x: 640, y: 300 }, line: { color: "#E85D04", width: 2, style: "dashed" }, tail: { type: "triangle", width: "med", length: "med" } });
 s.tables.add({ left: 520, top: 200, width: 696, height: 280, columnTracks: [fixed(120), fr(1), fr(1)], values: [["Metric", "Base", "Target"], ["CVR", "2.1%", "3.8%"]], totalRow: false });
-s.charts.add("bar", { left: 64, top: 200, width: 560, height: 340, title: "Reach", lang: "zh-CN", categories: ["Q1", "Q2", "Q3"], series: [{ name: "Reach", values: [120, 185, 240], fill: "#0F3A7D" }] });
+s.charts.add("bar", { left: 64, top: 200, width: 560, height: 340, title: "Reach", lang: "zh-CN", categories: ["Q1", "Q2", "Q3"], series: [{ name: "Reach", values: [120, 185, 240], fill: "#0F3A7D" }] }); // pie/doughnut: pointFills (or fills): ["#A","#B"]
 
 // 4) Phase 2: Retain user template cover + graft locked Phase-1 body onto template interior (`bodyTop`/`bodyBottom` filter by element center-y; `text.set(str)` preserves per-paragraph template styling across `\n`)
 const deck2 = await assembleDeck({

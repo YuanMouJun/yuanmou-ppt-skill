@@ -1,7 +1,7 @@
 {
   "name": "@yuanmou/pptx-kit",
-  "version": "0.9.2",
-  "latestHighlights": "4-layer QA architecture: L1 anti-stretch/pie-labels/extract-assets, L2 pure-Node unified physics kernel, L3 pre-text real-pixel clutter & contrast audit, L4 critic-pack cold-start Red-Team visual critic + lightweight Gemini Desktop release ZIP | 四层架构闭环：L1防静默拉伸/饼图默认标签/母版原生资产直提、L2纯Node统一物理核（图变形/表撞行/字撞图/旋转遮挡/盲饼图）、L3落字前紧致行框真像素对比度与底图杂乱度审计、L4一键critic-pack冷启动红方审稿子代理协议与GitHub官方Gemini轻量包",
+  "version": "0.9.3",
+  "latestHighlights": "Gate precision & workflow hardening: cryptographic template-clone fingerprint exemptions, rotated AABB & layout/master bg inheritance, >=20pt headline_orphan_wrap & prioritized warnByCode, dual-metric photo-masked edge audit with anti-cheat cap, shard receipt aggregation & stale cleanup, PDF RGBA rebuild_assets extraction + self-check triage, local-board, charts fills alias & zero baseline, macOS system fontconfig | 门禁精准化与全链路加固：官方模板直拷几何指纹免误报、旋转AABB与母版背景继承、>=20pt大标题单字孤行升级fail与warnByCode优先级聚合、双口径去图结构边缘相似度（含防作弊上限）、分片回执自动聚合与失效清理、PDF自动自检降级与无损RGBA素材直提、本地选版看板local-board、图表fills别名与零基线、macOS系统fontconfig直连",
   "description": "Agency-grade Editable PPTX Generator, 1:1 Screenshot/PDF Layout Compiler & Cross-Lingual ZH↔EN Deck Engine for Marketing Campaigns (IMC), Brand Strategy, Product Launches, and Executive Pitch Decks — 13,000+ commercial layouts, live .xlsx Excel charts, lossless .pptx surgery, zero npm dependencies",
   "keywords": [
     "ppt-generator",

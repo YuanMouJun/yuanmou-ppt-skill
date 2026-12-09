@@ -32,6 +32,7 @@ export {
   auditTemplateFidelity,
   assembleDeck,
   auditMasterSlotIntegrity,
+  computeSlideGeometryFingerprint,
 } from "./src/deck-surgery.mjs";
 export { extractDesignSpec, extractTemplateAssets } from "./src/spec-extractor.mjs";
 export {
@@ -75,6 +76,7 @@ export {
   finalizeDeck,
   archivePreviousDeliveredFile,
   auditStructuralCollapse,
+  summarizePrioritizedWarnings,
 } from "./src/finalizer.mjs";
 export {
   SlideCacheStore,
