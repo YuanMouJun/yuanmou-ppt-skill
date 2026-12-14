@@ -1,6 +1,6 @@
 <div align="center">
 
-<sub>🌐 <a href="./README.md">English</a> · <b>简体中文</b> · <a href="https://ppt.resourcehub.dpdns.org">官网预览</a></sub>
+<sub>🌐 <a href="./README.md">English</a> · <b>简体中文</b> · <a href="./SECURITY.md">安全与零遥测说明</a></sub>
 
 # Yuanmou PPT · 渊眸
 
@@ -9,26 +9,37 @@
 [![Skills](https://img.shields.io/badge/skills.sh-Compatible-161514?style=flat-square)](#装上就能用)
 [![Security: A — Skills Directory](https://www.skillsdirectory.com/api/skills/yuanmoujun-yuanmou-ppt/badge)](https://www.skillsdirectory.com/skills/yuanmoujun-yuanmou-ppt)
 
-**v1.0.0 — 专为整合营销战役（IMC）、品牌策略、新品发布、活动策划与商业提案打造的 4A 六岗原生可编辑 `.pptx` 引擎、截图/矢量 PDF 1:1 编译系统与既有 `.pptx` 冻结挂载精修工具。**
+**给一句需求、参考图或旧 PPT，直接交付可双击改字改数的原生 `.pptx` —— 专为营销提案、品牌策略、活动策划与商业汇报打造。**
 
-- **100% 纯 Node.js `>= 22.5` 原生 ESM · 0 第三方 npm 依赖 · 0 Python · `@yuanmou/pptx-core` 100% 浏览器同构**
-- **阿康总控 + 4A 六岗物理隔离与双层真懒加载（`M0–M5`）**：素材盘点（`M0`）→ 纯文本章骨架借壳与口径审计（`M1`）→ 同源三套壳与同系搭档选版（`M2`）→ 3A 密码学几何锁骨（`M3`）→ 3B 干净上下文商业文案精排（`M4`）→ 每轮全新冷启动 + 4 页/张高清总览拼板独立盲审（`M5`）。
-- **零登录免配置公共商业版式体验库（`13,400+` 经 v3.0 视觉重审去劣版式，0 源文件 / 0 隐私泄露）**：内置 `1,004` 套匿名结构案簇与 `183` 套同源视觉套壳（设 `YUANMOU_OFFLINE=1` 可 100% 纯离线运行）。
-- **自研纯 JS 矢量 PDF 提取（`pdftocairo -svg`）、6 类商业矢量宏、客户 VI 母版嫁接与既有 `.pptx` 零文件冻结挂载原位精修**。
+- **全原生可编辑，不是死图也不是网页截图**：文字、图形、图片槽位、表格与内嵌真 Excel 图表全部原生生成，打开 PowerPoint / WPS / Keynote 双击即改；
+- **像 4A 策划部一样分工出稿**：从素材整理、策略大纲、统一视觉选版，到版式还原、文案精排与独立审稿一步步推进；大纲和选版两处让你先拍板，不盲跑、不跑偏；
+- **开箱自带 13,400+ 精选商业版式库**：免登录配置，先定统一的封面/章节/封底风格，再配同系正文版式，断网或本地使用也完全支持；
+- **旧 PPT 改版与截图/PDF 复刻同样顺手**：局部改页不影响其余页面，支持直接套用客户品牌母版，参考截图和 PDF 都能 1:1 转为可编辑 PPT；
+- **极简轻量 · 本地运行**：仅需 Node.js `>= 22.5`，0 第三方依赖、0 Python，你的文档、图片与 PPT 100% 留在本地不上传。
 
 ```bash
 npx skills add YuanMouJun/yuanmou-ppt-skill
 ```
 
-<p align="center">
-  <img src="./docs/showcase/hero-agency-pitch-composite.jpg" alt="Yuanmou PPT 渊眸 — 整合营销/新品发布/中英跨语言提案与 100% 原生可编辑 .pptx + 双击真 Excel 图表" width="100%">
-</p>
-
 <sub>
-  🎬 <a href="https://github.com/YuanMouJun/yuanmou-ppt-skill/releases/download/media-v2/launch-yuanmou-0.2.gif">观看 11 秒实机工作流 GIF</a> · 支持 Claude Code、Cursor、Codex、Antigravity、WorkBuddy、Trae、Qoder、CodeBuddy、OpenClaw · <a href="./SECURITY.md">100% 本地优先 · 零遥测</a>
+  支持 Claude Code、Cursor、Codex、Antigravity、WorkBuddy、Trae、Qoder、CodeBuddy、OpenClaw · <a href="./SECURITY.md">100% 本地优先 · 零遥测</a>
 </sub>
 
 </div>
+
+---
+
+## 像一支 4A 提案团队一样分工协作
+
+| 分工 | 负责什么 | 给你带来的价值 |
+| :--- | :--- | :--- |
+| **统筹对接（Nelson）** | 拆解需求、汇总大纲与选版供你确认、把控最终交付 | 全程单点沟通，该确认时先停下，不闷头跑偏 |
+| **素材整理（Echo）** | 收集文件夹 / 旧 PPT / Word 里的图片与资料，筛掉模糊和带水印图 | 自动淘汰脏图，避免劣质素材混进成稿 |
+| **策略大纲（Hannah）** | 参考同类成熟方案搭好章节结构，列出待补数据与图片清单 | 先定框架再写页，逻辑严谨、全文数字口径一致 |
+| **视觉选版（Leo）** | 先给 3 套统一主视觉三选一，再为每页配同风格的排版参考 | 封面到封底风格统一，告别东拼西凑的违和感 |
+| **版式制作（Luna）** | 按版式或截图/PDF 1:1 搭好图形、框线与母版，输出标准 `.pptx` | 还原度高，结构扎实，支持直接嫁接客户现有母版 |
+| **商业文案（Nora）** | 按版式容量与逻辑层级精炼填词，把长材料转成上屏提案语言 | 告别 AI 套话和长段文字墙，重点一眼看懂 |
+| **视觉终审（Max）** | 成稿渲染成图后独立复查文字溢出、遮挡、对比度与错漏 | 交付前替你把关，大幅减少手动返工调格式 |
 
 ---
 
@@ -36,76 +47,20 @@ npx skills add YuanMouJun/yuanmou-ppt-skill
 
 装好后直接把下面任意一条发给你的 AI Agent 即可开跑（更多场景见 [`test-prompts.json`](./test-prompts.json)）：
 
-**① 新品发布 / 全域整合营销（IMC）比稿提案（从零策划 + `13,000+` 版式同构选版）**
+**① 从零做一套完整商业提案（营销策划 / 活动方案 / 新品发布）**
 ```text
-帮我策划并生成一套 8 页的「智能声学硬件新品上市 & 全域整合营销（IMC）」提案 PPT：包含人群痛点洞察、达人分层种草矩阵、社媒内容样机页、分阶段上市节奏及可双击改数的真 .xlsx 渠道 ROI 对比图表，交付原生可编辑 .pptx。
+帮我策划并生成一套 8 页的「智能声学硬件新品上市 & 全域整合营销」提案 PPT：包含人群痛点洞察、达人分层种草矩阵、社媒内容样机页、分阶段上市节奏及可双击改数的真 Excel 渠道 ROI 对比图表，交付原生可编辑 .pptx。
 ```
 
-**② 参考截图 / PDF 1:1 编译为可编辑 `.pptx`（两阶段骨架锁死 + 原位填槽）**
+**② 把参考截图或 PDF 1:1 变成可编辑 `.pptx`**
 ```text
-把这张参考图 ./reference-slide.png 1:1 矢量复刻为原生可编辑 .pptx：阶段一先锁死几何骨架、半透明玻璃叠层与图片蒙版，并输出与参考图的左右对照验收 PDF（加 --xray 可额外生成 50% 叠图），阶段二原位填入我的 Q4 智能电车种草复盘数据与内嵌 .xlsx 图表。
+把这张参考图 ./reference-slide.png 1:1 复刻为原生可编辑 .pptx：先完整还原布局、图形框线与图片蒙版，再把里面的内容替换成我的 Q4 复盘数据与真实图表，并附带修改前后对照图。
 ```
 
-**③ `中文母本 → 英文提案` 跨语言品牌规范迁移（`extract-spec` + CJK↔Latin 几何重流）**
+**③ 修改既有 `.pptx` 或套用客户母版**
 ```text
-提取 ./brand-master-zh.pptx 的完整视觉规范（`extract-spec --target-lang en`），继承原品牌色板、母版网格、0.85x 中转英字阶微缩与 vert270 西文侧脊规范，生成一套同风格的英文海外 GTM 商业提案 .pptx（确保零窄框断词与零溢出）。
+打开我上传的 ./client-deck.pptx，只修改第 3 页文案与图表数据（或将整套中文 PPT 翻译适配为英文版），其余页面保持原样不动，输出可直接交付的 .pptx。
 ```
-
----
-
-## 作品展厅（100% 原生 OOXML `.pptx`）
-
-以下展品全部由 `@yuanmou/pptx-kit` 原生输出标准 `.pptx`，通过 **6 组 15 项自动代码与几何门禁（0 报错 0 警告）** 并经 LibreOffice 260 DPI 真机渲染直出。所有图表均内嵌真实 `.xlsx` 工作簿，放进 PowerPoint / Keynote / WPS 双击即可改数。
-
-### 1. 新品发布主题演讲 & 双击真 `.xlsx` 图表 ——《声如建筑》AURA 01
-
-暗场工业发布会节奏：封面底部 `20 Hz–40 kHz` 声谱标尺压住视觉重心；内页在纯黑画布上用原生细引线标注六处紫铜波导剖面，左右并列两张内嵌 `.xlsx` 的实测频响与阻尼对比图及瑞士网格参数表，收尾切出材质微距色卡与三段式声场闭环。👉 [**下载这套 `.pptx` 源文件验真**](https://github.com/YuanMouJun/yuanmou-ppt-skill/releases/download/media-v2/yuanmou-aura-01-flagship-sample.pptx)
-
-<p align="center">
-  <img src="https://github.com/YuanMouJun/yuanmou-ppt-skill/releases/download/media-v2/case-aura-cover.jpg" width="49%" alt="声如建筑：渊眸声学 AURA 01 发布会封面">
-  <img src="https://github.com/YuanMouJun/yuanmou-ppt-skill/releases/download/media-v2/case-aura-pages.jpg" width="49%" alt="声如建筑内页四联：硬件剖面、双真 Excel 图表、材质微距、三段式架构">
-</p>
-
-### 2. 23 页全域整合营销（IMC）全案 & 高奢美妆 / 智能电车品牌主视觉
-
-依托内置 **`13,000+` 真实 4A 提案、品牌策略与商业实战版式库**——覆盖社媒达人种草样机墙、H5 互动招募流程、纯 Node 干笔水墨蒙版、45° 菱形九宫格画框（每格保留独立图片槽位，右键即可单张换图），以及轻奢护肤香槟丝绸风与智能电车红黑战役等跨赛道视觉语言。
-
-<p align="center">
-  <img src="https://github.com/YuanMouJun/yuanmou-ppt-skill/releases/download/media-v2/case-luxury-duo.jpg" width="96%" alt="渊眸美研轻奢画册封面与渊眸智行红黑战役总纲">
-</p>
-<p align="center">
-  <img src="https://github.com/YuanMouJun/yuanmou-ppt-skill/releases/download/media-v2/case-yuanmou-tv-grid.jpg" width="96%" alt="渊眸电视 23 页全套原生商业整合营销方案">
-</p>
-
-### 3. `中↔英` 跨语言品牌重构、高密度增长漏斗 & 旧 `.pptx` 原位手术
-
-- **`ZH↔EN` 跨语言重构引擎（`extract-spec` + 阶段一前置几何适配）**：从任意中文 `.pptx` 或 PDF 提取 `design_spec.json`，既可同版重构为地道英文 `.pptx`（**模式 C1**），也可提取品牌色板、字阶与母版骨架生成全新主题的英文出海 Pitch Deck（**模式 C2**）——在阶段一锁死前自动完成 `0.85x` 中转英字阶微缩、`eaVert → vert270` 竖排转西文侧脊、`<a:latin>`/`<a:ea>` 双字体槽解耦、`narrow_shape_word_clip` 窄框整词防腰斩与中文位图筛查。
-- **高密度增长模型 & 既有 `.pptx` 无损改版**：开箱免登录毫秒级匹配全域种草闭环、多阶投放漏斗及通用 B2B 经营汇报骨架（`crossDomain: true`）；支持对 35 MB 老旧公司模板原位换字换图、注入真 `.xlsx` 图表并自动清理冗余媒体瘦身 97%。
-
-<p align="center">
-  <img src="https://github.com/YuanMouJun/yuanmou-ppt-skill/releases/download/media-v2/case-industry-highlights.jpg" width="49%" alt="全域增长闭环与种草投放模型样张">
-  <img src="https://github.com/YuanMouJun/yuanmou-ppt-skill/releases/download/media-v2/case-surgery-clean.jpg" width="49%" alt="双高峰投放核销双系列图表与原生合并表格">
-</p>
-
-<details>
-<summary><strong>更多视觉跨度：极简建筑美学与深空科普讲演（均附可下载 .pptx 原件）</strong></summary>
-
-#### 《光影与混凝土》极简建筑美学讲演
-全案克制在黑、灰、暖米白与哑光铜金之中，主动留白 68%；封面底部设 `06:00–18:30` 日照入射角标尺，内页内嵌十二小时墙面照度真 `.xlsx` 折线图。👉 [**下载这套 `.pptx` 源文件验真**](https://github.com/YuanMouJun/yuanmou-ppt-skill/releases/download/media-v2/yuanmou-arch-monograph-sample.pptx)
-
-<p align="center">
-  <img src="https://github.com/YuanMouJun/yuanmou-ppt-skill/releases/download/media-v2/case-arch-cover.jpg" width="49%" alt="光影与混凝土封面">
-  <img src="https://github.com/YuanMouJun/yuanmou-ppt-skill/releases/download/media-v2/case-arch-pages.jpg" width="49%" alt="光影与混凝土内页">
-</p>
-
-#### 《深空之眼》我们如何看见 130 亿年前的光
-纯黑 `#000000` 画布让星云摄影成为唯一主角，六条原生引线直指镀金六边形铍镜结构，并排对照可见光与 `0.4–28 μm` 红外穿透效果及原生参数对比表。👉 [**下载这套 `.pptx` 源文件验真**](https://github.com/YuanMouJun/yuanmou-ppt-skill/releases/download/media-v2/yuanmou-cosmos-keynote-sample.pptx)
-
-<p align="center">
-  <img src="https://github.com/YuanMouJun/yuanmou-ppt-skill/releases/download/media-v2/case-cosmos-pages.jpg" width="96%" alt="深空之眼科普演讲四联">
-</p>
-
-</details>
 
 ---
 

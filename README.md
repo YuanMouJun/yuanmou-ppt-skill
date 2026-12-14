@@ -1,6 +1,6 @@
 <div align="center">
 
-<sub>🌐 <b>English</b> · <a href="./README.zh-CN.md">简体中文</a> · <a href="https://ppt.resourcehub.dpdns.org">Live Gallery</a></sub>
+<sub>🌐 <b>English</b> · <a href="./README.zh-CN.md">简体中文</a> · <a href="./SECURITY.md">Security &amp; Zero Telemetry</a></sub>
 
 # Yuanmou PPT
 
@@ -9,26 +9,37 @@
 [![Skills](https://img.shields.io/badge/skills.sh-Compatible-161514?style=flat-square)](#quick-install)
 [![Security: A — Skills Directory](https://www.skillsdirectory.com/api/skills/yuanmoujun-yuanmou-ppt/badge)](https://www.skillsdirectory.com/skills/yuanmoujun-yuanmou-ppt)
 
-**v1.0.0 — 4A Agency 6-Role Editable `.pptx` Engine, 1:1 Screenshot/PDF Layout Compiler & Frozen `.pptx` Surgical Editor built for Marketing Campaigns, Brand Strategy, Product Launches, and Business Pitch Decks.**
+**Turn a brief, reference image, or existing deck into a 100% native editable `.pptx` — built for marketing pitches, brand strategy, event proposals, and business decks.**
 
-- **100% Pure Node.js `>= 22.5` ESM · 0 npm Dependencies · 0 Python · Browser-Isomorphic `@yuanmou/pptx-core`**
-- **Mother AE + 6 Physically-Isolated Roles (`M0–M5`)**: Asset Intake (`M0`) → Pure-Text Strategy & Chapter Borrowing (`M1`) → Visual Shell Trio & Cohesive Companion Selection (`M2`) → Stage 3A Cryptographic Layout Lock (`M3`) → Stage 3B Clean-Context Copy Polish (`M4`) → Cold-Start Visual QA with 4-Slides/Sheet Contact Sheets (`M5`).
-- **Zero-Login Curated Public Trial Library (`13,400+` Visually-Audited Slides, 0 Source Files)**: Includes `1,004` anonymous deck clusters & `183` cohesive visual shells out of the box (offline-ready via `YUANMOU_OFFLINE=1`).
-- **Pure-JS Vector PDF Extractor, 6 Commercial Vector Macros, Client VI Master Grafting & Zero-File Frozen `.pptx` Mount**.
+- **100% Native & Editable (Not Screenshots or HTML Exports)**: Every headline, shape, photo frame, table, and embedded Excel chart opens natively in PowerPoint, Keynote, and WPS—double-click to edit text or numbers anytime.
+- **Structured Like a Real 4A Proposal Team**: Asset screening → strategy outline → cohesive visual selection → layout construction → crisp slide copywriting → independent visual review. You approve the outline and visual direction before full production starts.
+- **13,400+ Curated Commercial Layouts Out of the Box**: Zero login or API keys required—picks matching Cover / Section / Closing shells first, then pairs visually consistent body layouts (also works 100% offline with `YUANMOU_OFFLINE=1`).
+- **Seamless `.pptx` Editing & 1:1 Screenshot/PDF Rebuild**: Edit specific slides in an existing `.pptx` without touching the rest, apply your client's brand master, or rebuild reference images/PDFs into editable slides.
+- **Lightweight & Local-First**: Requires only Node.js `>= 22.5`—0 npm dependencies, 0 Python. Your briefs, images, and decks stay 100% on your machine.
 
 ```bash
 npx skills add YuanMouJun/yuanmou-ppt-skill
 ```
 
-<p align="center">
-  <img src="./docs/showcase/hero-agency-pitch-composite.jpg" alt="Yuanmou PPT — Agency-Grade Marketing, Launch & Cross-Lingual Decks with 100% Native Editable .pptx Vectors and Live .xlsx Charts" width="100%">
-</p>
-
 <sub>
-  🎬 <a href="https://github.com/YuanMouJun/yuanmou-ppt-skill/releases/download/media-v2/launch-yuanmou-0.2.gif">Watch 11s Live Workflow GIF</a> · Works with Claude Code, Cursor, Codex, Antigravity, WorkBuddy, Trae, Qoder, CodeBuddy &amp; OpenClaw · <a href="./SECURITY.md">100% Local-First &amp; Zero Telemetry</a>
+  Works with Claude Code, Cursor, Codex, Antigravity, WorkBuddy, Trae, Qoder, CodeBuddy &amp; OpenClaw · <a href="./SECURITY.md">100% Local-First &amp; Zero Telemetry</a>
 </sub>
 
 </div>
+
+---
+
+## How the 6-Role Proposal Team Works
+
+| Role | What It Does | Why It Matters |
+| :--- | :--- | :--- |
+| **Account Lead (`Nelson`)** | Breaks down your brief, presents outline & layout choices for sign-off, and coordinates delivery | Single point of contact; pauses for your approval instead of running blind |
+| **Asset Intake (`Echo`)** | Collects images & outlines from folders, old `.pptx`, or `.docx` files and filters out blurry/watermarked images | Keeps messy or low-res assets out of your deck |
+| **Strategy Director (`Hannah`)** | Structures the narrative from proven reference decks, checks metric consistency, and lists missing facts/photos | Locks a logical storyline and consistent numbers before design starts |
+| **Art Director (`Leo`)** | Proposes 3 cohesive visual themes (Cover / Section / Ending) first, then selects matching body layouts | Eliminates mismatched Franken-slides across the deck |
+| **Visual Designer (`Luna`)** | Rebuilds layouts 1:1 from selected templates, screenshots, or PDFs and packs a clean native `.pptx` | Preserves sharp layout fidelity and supports grafting onto client masters |
+| **Copy Director (`Nora`)** | Distills source material into crisp, client-ready slide copy calibrated to each layout's space | Replaces generic AI walls of text with scannable presentation headlines |
+| **QA Director (`Max`)** | Renders the finished slides and runs an independent visual check for overlaps, clipping, contrast, and errors | Catches formatting flaws before you ever open PowerPoint |
 
 ---
 
@@ -36,76 +47,20 @@ npx skills add YuanMouJun/yuanmou-ppt-skill
 
 Drop any prompt below straight into your AI coding agent after installing (more in [`test-prompts.json`](./test-prompts.json)):
 
-**① Product Launch / Omni-Channel IMC Pitch Deck (From Scratch + `13,000+` Layout Matching)**
+**① Build a Full Pitch or Proposal Deck From Scratch**
 ```text
-Plan and build an 8-slide Go-To-Market & omni-channel IMC pitch deck for a smart acoustic hardware launch: include consumer insight, creator/influencer seeding matrix, social campaign mockups, phased rollout roadmap, and a live double-click-editable .xlsx ROAS benchmark chart. Output a native editable .pptx.
+Plan and build an 8-slide Go-To-Market & omni-channel marketing pitch deck for a smart acoustic hardware launch: include consumer insight, creator seeding matrix, social campaign mockups, phased rollout roadmap, and a live double-click-editable Excel ROAS chart. Output a native editable .pptx.
 ```
 
-**② 1:1 Screenshot / PDF to Native Editable `.pptx` (Two-Stage Layout Compiler)**
+**② Convert a Reference Screenshot or PDF 1:1 Into Editable `.pptx`**
 ```text
-Compile ./reference-slide.png 1:1 into a native editable .pptx: lock the exact vector geometry, translucent glass cards, and photo masks in Stage 1 and verify them against the reference with a side-by-side comparison PDF (add --xray for a 50% overlay diff), then fill my Q4 EV launch review copy and live .xlsx chart data in Stage 2.
+Rebuild ./reference-slide.png 1:1 into a native editable .pptx: preserve the layout geometry, cards, and photo frames accurately, replace the content with my Q4 review metrics and live Excel charts, and include a side-by-side comparison preview.
 ```
 
-**③ Cross-Lingual `ZH → EN` Brand Deck Adaptation (`extract-spec` + Geometry Reflow)**
+**③ Edit an Existing `.pptx` In-Place or Adapt Languages**
 ```text
-Extract the visual design spec from ./brand-master-zh.pptx (`extract-spec --target-lang en`)—preserving brand colors, layout archetypes, 0.85x CJK-to-Latin type scale, and vert270 spine labels—and generate a style-consistent English Global GTM Pitch Deck (.pptx) with zero text clipping.
+Open ./client-deck.pptx and update only slide 3 copy and chart data (or adapt the Chinese deck cleanly into English), keeping every untouched slide byte-identical and ready to present.
 ```
-
----
-
-## Showcase Gallery (100% Native OOXML `.pptx`)
-
-Every deck below was generated natively by `@yuanmou/pptx-kit`, passed **6 gate groups (15 OOXML & geometry checks, `0 fail, 0 warn`)**, and rendered at 260 DPI. Every chart embeds a real `.xlsx` workbook you can double-click inside PowerPoint, Keynote, or WPS.
-
-### 1. Product Launch Keynote & Live `.xlsx` Charts — *AURA 01 Spatial Acoustics*
-
-Dark studio industrial launch deck featuring a `20 Hz–40 kHz` spectrum cover ruler, six vector cutaway leader callouts on `#000000`, dual embedded `.xlsx` acoustic benchmark charts beside a Swiss spec table, materiality macro swatches, and a 3-stage architecture grid. 👉 [**Download real `.pptx` source**](https://github.com/YuanMouJun/yuanmou-ppt-skill/releases/download/media-v2/yuanmou-aura-01-flagship-sample.pptx)
-
-<p align="center">
-  <img src="https://github.com/YuanMouJun/yuanmou-ppt-skill/releases/download/media-v2/case-aura-cover.jpg" width="49%" alt="AURA 01 Product Launch Cover">
-  <img src="https://github.com/YuanMouJun/yuanmou-ppt-skill/releases/download/media-v2/case-aura-pages.jpg" width="49%" alt="AURA 01 Hardware Cutaway and Live Excel Charts">
-</p>
-
-### 2. 23-Slide Omni-Channel IMC Campaign & Luxury / EV Brand KVs
-
-Powered by **`13,000+` real agency, brand, and commercial layouts**—including creator/social seeding mockups, interactive H5 campaign flows, procedural dry-brush alpha masks, 45° diamond photo grids (every frame right-clickable to swap photos), and distinct visual languages across Luxury Skincare and Smart EV launches.
-
-<p align="center">
-  <img src="https://github.com/YuanMouJun/yuanmou-ppt-skill/releases/download/media-v2/case-luxury-duo.jpg" width="96%" alt="Luxury Skincare Annual Brand Strategy and Smart EV Campaign KVs">
-</p>
-<p align="center">
-  <img src="https://github.com/YuanMouJun/yuanmou-ppt-skill/releases/download/media-v2/case-yuanmou-tv-grid.jpg" width="96%" alt="23-Slide Omni-Channel IMC Campaign Proposal">
-</p>
-
-### 3. Cross-Lingual `ZH↔EN` Brand Adaptation, Growth Funnels & `.pptx` Template Surgery
-
-- **Cross-Lingual `ZH↔EN` Engine (`extract-spec` + Stage-1 Pre-Lock Reflow)**: Extract `design_spec.json` from any Chinese `.pptx` or PDF to localize the same deck into English (**Mode C1**) or author a brand-new English GTM Pitch Deck in the exact house style (**Mode C2**)—automatically handling `0.85x` CJK→Latin font scaling, `eaVert → vert270` spine rotation, dual `<a:latin>` / `<a:ea>` font slots, `narrow_shape_word_clip` protection, and baked-CJK image auditing.
-- **High-Density Strategy & Lossless `.pptx` Surgery**: Match omni-channel funnels, seeding matrices, and executive B2B frameworks (`crossDomain: true`), or upgrade bloated 35 MB corporate `.pptx` templates in place with embedded `.xlsx` charts and 97% orphaned-media slimming.
-
-<p align="center">
-  <img src="https://github.com/YuanMouJun/yuanmou-ppt-skill/releases/download/media-v2/case-industry-highlights.jpg" width="49%" alt="Omni-Channel Growth Funnels and Brand Strategy Frameworks">
-  <img src="https://github.com/YuanMouJun/yuanmou-ppt-skill/releases/download/media-v2/case-surgery-clean.jpg" width="49%" alt="Campaign ROAS Dual-Peak Chart and Native Merged Table">
-</p>
-
-<details>
-<summary><strong>More Visual Range: Minimalist Architecture &amp; Deep Space Keynotes (with downloadable .pptx files)</strong></summary>
-
-#### *Light & Concrete* — Minimalist Architectural Monograph
-Restrained monochrome palette with 68% negative space, a `06:00–18:30` solar incidence ruler, and a live 12-hour `.xlsx` daylight luminance line chart. 👉 [**Download real `.pptx` source**](https://github.com/YuanMouJun/yuanmou-ppt-skill/releases/download/media-v2/yuanmou-arch-monograph-sample.pptx)
-
-<p align="center">
-  <img src="https://github.com/YuanMouJun/yuanmou-ppt-skill/releases/download/media-v2/case-arch-cover.jpg" width="49%" alt="Light and Concrete Cover">
-  <img src="https://github.com/YuanMouJun/yuanmou-ppt-skill/releases/download/media-v2/case-arch-pages.jpg" width="49%" alt="Light and Concrete Interior Slides">
-</p>
-
-#### *Eye of Deep Space* — Seeing Light From 13 Billion Years Ago
-Pitch-black `#000000` scientific keynote with optical vector callouts pinned directly onto the hexagonal mirror array, `0.4–28 μm` infrared comparison, and a native spec table. 👉 [**Download real `.pptx` source**](https://github.com/YuanMouJun/yuanmou-ppt-skill/releases/download/media-v2/yuanmou-cosmos-keynote-sample.pptx)
-
-<p align="center">
-  <img src="https://github.com/YuanMouJun/yuanmou-ppt-skill/releases/download/media-v2/case-cosmos-pages.jpg" width="96%" alt="Eye of Deep Space Keynote">
-</p>
-
-</details>
 
 ---
 
