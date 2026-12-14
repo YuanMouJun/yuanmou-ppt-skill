@@ -28,10 +28,12 @@ jobs:
         with:
           node-version: "22"
 
-      - name: Verify manifest consistency, run tests & audit dual ZIP bundles
+      - name: Run SKILL_DEV.md G01-G11 Dev Gate, Full Tests & Multi-Platform Bundle Audit
         run: |
-          node scripts/release.mjs --verify-only --no-sync-stage
-          git diff --exit-code -- skills/yuanmou-ppt/skill-manifest.json skills/yuanmou-ppt/SKILL.md skills/yuanmou-ppt/packages/pptx-kit/src/updater.mjs
+          npm run gate:dev
+          node scripts/release.mjs --verify-only
+          node scripts/pack_workbuddy_marketplace.mjs
+          git diff --exit-code -- skills/yuanmou-ppt/skill-manifest.json skills/yuanmou-ppt/SKILL.md
 
       - name: Ensure yuanmou-ppt-skill.zip is attached on Release / Tag & purge CDN
         if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'release'

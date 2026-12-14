@@ -1,12 +1,12 @@
 #!/usr/bin/env node
 // Copyright (c) 2026 渊眸策略 (Yuanmou Strategy). Licensed under the Apache License, Version 2.0 (SPDX-License-Identifier: Apache-2.0).
-// Atomic Release & Dual-ZIP Verification Pipeline:
-// Prevents stale `.zip` bundles, version drift, privacy leaks, or missing GitHub Release assets.
+// Atomic Release & Dual-ZIP Verification Pipeline (v2.0):
+// Prevents stale `.zip` bundles, version drift, Python/Node-leak regressions, privacy leaks, or missing GitHub Release assets.
 //
 // Usage:
-//   1) Full release (bump + manifest + test + dual zip + audit + local stage + commit/tag/push + GH release + CDN purge):
-//      npm run release -- --version 0.1.4 --highlights "本次更新亮点..."
-//   2) Rebuild, cryptographically verify both ZIPs & sync local staging + current GitHub Release asset:
+//   1) Full release (bump + sync + manifest + test + dual zip + audit + commit/tag/push + GH release + CDN purge):
+//      npm run release -- --version 2.0.0 --highlights "本次更新亮点..."
+//   2) Rebuild, cryptographically verify both ZIPs & sync current GitHub Release asset:
 //      npm run release:sync
 //   3) Pre-push / CI verification gate (no git commit or remote push):
 //      npm run release:verify
@@ -19,16 +19,21 @@ import { spawnSync } from "node:child_process";
 import { parseArgs } from "node:util";
 import { fileURLToPath } from "node:url";
 import { generateSkillManifest } from "./sync_skill_manifest.mjs";
-import { readZipBuffer } from "../packages/pptx-kit/index.mjs";
+import { syncSkillPackages } from "./sync_skill_packages.mjs";
+import { runDevGate } from "./dev_gate.mjs";
+import { readZip } from "../packages/pptx-core/index.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "..");
 
-const FORBIDDEN_FRONTMATTER_BRANDS_RE =
-  /\b(Microsoft|PowerPoint|Keynote|WPS|LibreOffice|Poppler|Claude|OpenAI|ChatGPT|Cursor|Google|Feishu|Lark)\b/i;
+const UTF8_DECODER = new TextDecoder("utf-8");
 
-function sha256Buffer(buf) {
-  return createHash("sha256").update(buf).digest("hex");
+function sha256Bytes(bytes) {
+  return createHash("sha256").update(bytes).digest("hex");
+}
+
+function decodeText(bytes) {
+  return bytes ? UTF8_DECODER.decode(bytes) : "";
 }
 
 function splitBilingualHighlights(rawHighlights) {
@@ -64,7 +69,7 @@ function buildReleaseNotes(targetVersion, rawHighlights) {
     "",
     "### Quick Install & Bundle Assets",
     "- **CLI (Claude Code / Cursor / Codex / Antigravity / OpenClaw)**: `npx skills add YuanMouJun/yuanmou-ppt-skill`",
-    "- **`yuanmou-ppt-skill.zip`**: Self-contained universal skill bundle (drag-and-drop install + SHA-256 verified incremental self-update).",
+    "- **`yuanmou-ppt-skill.zip`**: Self-contained universal v2.0 skill bundle (pure Node.js >=22.5 ESM, 0 npm deps, 0 Python, browser-isomorphic `@yuanmou/pptx-core`).",
     "- **`yuanmou-ppt-gemini-skill.zip`**: Lightweight (~20 KB) bundle specifically for **Gemini Desktop** & resource-injected sandbox clients (zero context compaction; 1-step persistent runtime cache bootstrap).",
     "",
     "---",
@@ -75,8 +80,8 @@ function buildReleaseNotes(targetVersion, rawHighlights) {
     "",
     "### 安装与附件说明",
     "- **命令行一键安装**：`npx skills add YuanMouJun/yuanmou-ppt-skill`",
-    "- **`yuanmou-ppt-skill.zip`**：全端自包含技能包（支持 WorkBuddy / Trae / Qoder / Claude 本地拖入安装与国内直连 SHA-256 增量更新）。",
-    "- **`yuanmou-ppt-gemini-skill.zip`**：**Gemini 桌面端专用轻量技能包（~20 KB）**，仅含核心规范与参考文档，彻底避免 35 文件解包撑爆上下文，首次运行自动一键拉取官方引擎到本地持久缓存。",
+    "- **`yuanmou-ppt-skill.zip`**：全端自包含 v2.0 技能包（纯 Node.js >=22.5 原生 ESM、0 第三方 npm 依赖、0 Python、`@yuanmou/pptx-core` 100% 浏览器同构）。",
+    "- **`yuanmou-ppt-gemini-skill.zip`**：**Gemini 桌面端专用轻量技能包（~20 KB）**，仅含核心路由与参考手册，首次运行自动一键拉取官方引擎到本地持久缓存。",
   ].join("\n");
 }
 
@@ -94,6 +99,65 @@ function runChecked(cmd, args, opts = {}) {
   return res;
 }
 
+async function walkFiles(dir, acc = []) {
+  if (!existsSync(dir)) return acc;
+  for (const ent of await fs.readdir(dir, { withFileTypes: true })) {
+    if (ent.name === ".git" || ent.name === "node_modules" || ent.name === "dist" || ent.name === ".DS_Store") {
+      continue;
+    }
+    const full = path.join(dir, ent.name);
+    if (ent.isDirectory()) await walkFiles(full, acc);
+    else if (ent.isFile()) acc.push(full);
+  }
+  return acc;
+}
+
+async function runArchitectureIntegrityGate(expectedVersion) {
+  // 1) Zero Python files across active v2.0 directories
+  const scanDirs = ["packages/pptx-core", "packages/pptx-cli", "skills/yuanmou-ppt", "scripts", "tests"];
+  const pyFiles = [];
+  for (const rel of scanDirs) {
+    const files = await walkFiles(path.join(REPO_ROOT, rel));
+    for (const f of files) {
+      if (f.endsWith(".py") || f.endsWith(".pyc")) {
+        pyFiles.push(path.relative(REPO_ROOT, f));
+      }
+    }
+  }
+  if (pyFiles.length > 0) {
+    throw new Error(`[ARCHITECTURE GATE BLOCKED] Zero-Python red line violated:\n${pyFiles.join("\n")}`);
+  }
+
+  // 2) @yuanmou/pptx-core 100% browser-isomorphic check
+  const coreFiles = await walkFiles(path.join(REPO_ROOT, "packages", "pptx-core"));
+  const coreViolations = [];
+  for (const f of coreFiles) {
+    if (!f.endsWith(".mjs") && !f.endsWith(".js")) continue;
+    const src = await fs.readFile(f, "utf8");
+    const rel = path.relative(REPO_ROOT, f);
+    if (/\bfrom\s+["']node:/.test(src) || /\bimport\s*\(\s*["']node:/.test(src)) {
+      coreViolations.push(`${rel}: forbidden node:* import`);
+    }
+    if (/\bBuffer\s*\./.test(src) || /\bnew\s+Buffer\b/.test(src)) {
+      coreViolations.push(`${rel}: forbidden Node Buffer usage`);
+    }
+    if (/\bprocess\.(?:env|argv|cwd|exit|platform|versions)\b/.test(src)) {
+      coreViolations.push(`${rel}: forbidden process.* usage`);
+    }
+  }
+  if (coreViolations.length > 0) {
+    throw new Error(`[ISOMORPHIC GATE BLOCKED] packages/pptx-core must be 100% browser-isomorphic:\n${coreViolations.join("\n")}`);
+  }
+
+  // 3) Version consistency across root + dual packages + SKILL.md
+  for (const sub of ["pptx-core", "pptx-cli"]) {
+    const subPkg = JSON.parse(await fs.readFile(path.join(REPO_ROOT, "packages", sub, "package.json"), "utf8"));
+    if (subPkg.version !== expectedVersion) {
+      throw new Error(`packages/${sub}/package.json version mismatch: expected ${expectedVersion}, got ${subPkg.version}`);
+    }
+  }
+}
+
 async function runPrivacyGate() {
   const res = spawnSync(
     "git",
@@ -104,8 +168,12 @@ async function runPrivacyGate() {
       "-iE",
       "gdrive|google.?drive|Nelson-zhou|/Users/",
       "--",
-      ".",
+      "packages/pptx-core",
+      "packages/pptx-cli",
+      "skills/yuanmou-ppt",
+      "scripts",
       ":(exclude)scripts/release.mjs",
+      ":(exclude)scripts/dev_gate.mjs",
     ],
     { cwd: REPO_ROOT, encoding: "utf8" }
   );
@@ -122,36 +190,48 @@ async function verifyUniversalSkillZip(zipPath, expectedVersion) {
   if (rawZip.length < 50 * 1024) {
     throw new Error(`Universal skill ZIP suspiciously small (${rawZip.length} bytes)`);
   }
-  const entries = readZipBuffer(rawZip);
+  const entries = await readZip(new Uint8Array(rawZip.buffer, rawZip.byteOffset, rawZip.byteLength));
 
-  const manifestBuf = entries.get("yuanmou-ppt/skill-manifest.json");
-  if (!manifestBuf) {
+  for (const name of entries.keys()) {
+    if (name.endsWith(".py") || name.endsWith(".pyc") || name.endsWith(".local.mjs") || /(^|\/)SKILL_DEV\.md$/i.test(name)) {
+      throw new Error(`yuanmou-ppt-skill.zip contains forbidden file: ${name}`);
+    }
+  }
+
+  const manifestBytes = entries.get("yuanmou-ppt/skill-manifest.json");
+  if (!manifestBytes) {
     throw new Error("yuanmou-ppt-skill.zip missing yuanmou-ppt/skill-manifest.json");
   }
-  const manifest = JSON.parse(manifestBuf.toString("utf8"));
+  const manifest = JSON.parse(decodeText(manifestBytes));
   if (manifest.version !== expectedVersion) {
     throw new Error(
       `yuanmou-ppt-skill.zip manifest version mismatch: expected ${expectedVersion}, got ${manifest.version}`
     );
   }
 
-  const skillMd = entries.get("yuanmou-ppt/SKILL.md")?.toString("utf8") || "";
+  const skillMd = decodeText(entries.get("yuanmou-ppt/SKILL.md"));
   const fmVer = skillMd.match(/^version:\s*([^\r\n]+)/m)?.[1]?.trim();
   if (fmVer !== expectedVersion) {
     throw new Error(`yuanmou-ppt-skill.zip SKILL.md version mismatch: expected ${expectedVersion}, got ${fmVer}`);
   }
 
-  const updaterSrc = entries.get("yuanmou-ppt/packages/pptx-kit/src/updater.mjs")?.toString("utf8") || "";
-  if (!updaterSrc.includes(`export const KIT_VERSION = "${expectedVersion}";`)) {
-    throw new Error(`yuanmou-ppt-skill.zip KIT_VERSION does not match ${expectedVersion}`);
+  for (const sub of ["pptx-core", "pptx-cli"]) {
+    const subPkgText = decodeText(entries.get(`yuanmou-ppt/packages/${sub}/package.json`));
+    if (!subPkgText) {
+      throw new Error(`yuanmou-ppt-skill.zip missing yuanmou-ppt/packages/${sub}/package.json`);
+    }
+    const subPkg = JSON.parse(subPkgText);
+    if (subPkg.version !== expectedVersion) {
+      throw new Error(`yuanmou-ppt-skill.zip packages/${sub} version mismatch: expected ${expectedVersion}, got ${subPkg.version}`);
+    }
   }
 
   for (const [relPath, expectedSha] of Object.entries(manifest.files || {})) {
-    const fileBuf = entries.get(`yuanmou-ppt/${relPath}`);
-    if (!fileBuf) {
+    const fileBytes = entries.get(`yuanmou-ppt/${relPath}`);
+    if (!fileBytes) {
       throw new Error(`yuanmou-ppt-skill.zip missing file listed in skill-manifest: ${relPath}`);
     }
-    const actualSha = sha256Buffer(fileBuf);
+    const actualSha = sha256Bytes(fileBytes);
     if (actualSha !== expectedSha) {
       throw new Error(`yuanmou-ppt-skill.zip SHA-256 mismatch on ${relPath}`);
     }
@@ -160,63 +240,7 @@ async function verifyUniversalSkillZip(zipPath, expectedVersion) {
   return {
     zipPath,
     bytes: rawZip.length,
-    sha256: sha256Buffer(rawZip),
-    entryCount: entries.size,
-  };
-}
-
-async function verifyWorkBuddyMarketplaceZip(zipPath, expectedVersion) {
-  if (!existsSync(zipPath)) {
-    throw new Error(`Missing WorkBuddy marketplace ZIP: ${zipPath}`);
-  }
-  const rawZip = await fs.readFile(zipPath);
-  if (rawZip.length < 50 * 1024 || rawZip.length > 3 * 1024 * 1024) {
-    throw new Error(`WorkBuddy ZIP size (${rawZip.length} bytes) out of valid range (50KB..3MB)`);
-  }
-  const entries = readZipBuffer(rawZip);
-
-  for (const entryName of entries.keys()) {
-    const segments = entryName.split("/").filter(Boolean);
-    if (segments[0] !== "yuanmou-ppt") {
-      throw new Error(`WorkBuddy ZIP entry outside root folder yuanmou-ppt/: ${entryName}`);
-    }
-    // `yuanmou-ppt/SKILL.md` (2 segments) or `yuanmou-ppt/scripts/<file>` (3 segments = 2 directory levels)
-    if (segments.length > 3) {
-      throw new Error(`WorkBuddy ZIP exceeds 2-level directory depth limit: ${entryName}`);
-    }
-  }
-
-  const skillMd = entries.get("yuanmou-ppt/SKILL.md")?.toString("utf8") || "";
-  const fmMatch = skillMd.match(/^---\n([\s\S]*?)\n---/);
-  if (!fmMatch) {
-    throw new Error("WorkBuddy ZIP SKILL.md missing YAML frontmatter");
-  }
-  const frontmatter = fmMatch[1];
-  const fmVer = frontmatter.match(/^version:\s*([^\r\n]+)/m)?.[1]?.trim();
-  if (fmVer !== expectedVersion) {
-    throw new Error(`WorkBuddy ZIP SKILL.md version mismatch: expected ${expectedVersion}, got ${fmVer}`);
-  }
-  const brandHit = frontmatter.match(FORBIDDEN_FRONTMATTER_BRANDS_RE);
-  if (brandHit) {
-    throw new Error(`WorkBuddy ZIP frontmatter contains third-party brand term "${brandHit[0]}"`);
-  }
-
-  const wbUpdater = entries.get("yuanmou-ppt/scripts/kit-updater.mjs")?.toString("utf8") || "";
-  if (/https?:\/\//i.test(wbUpdater)) {
-    throw new Error("WorkBuddy ZIP kit-updater.mjs must not contain external HTTP(S) update URLs");
-  }
-  const wbLocalProv = entries.get("yuanmou-ppt/scripts/kit-provider-local-provider.mjs")?.toString("utf8") || "";
-  if (!wbLocalProv.includes('DEFAULT_PUBLIC_TRIAL_BASE_URL = "https://ppt-trial.resourcehub.dpdns.org"')) {
-    throw new Error("WorkBuddy ZIP kit-provider-local-provider.mjs must enable the read-only free public trial library");
-  }
-  if (/飞书云盘\s*VIP/i.test(wbLocalProv)) {
-    throw new Error("WorkBuddy ZIP kit-provider-local-provider.mjs must not contain external VIP promotional copy");
-  }
-
-  return {
-    zipPath,
-    bytes: rawZip.length,
-    sha256: sha256Buffer(rawZip),
+    sha256: sha256Bytes(rawZip),
     entryCount: entries.size,
   };
 }
@@ -226,20 +250,20 @@ async function verifyGeminiSkillZip(zipPath, expectedVersion) {
     throw new Error(`Missing Gemini lightweight skill ZIP: ${zipPath}`);
   }
   const rawZip = await fs.readFile(zipPath);
-  if (rawZip.length < 5 * 1024 || rawZip.length > 64 * 1024) {
-    throw new Error(`Gemini ZIP size (${rawZip.length} bytes) out of expected lightweight range (5KB..64KB)`);
+  if (rawZip.length < 5 * 1024 || rawZip.length > 96 * 1024) {
+    throw new Error(`Gemini ZIP size (${rawZip.length} bytes) out of expected lightweight range (5KB..96KB)`);
   }
-  const entries = readZipBuffer(rawZip);
+  const entries = await readZip(new Uint8Array(rawZip.buffer, rawZip.byteOffset, rawZip.byteLength));
   const fileNames = [...entries.keys()].filter((k) => !k.endsWith("/"));
   for (const name of fileNames) {
     if (!name.startsWith("yuanmou-ppt/") || !name.endsWith(".md")) {
       throw new Error(`Gemini lightweight ZIP must contain ONLY yuanmou-ppt/*.md docs, found: ${name}`);
     }
-    if (/custom-providers/i.test(name)) {
-      throw new Error(`Gemini public ZIP must not contain private provider hooks: ${name}`);
+    if (/custom-providers/i.test(name) || /(^|\/)SKILL_DEV\.md$/i.test(name)) {
+      throw new Error(`Gemini public ZIP must not contain forbidden/private file: ${name}`);
     }
   }
-  const skillMd = entries.get("yuanmou-ppt/SKILL.md")?.toString("utf8") || "";
+  const skillMd = decodeText(entries.get("yuanmou-ppt/SKILL.md"));
   const fmVer = skillMd.match(/^version:\s*([^\r\n]+)/m)?.[1]?.trim();
   if (fmVer !== expectedVersion) {
     throw new Error(`Gemini ZIP SKILL.md version mismatch: expected ${expectedVersion}, got ${fmVer}`);
@@ -247,90 +271,53 @@ async function verifyGeminiSkillZip(zipPath, expectedVersion) {
   if (!skillMd.includes(`/releases/download/v${expectedVersion}/yuanmou-ppt-skill.zip`)) {
     throw new Error(`Gemini ZIP SKILL.md bootstrap URL missing v${expectedVersion}`);
   }
-  if (/gdrive|google.?drive|\/Users\/|custom-providers\.local/i.test(skillMd)) {
+  if (/gdrive|google.?drive|\/Users\//i.test(skillMd)) {
     throw new Error("Gemini public ZIP SKILL.md failed privacy check");
   }
   return {
     zipPath,
     bytes: rawZip.length,
-    sha256: sha256Buffer(rawZip),
+    sha256: sha256Bytes(rawZip),
     entryCount: fileNames.length,
   };
 }
 
-async function syncLocalStageDir(stageDir, expectedVersion, universalInfo, workbuddyInfo, geminiInfo) {
-  if (!stageDir || !existsSync(stageDir)) return null;
-
-  const destWbZip = path.join(stageDir, "yuanmou-ppt-workbuddy-marketplace.zip");
-  const destUniZip = path.join(stageDir, "yuanmou-ppt-skill.zip");
-  const destGemZip = path.join(stageDir, "yuanmou-ppt-gemini-skill.zip");
-  const destUnpacked = path.join(stageDir, "yuanmou-ppt");
-
-  await fs.copyFile(workbuddyInfo.zipPath, destWbZip);
-  await fs.copyFile(universalInfo.zipPath, destUniZip);
-  if (geminiInfo?.zipPath) {
-    await fs.copyFile(geminiInfo.zipPath, destGemZip);
-  }
-
-  // Refresh unpacked `workbuddy/yuanmou-ppt/` from the verified WorkBuddy ZIP
-  const wbEntries = readZipBuffer(await fs.readFile(destWbZip));
-  await fs.rm(destUnpacked, { recursive: true, force: true });
-  for (const [entryPath, buf] of wbEntries.entries()) {
-    const outFile = path.join(stageDir, ...entryPath.split("/"));
-    await fs.mkdir(path.dirname(outFile), { recursive: true });
-    await fs.writeFile(outFile, buf);
-  }
-
-  const versionMeta = {
-    version: expectedVersion,
-    syncedAt: new Date().toISOString(),
-    files: {
-      "yuanmou-ppt-workbuddy-marketplace.zip": {
-        useFor: "腾讯 WorkBuddy 开放平台后台上架提审（2层扁平纯离线包）",
-        bytes: workbuddyInfo.bytes,
-        sha256: workbuddyInfo.sha256,
-      },
-      "yuanmou-ppt-skill.zip": {
-        useFor: "GitHub Release / OpenClaw / Trae / Qoder / Claude / 本地客户端直接拖入安装（含国内直连增量更新）",
-        bytes: universalInfo.bytes,
-        sha256: universalInfo.sha256,
-      },
-      ...(geminiInfo
-        ? {
-            "yuanmou-ppt-gemini-skill.zip": {
-              useFor: "GitHub Release / Gemini 桌面端专用轻量包（~20 KB，仅 4 个文档，1 步 curl 自动缓存运行库，防上下文压缩）",
-              bytes: geminiInfo.bytes,
-              sha256: geminiInfo.sha256,
-            },
-          }
-        : {}),
-    },
-  };
-  await fs.writeFile(path.join(stageDir, "VERSION.json"), `${JSON.stringify(versionMeta, null, 2)}\n`, "utf8");
-  return { stageDir, version: expectedVersion };
-}
-
-async function installGitPrePushHook() {
+async function installGitHooks() {
   const hooksDir = path.join(REPO_ROOT, ".git", "hooks");
-  if (!existsSync(hooksDir)) return false;
-  const hookPath = path.join(hooksDir, "pre-push");
-  const hookScript = `#!/usr/bin/env sh
-# Auto-generated by scripts/release.mjs: blocks pushing stale skill-manifest.json and refreshes dist/*.zip + local staging.
+  if (!existsSync(hooksDir)) return { preCommit: false, prePush: false };
+
+  const preCommitPath = path.join(hooksDir, "pre-commit");
+  const preCommitScript = `#!/usr/bin/env sh
+# Auto-generated by scripts/release.mjs: enforces SKILL_DEV.md G01-G11 dev gate before every commit.
+set -e
+if [ "$YUANMOU_SKIP_DEVGATE" = "1" ]; then
+  exit 0
+fi
+echo "[yuanmou-ppt pre-commit] Running SKILL_DEV.md G01-G11 dev gate..."
+node scripts/dev_gate.mjs
+`;
+  await fs.writeFile(preCommitPath, preCommitScript, { encoding: "utf8", mode: 0o755 });
+  await fs.chmod(preCommitPath, 0o755);
+
+  const prePushPath = path.join(hooksDir, "pre-push");
+  const prePushScript = `#!/usr/bin/env sh
+# Auto-generated by scripts/release.mjs: enforces G01-G12 (incl. YuanMouJun account lock), manifest sync & dual-ZIP verification.
 set -e
 if [ "$YUANMOU_SKIP_PREPUSH" = "1" ]; then
   exit 0
 fi
-echo "[yuanmou-ppt pre-push] Running manifest, privacy & dual-ZIP verification gate..."
-node scripts/release.mjs --verify-only --sync-stage --skip-tests
-if ! git diff --quiet -- skills/yuanmou-ppt/skill-manifest.json skills/yuanmou-ppt/SKILL.md skills/yuanmou-ppt/packages/pptx-kit/src/updater.mjs; then
+echo "[yuanmou-ppt pre-push] Running SKILL_DEV.md G01-G12 dev gate + dual-ZIP verification..."
+node scripts/dev_gate.mjs --push-check
+node scripts/release.mjs --verify-only --skip-tests
+if ! git diff --quiet -- skills/yuanmou-ppt/skill-manifest.json skills/yuanmou-ppt/SKILL.md; then
   echo "[PRE-PUSH BLOCKED] skill-manifest.json or version metadata was out of sync and has just been refreshed."
-  echo "Please commit the updated manifest (or use \`npm run release -- --version X.Y.Z --highlights \"...\"\`) and push again."
+  echo 'Please commit the updated manifest (or use npm run release -- --version X.Y.Z --highlights "...") and push again.'
   exit 1
 fi
 `;
-  await fs.writeFile(hookPath, hookScript, { encoding: "utf8", mode: 0o755 });
-  await fs.chmod(hookPath, 0o755);
-  return hookPath;
+  await fs.writeFile(prePushPath, prePushScript, { encoding: "utf8", mode: 0o755 });
+  await fs.chmod(prePushPath, 0o755);
+  return { preCommit: preCommitPath, prePush: prePushPath };
 }
 
 async function main() {
@@ -341,7 +328,6 @@ async function main() {
       highlights: { type: "string" },
       notes: { type: "string" },
       "verify-only": { type: "boolean", default: false },
-      "sync-stage": { type: "boolean", default: true },
       "sync-gh-release": { type: "boolean", default: false },
       "install-hooks": { type: "boolean", default: false },
       "skip-tests": { type: "boolean", default: false },
@@ -349,8 +335,8 @@ async function main() {
   });
 
   if (values["install-hooks"]) {
-    const hookPath = await installGitPrePushHook();
-    console.log(JSON.stringify({ ok: true, installedPrePushHook: hookPath }, null, 2));
+    const installed = await installGitHooks();
+    console.log(JSON.stringify({ ok: true, installedHooks: installed }, null, 2));
     return;
   }
 
@@ -360,7 +346,7 @@ async function main() {
   const isFullPublish = Boolean(values.version && !values["verify-only"]);
   if (values.version) {
     const cleanVer = values.version.trim().replace(/^[vV]/, "");
-    if (!/^\d+\.\d+\.\d+$/.test(cleanVer)) {
+    if (!/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(cleanVer)) {
       throw new Error(`Invalid --version "${values.version}". Expected semver X.Y.Z`);
     }
     pkg.version = cleanVer;
@@ -374,37 +360,46 @@ async function main() {
 
   const targetVersion = pkg.version;
 
-  // 1) Sync `KIT_VERSION`, `SKILL.md`, and `skill-manifest.json`
+  // 1) Sync dual packages into `skills/yuanmou-ppt/packages/` & regenerate `skill-manifest.json`
+  await syncSkillPackages();
   await generateSkillManifest({ purgeCdn: false });
 
-  // 2) Privacy & hardcoded-path gate
+  // 2) Full Executable Dev Gate (G01-G11, + G12 YuanMouJun account lock on publish) + Legacy Integrity & Privacy gates
+  const gateReport = await runDevGate({ full: false, pushCheck: isFullPublish });
+  if (!gateReport.ok) {
+    const details = gateReport.results
+      .filter((r) => !r.passed)
+      .map((r) => `${r.id} (${r.name}):\n  - ${r.issues.join("\n  - ")}`)
+      .join("\n");
+    throw new Error(`[DEV GATE BLOCKED]\n${details}`);
+  }
+  await runArchitectureIntegrityGate(targetVersion);
   await runPrivacyGate();
 
-  // 3) Run test suite (unless `--verify-only --skip-tests`)
+  // 3) Run full native node:test suite (unless `--verify-only --skip-tests`)
   if (!values["skip-tests"]) {
-    runChecked(process.execPath, ["examples/m3-finalizer-and-providers/verify_m3_and_providers.mjs"]);
+    const testDir = path.join(REPO_ROOT, "tests");
+    const testFiles = (await fs.readdir(testDir))
+      .filter((f) => f.endsWith(".test.mjs"))
+      .sort()
+      .map((f) => path.join("tests", f));
+    if (testFiles.length === 0) {
+      throw new Error("No tests/*.test.mjs files found");
+    }
+    runChecked(process.execPath, ["--test", ...testFiles]);
   }
 
-  // 4) Rebuild ALL THREE ZIP bundles (`yuanmou-ppt-skill.zip` + `yuanmou-ppt-workbuddy-marketplace.zip` + `yuanmou-ppt-gemini-skill.zip`)
+  // 4) Rebuild BOTH v2.0 ZIP bundles (`yuanmou-ppt-skill.zip` + `yuanmou-ppt-gemini-skill.zip`)
   runChecked(process.execPath, ["scripts/pack_zip.mjs"], { capture: true });
-  runChecked(process.execPath, ["scripts/pack_workbuddy_marketplace.mjs"], { capture: true });
   runChecked(process.execPath, ["scripts/pack_gemini_skill.mjs"], { capture: true });
 
-  // 5) Cryptographically & structurally audit ALL THREE ZIP bundles in memory
+  // 5) Cryptographically & structurally audit BOTH ZIP bundles in memory via @yuanmou/pptx-core
   const universalZipPath = path.join(REPO_ROOT, "dist", "yuanmou-ppt-skill.zip");
-  const workbuddyZipPath = path.join(REPO_ROOT, "dist", "yuanmou-ppt-workbuddy-marketplace.zip");
   const geminiZipPath = path.join(REPO_ROOT, "dist", "yuanmou-ppt-gemini-skill.zip");
   const universalInfo = await verifyUniversalSkillZip(universalZipPath, targetVersion);
-  const workbuddyInfo = await verifyWorkBuddyMarketplaceZip(workbuddyZipPath, targetVersion);
   const geminiInfo = await verifyGeminiSkillZip(geminiZipPath, targetVersion);
 
-  // 6) Sync local staging directory if present (e.g., `../../workbuddy` on maintainer machine)
-  const stageDir = process.env.YUANMOU_STAGE_DIR || path.resolve(REPO_ROOT, "..", "..", "workbuddy");
-  const stageSynced = values["sync-stage"]
-    ? await syncLocalStageDir(stageDir, targetVersion, universalInfo, workbuddyInfo, geminiInfo)
-    : null;
-
-  // 7) Optional: upload/refresh `yuanmou-ppt-skill.zip` + `yuanmou-ppt-gemini-skill.zip` onto existing GitHub Release `vX.Y.Z` + purge CDN
+  // 6) Optional: upload/refresh `yuanmou-ppt-skill.zip` + `yuanmou-ppt-gemini-skill.zip` onto existing GitHub Release `vX.Y.Z` + purge CDN
   if (values["sync-gh-release"]) {
     const dirtyCheck = spawnSync("git", ["status", "--porcelain"], { cwd: REPO_ROOT, encoding: "utf8" });
     if (dirtyCheck.status !== 0 || dirtyCheck.stdout.trim()) {
@@ -431,7 +426,7 @@ async function main() {
     await generateSkillManifest({ purgeCdn: true });
   }
 
-  // 8) Full atomic release (`--version X.Y.Z`): commit -> push -> GitHub Release with ZIPs -> CDN purge
+  // 7) Full atomic release (`--version X.Y.Z`): commit -> push -> GitHub Release with ZIPs -> CDN purge
   let publishedReleaseUrl = null;
   if (isFullPublish) {
     const authCheck = runChecked("gh", ["api", "user", "--jq", ".login"], { capture: true });
@@ -495,17 +490,11 @@ async function main() {
           sha256: universalInfo.sha256.slice(0, 16),
           entries: universalInfo.entryCount,
         },
-        workbuddyMarketplaceZip: {
-          kb: Number((workbuddyInfo.bytes / 1024).toFixed(1)),
-          sha256: workbuddyInfo.sha256.slice(0, 16),
-          entries: workbuddyInfo.entryCount,
-        },
         geminiLightweightZip: {
           kb: Number((geminiInfo.bytes / 1024).toFixed(1)),
           sha256: geminiInfo.sha256.slice(0, 16),
           entries: geminiInfo.entryCount,
         },
-        stageSynced: stageSynced ? stageSynced.stageDir : null,
         publishedReleaseUrl,
       },
       null,

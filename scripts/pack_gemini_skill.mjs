@@ -10,7 +10,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawnSync } from "node:child_process";
-import { buildZipBuffer } from "../packages/pptx-kit/index.mjs";
+import { writeZip } from "../packages/pptx-core/index.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "..");
@@ -37,7 +37,7 @@ async function writeZipCrossPlatform(stageRoot, rootFolderName, outZip) {
     }
   }
   await walk(path.join(stageRoot, rootFolderName));
-  await fs.writeFile(outZip, buildZipBuffer(entries));
+  await fs.writeFile(outZip, await writeZip(entries));
 }
 
 function buildGeminiBootstrapBlock(version) {
@@ -56,7 +56,7 @@ function buildGeminiBootstrapBlock(version) {
     `>   (curl -fsSL "${ghUrl}" -o ${zipTmp} || curl -fsSL "${cnUrl}" -o ${zipTmp}) && unzip -qo ${zipTmp} -d "$HOME/.yuanmou-ppt-runtime/${verTag}" && rm -f ${zipTmp}`,
     `> fi`,
     `> \`\`\``,
-    `> From then on, use \`"$SKILL_DIR"\` as \`<SKILL_DIR>\` directly (\`node "$SKILL_DIR/scripts/deck_cli.mjs" check-env\`). If network download is blocked by sandbox, ask the user to connect an unpacked local \`yuanmou-ppt/\` folder (from \`yuanmou-ppt-skill.zip\`)—**NEVER** rewrite or stub \`kit.mjs\`, \`deck_cli.mjs\`, \`finalizer.mjs\`, or \`ooxml_renderer.py\`.`,
+    `> From then on, use \`"$SKILL_DIR"\` as \`<SKILL_DIR>\` directly (\`node "$SKILL_DIR/scripts/deck_cli.mjs" check-env\`). If network download is blocked by sandbox, ask the user to connect an unpacked local \`yuanmou-ppt/\` folder (from \`yuanmou-ppt-skill.zip\`)—**NEVER** rewrite or stub \`deck_cli.mjs\` or \`provider_cli.mjs\`.`,
   ].join("\n");
 }
 

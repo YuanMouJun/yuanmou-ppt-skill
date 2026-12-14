@@ -44,15 +44,18 @@ export async function generateSkillManifest({ purgeCdn = false } = {}) {
   const version = pkg.version;
   const highlights = pkg.latestHighlights || "";
 
-  // Sync KIT_VERSION in updater.mjs
-  const updaterPath = path.join(SKILL_DIR, "packages", "pptx-kit", "src", "updater.mjs");
-  const updaterSrc = await fs.readFile(updaterPath, "utf8");
-  const updatedUpdaterSrc = updaterSrc.replace(
-    /export const KIT_VERSION = "[^"]+";/,
-    `export const KIT_VERSION = "${version}";`
-  );
-  if (updatedUpdaterSrc !== updaterSrc) {
-    await fs.writeFile(updaterPath, updatedUpdaterSrc, "utf8");
+  // Sync version across packages/pptx-core/package.json and packages/pptx-cli/package.json
+  for (const subPkg of ["pptx-core", "pptx-cli"]) {
+    const subPkgPath = path.join(REPO_ROOT, "packages", subPkg, "package.json");
+    try {
+      const subPkgJson = JSON.parse(await fs.readFile(subPkgPath, "utf8"));
+      if (subPkgJson.version !== version) {
+        subPkgJson.version = version;
+        await fs.writeFile(subPkgPath, `${JSON.stringify(subPkgJson, null, 2)}\n`, "utf8");
+      }
+    } catch {
+      // ignore if absent
+    }
   }
 
   // Sync frontmatter version in SKILL.md if present

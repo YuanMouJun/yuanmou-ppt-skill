@@ -1,0 +1,25 @@
+{
+  "name": "@yuanmou/pptx-cli",
+  "version": "1.0.0",
+  "description": "Node.js >= 22.5 host adapter with physically separated 4-stage lazy-loaded modules (m0-intake / m1-strategy / m2-provider / m3-capsule), zero-Python Tier-1 LibreOffice/Poppler render & vision pipeline, and million-scale node:sqlite provider for @yuanmou/pptx-kit v2.3.",
+  "type": "module",
+  "license": "Apache-2.0",
+  "exports": {
+    ".": "./index.mjs",
+    "./m0": "./src/m0-intake/index.mjs",
+    "./m1": "./src/m1-strategy/index.mjs",
+    "./m2": "./src/m2-provider/index.mjs",
+    "./m3": "./src/m3-capsule/index.mjs",
+    "./render": "./src/render/pipeline.mjs",
+    "./pdf": "./src/pdf/poppler.mjs",
+    "./vision": "./src/vision/compare.mjs",
+    "./provider": "./src/m2-provider/sqlite-v2.mjs"
+  },
+  "bin": {
+    "yuanmou-deck": "./src/cli/deck.mjs",
+    "yuanmou-provider": "./src/cli/provider.mjs"
+  },
+  "engines": {
+    "node": ">=22.5.0"
+  }
+}

@@ -1,0 +1,1318 @@
+/**
+ * M3 Pure-Function Capsule Builder (`build-slide`) & O(N) Byte Linker (`pack`) (v1.0.0).
+ * Strictly isolated: zero static imports from m0-intake, m1-strategy, m2-provider, or node:sqlite.
+ */
+
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import path from 'node:path';
+import {
+  validateDeckContract,
+  validateSlideData,
+  validateDeckManifestV21,
+  isAppendixPage,
+  bindDataToLayout,
+  resolveDeckToSceneGraph,
+  computeDeckSlotBudgets,
+  compileSlideCapsule,
+  linkCapsulesToPptx,
+  linkCapsulesWithMasterTemplate,
+  runV21HealthChecks,
+  sanitizePptxFilesAst,
+  scanForbiddenTermsInPptxFiles,
+  PLACEHOLDER_LEAK_RE,
+  parseXml,
+  findAll,
+  getTextContent,
+  readZip,
+  writeZip,
+  sha256Hex,
+  utf8Encode,
+} from '../../../pptx-core/index.mjs';
+import { loadSystemFontRegistry } from '../font/system-fonts.mjs';
+import { buildComparePdf, buildCompareSheetPng, buildQaOverviewSheets, compareSlidePngs } from '../vision/compare.mjs';
+import { resolveDeckConfigPath } from '../shared/config-loader.mjs';
+import { detectUnslottedBusinessCopy, harvestTemplateIr } from '../shared/ir-cache.mjs';
+import { collectSlideMediaAssets, resolveRefPngForPage, writeBlobToPool, resolveBlobBytes } from '../shared/blobs.mjs';
+import { renderSingleCapsuleMicroPptx } from '../shared/schematic-render.mjs';
+import { runCrossSlideAudit } from '../shared/cross-slide-audit.mjs';
+
+function runPairDiffersStyle(a, b) {
+  if (!a || !b) return false;
+  return Boolean(a.bold) !== Boolean(b.bold)
+    || (a.fontWeight ?? null) !== (b.fontWeight ?? null)
+    || Boolean(a.italic) !== Boolean(b.italic)
+    || (a.color ?? null) !== (b.color ?? null)
+    || (a.highlight ?? null) !== (b.highlight ?? null)
+    || (a.fontSize ?? null) !== (b.fontSize ?? null);
+}
+
+function nodeExpectsLeadColon(n) {
+  if (!n || !Array.isArray(n.paragraphs)) return false;
+  return n.paragraphs.some((p) => Array.isArray(p?.runs) && p.runs.length >= 2 && runPairDiffersStyle(p.runs[0], p.runs[1]));
+}
+
+function buildNodeSlotGuide(n, slotInlineStyles = null) {
+  const expectsLeadColon = nodeExpectsLeadColon(n);
+  const g = n?.slotGuide && typeof n.slotGuide === 'object' ? n.slotGuide : {};
+  const visualRole = g.visualRole || n?.visualRole || null;
+  const rhythm = g.rhythm || n?.rhythm || null;
+  const charHint = g.charHint || n?.charHint || null;
+  const slotRoles = slotInlineStyles && typeof slotInlineStyles === 'object'
+    ? Object.keys(slotInlineStyles).filter((k) => k && slotInlineStyles[k] && typeof slotInlineStyles[k] === 'object')
+    : [];
+  const guide = {};
+  if (expectsLeadColon) guide.expectsLeadColon = true;
+  if (visualRole) guide.visualRole = String(visualRole);
+  if (rhythm) guide.rhythm = String(rhythm);
+  if (charHint) guide.charHint = String(charHint);
+  if (slotRoles.length > 0) guide.supportedInlineRoles = slotRoles;
+  return Object.keys(guide).length > 0 ? guide : null;
+}
+
+export function extractLayoutSlotMetadata(layout) {
+  const allowedSlots = [];
+  const requiredSlots = [];
+  const optionalSlots = [];
+  const repeatSlots = [];
+  const tableSlots = [];
+  const imageSlots = [];
+  const slotInlineStyles = {};
+  const slotGuides = {};
+  const slotMetaByKey = {};
+  const supportedInlineRoleSet = new Set();
+  const seen = new Set();
+
+  if (layout?.inlineStyles && typeof layout.inlineStyles === 'object') {
+    for (const [k, v] of Object.entries(layout.inlineStyles)) {
+      if (k !== 'bySlot' && v && typeof v === 'object') supportedInlineRoleSet.add(k);
+    }
+  }
+
+  const walk = (nodes) => {
+    for (const n of nodes || []) {
+      if (!n || typeof n !== 'object') continue;
+      if (typeof n.slot === 'string' && n.slot.trim()) {
+        const s = n.slot.trim();
+        const normKey = s.startsWith('slot:') ? s.slice(5) : s;
+        if (!seen.has(s)) {
+          seen.add(s);
+          allowedSlots.push(s);
+          if (n.optional) optionalSlots.push(s);
+          else requiredSlots.push(s);
+        }
+        if (n.inlineStyles && typeof n.inlineStyles === 'object') {
+          slotInlineStyles[s] = n.inlineStyles;
+          for (const [k, v] of Object.entries(n.inlineStyles)) {
+            if (v && typeof v === 'object') supportedInlineRoleSet.add(k);
+          }
+        }
+        const guide = buildNodeSlotGuide(n, n.inlineStyles || null);
+        if (guide) {
+          slotGuides[normKey] = guide;
+          if (guide.expectsLeadColon) supportedInlineRoleSet.add('lead');
+        }
+        if (n.slotMeta && typeof n.slotMeta === 'object') {
+          slotMetaByKey[normKey] = {
+            ...(typeof n.slotMeta.origCharCount === 'number' ? { origCharCount: n.slotMeta.origCharCount } : {}),
+            ...(typeof n.slotMeta.origLineCount === 'number' ? { origLineCount: n.slotMeta.origLineCount } : {}),
+            ...(n.slotMeta.spatialZone ? { spatialZone: String(n.slotMeta.spatialZone) } : {}),
+          };
+        }
+        if (n.type === 'repeat') {
+          const subSlots = [];
+          const walkSub = (it) => {
+            if (!it || typeof it !== 'object') return;
+            const subName = it.subSlot
+              ? String(it.subSlot)
+              : (typeof it.slot === 'string' && it.slot.trim() ? (it.slot.startsWith('slot:') ? it.slot.slice(5) : it.slot.trim()) : null);
+            if (subName) {
+              subSlots.push(subName);
+              const subGuide = buildNodeSlotGuide(it, it.inlineStyles || null);
+              if (subGuide) {
+                slotGuides[`${normKey}.${subName}`] = subGuide;
+                if (subGuide.expectsLeadColon) supportedInlineRoleSet.add('lead');
+              }
+              if (it.slotMeta && typeof it.slotMeta === 'object') {
+                slotMetaByKey[`${normKey}.${subName}`] = {
+                  ...(typeof it.slotMeta.origCharCount === 'number' ? { origCharCount: it.slotMeta.origCharCount } : {}),
+                  ...(typeof it.slotMeta.origLineCount === 'number' ? { origLineCount: it.slotMeta.origLineCount } : {}),
+                  ...(it.slotMeta.spatialZone ? { spatialZone: String(it.slotMeta.spatialZone) } : {}),
+                };
+              }
+            }
+            if (it.type === 'image') {
+              imageSlots.push({
+                slot: subName ? `${normKey}.${subName}` : s,
+                id: it.id,
+                inRepeat: true,
+                repeatSlot: normKey,
+                rect: it.rect || null,
+              });
+            }
+            if (Array.isArray(it.children)) it.children.forEach(walkSub);
+          };
+          walkSub(n.itemTemplate);
+          repeatSlots.push({
+            slot: s,
+            id: n.id,
+            layout: n.layout || 'grid',
+            columns: n.columns ?? null,
+            subSlots: [...new Set(subSlots)],
+          });
+        } else if (n.type === 'table') {
+          tableSlots.push({
+            slot: s,
+            id: n.id,
+            colCount: Array.isArray(n.columns) && n.columns.length > 0 ? n.columns.length : 4,
+            hasHeaderFill: Boolean(n.headerFill),
+            hasStripeFill: Boolean(n.stripeFill),
+          });
+        } else if (n.type === 'image') {
+          imageSlots.push({
+            slot: s,
+            id: n.id,
+            rect: n.rect || null,
+          });
+        }
+      }
+      if (Array.isArray(n.children)) walk(n.children);
+    }
+  };
+  walk(layout?.nodes || []);
+
+  return {
+    allowedSlots,
+    requiredSlots,
+    optionalSlots,
+    repeatSlots,
+    tableSlots,
+    imageSlots,
+    inlineStyles: {
+      ...(layout?.inlineStyles && typeof layout.inlineStyles === 'object' ? layout.inlineStyles : {}),
+      ...(Object.keys(slotInlineStyles).length > 0 ? { bySlot: slotInlineStyles } : {}),
+    },
+    supportedInlineRoles: [...supportedInlineRoleSet],
+    slotGuides,
+    slotMeta: slotMetaByKey,
+  };
+}
+
+/**
+ * Synthesize ultra-clean, capacity-capped neutral wireframe preview bindings for Stage 3A `lock-layout --compare`
+ * (ADR-033 + ADR-039 + ADR-042). Never stuffs fake Chinese prose or overflows 1-char badges; never alters `layoutSha256`.
+ */
+function buildWireframePreviewBindings({ meta, slideBudgets = [] }) {
+  const bindings = {};
+  const budgetBySlot = new Map();
+  for (const b of slideBudgets || []) {
+    const k = String(b.slot || '').replace(/^slot:/, '');
+    if (k) budgetBySlot.set(k, b);
+  }
+  const makeWireText = (slotKey, fallbackLen = 10) => {
+    const sMeta = meta.slotMeta?.[slotKey];
+    const b = budgetBySlot.get(slotKey);
+    const hardCap = typeof b?.maxCjkChars === 'number' && b.maxCjkChars > 0 ? b.maxCjkChars : 48;
+    let targetLen = fallbackLen;
+    if (typeof sMeta?.origCharCount === 'number' && sMeta.origCharCount > 0) {
+      targetLen = sMeta.origCharCount;
+    } else if (b && typeof b.maxCjkChars === 'number' && b.maxCjkChars > 0) {
+      targetLen = b.maxCjkChars <= 3 ? b.maxCjkChars : Math.min(Math.max(3, Math.round(b.maxCjkChars * 0.6)), 32);
+    }
+    targetLen = Math.max(1, Math.min(hardCap, 36, targetLen));
+    if (targetLen === 1) return 'A';
+    if (targetLen === 2) return 'Aa';
+    const seed = 'Aa Bb Cc Dd Ee Ff Gg Hh Ii Jj Kk Ll Mm Nn ';
+    let out = '';
+    while (out.length < targetLen) out += seed;
+    return out.slice(0, targetLen).trim() || 'Aa';
+  };
+
+  const repeatKeys = new Set((meta.repeatSlots || []).map((r) => String(r.slot || '').replace(/^slot:/, '')));
+  const tableKeys = new Set((meta.tableSlots || []).map((t) => String(t.slot || '').replace(/^slot:/, '')));
+  const imageKeys = new Set((meta.imageSlots || []).filter((i) => !i.inRepeat).map((i) => String(i.slot || '').replace(/^slot:/, '')));
+  const repeatImageKeys = new Set((meta.imageSlots || []).filter((i) => i.inRepeat).map((i) => String(i.slot || '').replace(/^slot:/, '')));
+
+  for (const rawSlot of meta.allowedSlots || []) {
+    const k = String(rawSlot).replace(/^slot:/, '');
+    if (repeatKeys.has(k) || tableKeys.has(k) || imageKeys.has(k)) continue;
+    bindings[k] = makeWireText(k, 10);
+  }
+
+  for (const rep of meta.repeatSlots || []) {
+    const k = String(rep.slot || '').replace(/^slot:/, '');
+    const cols = Number(rep.columns);
+    const count = (Number.isFinite(cols) && cols >= 2)
+      ? (rep.layout === 'grid' ? Math.min(6, cols * 2) : Math.min(6, cols))
+      : 3;
+    const items = [];
+    for (let i = 0; i < count; i++) {
+      const obj = {};
+      for (const sub of rep.subSlots || []) {
+        const fullKey = `${k}.${sub}`;
+        if (repeatImageKeys.has(fullKey)) continue; // keep native placeholder frame
+        if (/^(?:num|no|idx|index|seq|step)$/i.test(sub)) {
+          obj[sub] = String(i + 1).padStart(2, '0');
+        } else {
+          obj[sub] = makeWireText(fullKey, 8);
+        }
+      }
+      items.push(obj);
+    }
+    bindings[k] = { items };
+  }
+
+  for (const tbl of meta.tableSlots || []) {
+    const k = String(tbl.slot || '').replace(/^slot:/, '');
+    const nCols = Math.max(2, Math.min(6, Number(tbl.colCount) || 4));
+    const headers = Array.from({ length: nCols }, (_, i) => `Col ${i + 1}`);
+    const rows = Array.from({ length: 3 }, (_, r) =>
+      Array.from({ length: nCols }, (_, c) => (c === 0 ? `Row ${r + 1}` : 'Sample')),
+    );
+    bindings[k] = { headers, rows };
+  }
+
+  return bindings;
+}
+
+/**
+ * ADR-017 (Stage 3A Cryptographic Skeleton Lock):
+ * Validates pure visual `layout.json` (zero unslotted business copy), computes exact per-slot
+ * character budgets via `computeDeckSlotBudgets`, optionally renders & compares skeleton vs ref PNG,
+ * writes `layout.lock.json` (SHA-256 lock for Stage 3B), and harvests clean IR into `~/.yuanmou-ppt/ir-cache/`.
+ */
+export async function runLockLayout({
+  contractPath,
+  layoutPath,
+  outLockPath = null,
+  pageId = null,
+  refPng = null,
+  refDir = null,
+  qaDir = null,
+  renderPreview = false,
+  dbPath = null,
+}) {
+  const absLayoutPath = path.resolve(layoutPath);
+  const rawLayoutText = readFileSync(absLayoutPath, 'utf8');
+  const layout = JSON.parse(rawLayoutText);
+
+  const copyGuard = detectUnslottedBusinessCopy(layout);
+  if (!copyGuard.clean) {
+    return {
+      ok: false,
+      stage: 'lock-layout-purity-gate',
+      errorCode: 'UNSLOTTED_BUSINESS_COPY_IN_SKELETON',
+      offendingNodes: copyGuard.offendingNodes,
+      error: `Stage 3A layout.json contains unslotted business copy (${copyGuard.offendingNodes.map((o) => o.id).join(', ')}). Keep layout.json 100% pure template skeleton with slots!`,
+    };
+  }
+
+  const effectiveContractPath = resolveDeckConfigPath(
+    contractPath,
+    path.dirname(path.resolve(contractPath || 'YuanMouPPT/deck.json')),
+    false,
+  );
+  const rawContract = JSON.parse(readFileSync(effectiveContractPath, 'utf8'));
+  const contract = {
+    ...rawContract,
+    canvas: rawContract.canvas || { widthPx: 1280, heightPx: 720 },
+    fonts: rawContract.fonts || { latin: ['Inter', 'Arial'], ea: ['PingFang SC', 'Microsoft YaHei'] },
+    safeArea: rawContract.safeArea || { top: 40, right: 48, bottom: 36, left: 48 },
+  };
+  const baseDir = path.dirname(path.resolve(effectiveContractPath));
+  const effectivePageId = pageId || layout.pageId || layout.id || path.basename(path.dirname(absLayoutPath));
+
+  let skeletonBrief = null;
+  const skelBriefPath = path.join(path.dirname(absLayoutPath), 'skeleton_brief.json');
+  if (existsSync(skelBriefPath)) {
+    try { skeletonBrief = JSON.parse(readFileSync(skelBriefPath, 'utf8')); } catch { /* ignore */ }
+  }
+  // ADR-033: Fall back to sibling skeleton_brief.json for selectedTemplateId so ir-cache harvest stays alive
+  const selectedTemplateId = layout.selectedTemplateId || skeletonBrief?.selectedTemplateId || null;
+
+  const fontRegistry = loadSystemFontRegistry(contract);
+  const mediaAssets = collectSlideMediaAssets(layout, baseDir, [path.dirname(absLayoutPath)]);
+  const resolvedDeck = resolveDeckToSceneGraph({
+    contract: { ...contract, schemaVersion: '2.3' },
+    slides: [{ ...layout, pageId: effectivePageId, slideIndex: layout.slideIndex ?? 1, phase: 'phase1', autoFix: false }],
+    fontRegistry,
+    mediaAssets,
+  });
+  const meta = extractLayoutSlotMetadata(layout);
+  const budgetsDoc = computeDeckSlotBudgets(resolvedDeck, fontRegistry);
+  const slideBudgets = (budgetsDoc?.slides?.[0]?.slots || []).map((b) => {
+    const k = String(b.slot || '').replace(/^slot:/, '');
+    const sm = meta.slotMeta?.[k];
+    return sm ? { ...b, ...sm } : b;
+  });
+  const layoutSha256 = sha256Hex(rawLayoutText);
+
+  const effectiveRefDir = refDir ? path.resolve(refDir) : path.resolve(baseDir, 'refs');
+  let resolvedRefPng = resolveRefPngForPage({
+    explicitRef: refPng,
+    refDir: effectiveRefDir,
+    pageId: effectivePageId,
+    slideIndex: layout.slideIndex ?? 1,
+  });
+  if (!resolvedRefPng && skeletonBrief?.refPngPath && existsSync(skeletonBrief.refPngPath)) {
+    resolvedRefPng = path.resolve(skeletonBrief.refPngPath);
+  }
+
+  const warnings = [];
+  const refSlotImgMatch = String(skeletonBrief?.slot_v2 || '').match(/(?:image|img|photo|图)[^\d]{0,6}(\d+)/i);
+  const refImageSlotHint = Number(skeletonBrief?.refImageSlots ?? (refSlotImgMatch ? Number(refSlotImgMatch[1]) : 0));
+  if (refImageSlotHint >= 2 && meta.imageSlots.length === 0) {
+    warnings.push(`TEMPLATE_IMAGE_DROPPED: reference template declares ~${refImageSlotHint} image slots, but layout.json defines 0 image nodes. Verify this is intentional rather than converting a photo template into text cards.`);
+  }
+
+  let skeletonCompare = null;
+  if (renderPreview) {
+    // ADR-033: Render memory-only neutral wireframe preview so repeat/table/text geometry & H01 overlaps are visible in Stage 3A
+    const wireframeBindings = buildWireframePreviewBindings({ meta, slideBudgets, skeletonBrief });
+    const previewDeck = resolveDeckToSceneGraph({
+      contract: { ...contract, schemaVersion: '2.3' },
+      slides: [{
+        ...layout,
+        pageId: effectivePageId,
+        slideIndex: layout.slideIndex ?? 1,
+        phase: 'phase1',
+        autoFix: false,
+        slotBindings: wireframeBindings,
+      }],
+      fontRegistry,
+      mediaAssets,
+    });
+    const resolvedSlide = previewDeck.slides[0];
+    const previewHealth = await runV21HealthChecks({
+      resolvedDeck: previewDeck,
+      dirtySlideIndices: [resolvedSlide.slideIndex],
+      authorizedGaps: [],
+    });
+    const capsule = await compileSlideCapsule(resolvedSlide, {
+      mediaAssets,
+      pageId: effectivePageId,
+      useContentLayout: false,
+    });
+    const slideWorkDir = path.dirname(absLayoutPath);
+    const rendered = await renderSingleCapsuleMicroPptx(capsule, {
+      slideWorkDir,
+      palette: contract.palette || {},
+      theme: contract.theme || {},
+      fonts: contract.fonts || null,
+      brandLabel: contract.brandLabel || '',
+      widthPx: contract.canvas?.widthPx ?? 1280,
+      heightPx: contract.canvas?.heightPx ?? 720,
+      resolvedSlide,
+      mediaAssets,
+      force: true,
+    });
+    const leftPng = resolvedRefPng;
+    const effectiveQaDir = qaDir ? path.resolve(qaDir) : path.resolve(baseDir, 'qa');
+    mkdirSync(effectiveQaDir, { recursive: true });
+    const sheetOut = path.join(effectiveQaDir, `compare_skeleton_${effectivePageId}.png`);
+    const sheet = buildCompareSheetPng({
+      refPngPath: leftPng,
+      renderedPngPath: rendered.pngPath,
+      outPath: sheetOut,
+    });
+    let pixelCompare = null;
+    if (leftPng && existsSync(leftPng)) {
+      try {
+        pixelCompare = compareSlidePngs(leftPng, rendered.pngPath, path.join(effectiveQaDir, `skeleton_${effectivePageId}`));
+      } catch (err) {
+        pixelCompare = { error: err instanceof Error ? err.message : String(err) };
+      }
+    }
+    skeletonCompare = {
+      renderedPngPath: rendered.pngPath,
+      leftRefPath: leftPng,
+      comparePngPath: sheet.outPath,
+      wireframePopulated: true,
+      previewHealth: {
+        ok: previewHealth.ok,
+        failedChecks: previewHealth.failedChecks,
+      },
+      ...(pixelCompare ? { pixelCompare } : {}),
+    };
+  }
+
+  const lockPayload = {
+    schemaVersion: '2.3',
+    pageId: effectivePageId,
+    selectedTemplateId,
+    ...(resolvedRefPng ? { refPngPath: resolvedRefPng } : {}),
+    layoutPath: absLayoutPath,
+    layoutSha256,
+    lockedAt: new Date().toISOString(),
+    allowedSlots: meta.allowedSlots,
+    requiredSlots: meta.requiredSlots,
+    optionalSlots: meta.optionalSlots,
+    repeatSlots: meta.repeatSlots,
+    tableSlots: meta.tableSlots,
+    imageSlots: meta.imageSlots,
+    inlineStyles: meta.inlineStyles,
+    supportedInlineRoles: meta.supportedInlineRoles,
+    slotGuides: meta.slotGuides,
+    slotBudgets: slideBudgets,
+  };
+
+  const lockFilePath = outLockPath
+    ? path.resolve(outLockPath)
+    : path.join(path.dirname(absLayoutPath), 'layout.lock.json');
+  mkdirSync(path.dirname(lockFilePath), { recursive: true });
+  writeFileSync(lockFilePath, JSON.stringify(lockPayload, null, 2), 'utf8');
+
+  let harvestResult = null;
+  if (selectedTemplateId) {
+    harvestResult = await harvestTemplateIr({ templateId: selectedTemplateId, layoutObj: layout, dbPath });
+  }
+
+  return {
+    ok: true,
+    stage: 'layout-locked',
+    pageId: effectivePageId,
+    layoutPath: absLayoutPath,
+    lockPath: lockFilePath,
+    layoutSha256,
+    allowedSlots: meta.allowedSlots,
+    slotBudgetsCount: slideBudgets.length,
+    ...(warnings.length > 0 ? { warnings } : {}),
+    ...(harvestResult ? { harvest: harvestResult } : {}),
+    ...(skeletonCompare ? { compare: skeletonCompare } : {}),
+  };
+}
+
+export async function runBuildSlidesFromWorkerPlan({
+  contractPath,
+  workerPlanPath,
+  pages = null,
+  concurrency = 4,
+  compare = false,
+  replica = false,
+  refDir = null,
+  qaDir = null,
+  harvest = false,
+  dbPath = null,
+  requireLock = true,
+  unlockLayout = false,
+}) {
+  const absWp = path.resolve(workerPlanPath);
+  if (!existsSync(absWp)) throw new Error(`worker_plan.json not found: ${absWp}`);
+  const wp = JSON.parse(readFileSync(absWp, 'utf8'));
+  const wpRoot = path.dirname(path.dirname(absWp));
+  const resolveRel = (p) => (!p ? null : (path.isAbsolute(p) ? p : (existsSync(path.resolve(p)) ? path.resolve(p) : path.resolve(wpRoot, p))));
+  const rawTasks = Array.isArray(wp.waves)
+    ? wp.waves.flatMap((wv) => (Array.isArray(wv?.workers) ? wv.workers.flatMap((w) => w?.pages || w?.tasks || []) : []))
+    : (Array.isArray(wp.pageTasks) ? wp.pageTasks : []);
+  const filterSet = pages
+    ? new Set(String(pages).split(',').map((s) => s.trim().toLowerCase()).filter(Boolean))
+    : null;
+  const tasks = filterSet
+    ? rawTasks.filter((t) => filterSet.has(String(t?.pageId || '').toLowerCase()) || filterSet.has(String(t?.slideIndex || '')))
+    : rawTasks;
+  const effectiveContract = contractPath || path.join(path.dirname(absWp), 'deck.json');
+  const maxConc = Math.max(1, Math.min(8, Number(concurrency) || 4));
+  const results = new Array(tasks.length);
+  let cursor = 0;
+  const worker = async () => {
+    while (cursor < tasks.length) {
+      const idx = cursor++;
+      const t = tasks[idx];
+      const lPath = resolveRel(t.layoutPath);
+      const dPath = resolveRel(t.dataPath);
+      const kPath = resolveRel(t.lockPath);
+      const outPath = dPath ? path.join(path.dirname(dPath), 'capsule.json') : path.join(path.dirname(lPath), 'capsule.json');
+      try {
+        const res = await runBuildSlide({
+          contractPath: effectiveContract, layoutPath: lPath, dataPath: dPath && existsSync(dPath) ? dPath : undefined,
+          outPath, pageId: t.pageId, compare, replica, refDir, qaDir, harvest, dbPath,
+          lockPath: kPath, requireLock, unlockLayout,
+        });
+        results[idx] = { pageId: t.pageId, ok: res.ok !== false, ...(res.ok === false ? { errorCode: res.errorCode || res.stage, error: res.error || res.health?.checks } : { capsulePath: res.capsulePath }) };
+      } catch (err) {
+        results[idx] = { pageId: t.pageId, ok: false, error: err.message };
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(maxConc, tasks.length) }, () => worker()));
+  const failedPages = results.filter((r) => !r.ok);
+  return {
+    ok: failedPages.length === 0,
+    mode: 'batch-worker-plan',
+    workerPlanPath: absWp,
+    totalPages: results.length,
+    builtCount: results.length - failedPages.length,
+    failedCount: failedPages.length,
+    ...(failedPages.length > 0 ? { failedPages } : {}),
+    results,
+  };
+}
+
+export async function runBuildSlide({
+  contractPath,
+  layoutPath,
+  dataPath,
+  outPath,
+  pageId,
+  compare = false,
+  replica = false,
+  refPng = null,
+  refDir = null,
+  qaDir = null,
+  comparePdfOut = null,
+  harvest = false,
+  dbPath = null,
+  lockPath = null,
+  requireLock = false,
+  unlockLayout = false,
+}) {
+  const effectiveContractPath = resolveDeckConfigPath(contractPath, path.dirname(path.resolve(contractPath || 'YuanMouPPT/deck.json')), false);
+  const rawContract = JSON.parse(readFileSync(effectiveContractPath, 'utf8'));
+  const contract = {
+    ...rawContract,
+    canvas: rawContract.canvas || { widthPx: 1280, heightPx: 720 },
+    fonts: rawContract.fonts || { latin: ['Inter', 'Arial'], ea: ['PingFang SC', 'Microsoft YaHei'] },
+    safeArea: rawContract.safeArea || { top: 40, right: 48, bottom: 36, left: 48 },
+  };
+  const cCheck = validateDeckContract(contract);
+  if (!cCheck.ok) throw new Error(`Invalid deck contract (${effectiveContractPath}): ${cCheck.errors.join('; ')}`);
+
+  const baseDir = path.dirname(path.resolve(effectiveContractPath));
+  const siblingPagesPath = path.resolve(baseDir, 'pages.json');
+  let siblingPagesGaps = [];
+  if (existsSync(siblingPagesPath)) {
+    try {
+      const pagesDoc = JSON.parse(readFileSync(siblingPagesPath, 'utf8'));
+      if (Array.isArray(pagesDoc?.authorizedGaps)) siblingPagesGaps = pagesDoc.authorizedGaps;
+    } catch { /* ignore */ }
+  }
+
+  const absLayoutPath = path.resolve(layoutPath);
+  const rawLayoutText = readFileSync(absLayoutPath, 'utf8');
+  const layout = JSON.parse(rawLayoutText);
+
+  // ADR-017: Cryptographic Stage 3A -> Stage 3B layout immutability gate
+  const effectiveLockPath = lockPath
+    ? path.resolve(lockPath)
+    : path.join(path.dirname(absLayoutPath), 'layout.lock.json');
+  if (!unlockLayout && (requireLock || (dataPath && existsSync(effectiveLockPath)))) {
+    if (!existsSync(effectiveLockPath)) {
+      return {
+        ok: false,
+        stage: 'layout-lock-gate',
+        errorCode: 'MISSING_LAYOUT_LOCK',
+        layoutPath: absLayoutPath,
+        expectedLockPath: effectiveLockPath,
+        error: `Layout lock missing (${effectiveLockPath}). Run Stage 3A "lock-layout" before Stage 3B build-slide --require-lock.`,
+      };
+    }
+    const lockDoc = JSON.parse(readFileSync(effectiveLockPath, 'utf8'));
+    const actualSha = sha256Hex(rawLayoutText);
+    if (lockDoc?.layoutSha256 && actualSha !== lockDoc.layoutSha256) {
+      return {
+        ok: false,
+        stage: 'layout-lock-gate',
+        errorCode: 'LAYOUT_LOCK_TAMPERED',
+        layoutPath: absLayoutPath,
+        lockPath: effectiveLockPath,
+        expectedSha256: lockDoc.layoutSha256,
+        actualSha256: actualSha,
+        error: 'LAYOUT_LOCK_TAMPERED: layout.json was mutated after Stage 3A lock! Keep layout.json read-only in Stage 3B and edit only data.json (or explicitly re-run lock-layout).',
+      };
+    }
+  }
+  const enableAutoFix = !replica;
+  let slideData = null;
+  let slideObj = { ...layout, schemaVersion: '2.3', autoFix: enableAutoFix };
+  const mergedAuthorizedGaps = [
+    ...(Array.isArray(siblingPagesGaps) ? siblingPagesGaps : []),
+    ...(Array.isArray(contract.authorizedGaps) ? contract.authorizedGaps : []),
+    ...(Array.isArray(layout.authorizedGaps) ? layout.authorizedGaps : []),
+  ];
+
+  if (dataPath && existsSync(dataPath)) {
+    slideData = JSON.parse(readFileSync(dataPath, 'utf8'));
+    const dCheck = validateSlideData(slideData);
+    if (!dCheck.ok) {
+      throw new Error(`Slide Data Immunity Violation (${dataPath}):\n  - ${dCheck.errors.join('\n  - ')}`);
+    }
+    if (Array.isArray(slideData.authorizedGaps)) mergedAuthorizedGaps.push(...slideData.authorizedGaps);
+    slideObj = {
+      ...bindDataToLayout(layout, { ...slideData, authorizedGaps: mergedAuthorizedGaps }),
+      schemaVersion: '2.3',
+      autoFix: enableAutoFix,
+      authorizedGaps: mergedAuthorizedGaps,
+    };
+  }
+
+  const effectivePageId = pageId || slideObj.pageId || slideObj.id || (dataPath ? path.basename(path.dirname(path.resolve(dataPath))) : path.basename(path.dirname(path.resolve(layoutPath))));
+  const pageType = slideData?.pageType || slideObj.pageType || layout.pageType || 'content';
+  const appendixFlag = isAppendixPage({ pageType, isAppendix: slideData?.isAppendix ?? slideObj.isAppendix ?? layout.isAppendix });
+  const selectedTemplateId = slideData?.selectedTemplateId || slideObj.selectedTemplateId || layout.selectedTemplateId || null;
+
+  const mediaAssets = collectSlideMediaAssets(slideObj, baseDir, [path.dirname(path.resolve(layoutPath))]);
+  const fontRegistry = loadSystemFontRegistry(contract);
+
+  const resolvedDeck = resolveDeckToSceneGraph({
+    contract: { ...contract, schemaVersion: '2.3' },
+    slides: [{ ...slideObj, pageId: effectivePageId }],
+    fontRegistry,
+    mediaAssets,
+  });
+  const resolvedSlide = resolvedDeck.slides[0];
+
+  const health = await runV21HealthChecks({
+    resolvedDeck,
+    dirtySlideIndices: [resolvedSlide.slideIndex],
+    authorizedGaps: mergedAuthorizedGaps,
+  });
+
+  const hasChromeFooter = Boolean(contract.chrome?.footer && typeof contract.chrome.footer === 'object' && contract.chrome.footer.enabled !== false);
+  const capsule = await compileSlideCapsule(resolvedSlide, {
+    mediaAssets,
+    pageId: effectivePageId,
+    section: slideObj.section || null,
+    // ADR-032: When declarative `chrome.footer` owns page chrome, disable redundant slideLayout2 master footer
+    useContentLayout: Boolean(slideObj.useContentLayout ?? (!hasChromeFooter && pageType === 'content')),
+  });
+  capsule.pageType = pageType;
+  capsule.isAppendix = appendixFlag;
+
+  const imagePlaceholdersGuide = (resolvedSlide.nodes || [])
+    .filter((n) => n.kind === 'image' && n.isPlaceholder)
+    .map((n) => ({
+      pageId: effectivePageId,
+      nodeId: n.id,
+      displayName: n.displayName || n.id,
+      rect: { x: n.box.xPx, y: n.box.yPx, w: n.box.wPx, h: n.box.hPx },
+      placeholderLabel: n.placeholderLabel || '',
+      hint: '在 PowerPoint 中右键该占位图 -> 更改图片，即可 1:1 无损替换',
+    }));
+
+  const blobsDir = path.join(baseDir, '.blobs');
+  const serializedCapsule = {
+    schemaVersion: '2.3',
+    pageId: effectivePageId,
+    pageType,
+    isAppendix: appendixFlag,
+    selectedTemplateId,
+    layoutPath: path.resolve(layoutPath),
+    section: capsule.section,
+    layoutTarget: capsule.layoutTarget,
+    slideXml: capsule.slideXml,
+    relsXml: capsule.relsXml,
+    notesXml: capsule.notesXml,
+    media: (capsule.media || []).map((m) => ({
+      localName: m.localName,
+      hash: m.hash,
+      ext: m.ext,
+      contentType: m.contentType,
+      blobPath: writeBlobToPool(blobsDir, m.hash, m.ext, m.bytes),
+    })),
+    charts: (capsule.charts || []).map((ch) => {
+      const xlsxHash = sha256Hex(ch.xlsxBytes);
+      return {
+        localName: ch.localName,
+        chartXml: ch.chartXml,
+        hash: xlsxHash,
+        ext: 'xlsx',
+        blobPath: writeBlobToPool(blobsDir, xlsxHash, 'xlsx', ch.xlsxBytes),
+      };
+    }),
+    health,
+    imagePlaceholdersGuide,
+    resolvedSlideMeta: {
+      slideIndex: resolvedSlide.slideIndex,
+      nodeCount: resolvedSlide.nodes.length,
+      autoFixReport: resolvedSlide.autoFixReport || null,
+    },
+  };
+
+  const slideWorkDir = outPath
+    ? path.dirname(path.resolve(outPath))
+    : path.dirname(path.resolve(layoutPath));
+
+  if (outPath) {
+    mkdirSync(slideWorkDir, { recursive: true });
+    writeFileSync(outPath, JSON.stringify(serializedCapsule, null, 2), 'utf8');
+  }
+
+  let harvestResult = null;
+  if (harvest && health.ok && selectedTemplateId) {
+    harvestResult = await harvestTemplateIr({ templateId: selectedTemplateId, layoutObj: layout, dbPath });
+  }
+
+  let compareArtifacts = null;
+  if (compare) {
+    const prevRendered = path.join(slideWorkDir, 'rendered.png');
+    const beforeCopy = path.join(slideWorkDir, 'before.png');
+    if (existsSync(prevRendered)) {
+      copyFileSync(prevRendered, beforeCopy);
+    }
+
+    let masterPptxBytes = null;
+    if (contract.masterTemplate?.path) {
+      const mAbs = path.isAbsolute(contract.masterTemplate.path)
+        ? contract.masterTemplate.path
+        : path.resolve(baseDir, contract.masterTemplate.path);
+      if (existsSync(mAbs)) {
+        const mb = readFileSync(mAbs);
+        masterPptxBytes = new Uint8Array(mb.buffer, mb.byteOffset, mb.byteLength);
+      }
+    }
+
+    const rendered = await renderSingleCapsuleMicroPptx(capsule, {
+      slideWorkDir,
+      palette: contract.palette || {},
+      theme: contract.theme || {},
+      fonts: contract.fonts || null,
+      brandLabel: contract.brandLabel || '',
+      widthPx: contract.canvas?.widthPx ?? 1280,
+      heightPx: contract.canvas?.heightPx ?? 720,
+      masterPptxBytes,
+      masterTemplate: contract.masterTemplate || null,
+      resolvedSlide,
+      mediaAssets,
+      force: true,
+    });
+
+    const effectiveRefDir = refDir ? path.resolve(refDir) : path.resolve(baseDir, 'refs');
+    const leftPng = resolveRefPngForPage({
+      explicitRef: refPng,
+      refDir: effectiveRefDir,
+      pageId: effectivePageId,
+      slideIndex: resolvedSlide.slideIndex,
+    }) || (existsSync(beforeCopy) ? beforeCopy : null);
+
+    const effectiveQaDir = qaDir ? path.resolve(qaDir) : path.resolve(baseDir, 'qa');
+    mkdirSync(effectiveQaDir, { recursive: true });
+    const comparePngPath = path.join(effectiveQaDir, `compare_${effectivePageId}.png`);
+    const sheet = buildCompareSheetPng({
+      refPngPath: leftPng,
+      renderedPngPath: rendered.pngPath,
+      outPath: comparePngPath,
+    });
+
+    let pdfPath = null;
+    if (comparePdfOut) {
+      pdfPath = path.resolve(comparePdfOut);
+      mkdirSync(path.dirname(pdfPath), { recursive: true });
+      buildComparePdf([{ refPng: leftPng || undefined, renderedPng: rendered.pngPath }], pdfPath);
+    }
+
+    let pixelCompare = null;
+    let fidelityAdvisory = null;
+    if (leftPng && existsSync(leftPng)) {
+      try {
+        const diffDir = path.join(effectiveQaDir, `${replica ? 'replica' : 'compare'}_${effectivePageId}`);
+        pixelCompare = compareSlidePngs(leftPng, rendered.pngPath, diffDir);
+        if (typeof pixelCompare?.edgeSimilarity === 'number' && pixelCompare.edgeSimilarity < 0.35) {
+          fidelityAdvisory = `LOW_TEMPLATE_SIMILARITY (edgeSimilarity=${pixelCompare.edgeSimilarity}): verify container grammar, block proportions & whitespace against reference PNG before accepting.`;
+        }
+      } catch (err) {
+        pixelCompare = { error: err instanceof Error ? err.message : String(err) };
+      }
+    }
+
+    compareArtifacts = {
+      renderedPngPath: rendered.pngPath,
+      svgPath: rendered.svgPath || null,
+      renderTier: rendered.tier,
+      replicaMode: Boolean(replica),
+      leftRefPath: leftPng,
+      comparePngPath: sheet.outPath,
+      comparePdfPath: pdfPath,
+      renderSha256: sha256Hex(sheet.bytes),
+      ...(pixelCompare ? { pixelCompare } : {}),
+      ...(fidelityAdvisory ? { fidelityAdvisory } : {}),
+    };
+  }
+
+  return {
+    ok: health.ok,
+    pageId: effectivePageId,
+    outPath: outPath ? path.resolve(outPath) : null,
+    health,
+    imagePlaceholdersGuide,
+    autoFixReport: resolvedSlide.autoFixReport || null,
+    ...(harvestResult ? { harvest: harvestResult } : {}),
+    ...(compareArtifacts ? { compare: compareArtifacts } : {}),
+  };
+}
+
+export async function runPackCapsules({
+  manifestPath,
+  outPptx,
+  strictFinal = false,
+  prepareAudit = false,
+  pdfOut = null,
+  refDir = null,
+  qaDir = null,
+  fidelityPath = null,
+  parseFidelityReportFn = null,
+  evaluateBlindEvalTriggerFn = null,
+  blindAuditHostUnsupported = false,
+  sanitize = false,
+  dropHidden = false,
+  dbPath = null,
+  pagesPath = null,
+}) {
+  const effectiveManifestPath = resolveDeckConfigPath(manifestPath, path.dirname(path.resolve(manifestPath || 'YuanMouPPT/deck.json')), true);
+  const manifest = JSON.parse(readFileSync(effectiveManifestPath, 'utf8'));
+  const baseDir = path.dirname(path.resolve(effectiveManifestPath));
+  const contractPath = manifest.contractPath
+    ? (path.isAbsolute(manifest.contractPath) ? manifest.contractPath : path.resolve(baseDir, manifest.contractPath))
+    : (existsSync(path.resolve(baseDir, 'deck_contract.json')) ? path.resolve(baseDir, 'deck_contract.json') : effectiveManifestPath);
+  const contract = existsSync(contractPath) ? JSON.parse(readFileSync(contractPath, 'utf8')) : manifest;
+  const mergedConfig = { ...contract, ...manifest };
+  const pageOrder = Array.isArray(mergedConfig.pageOrder)
+    ? mergedConfig.pageOrder
+    : (Array.isArray(mergedConfig.playlist) ? mergedConfig.playlist : []);
+
+  const mCheck = validateDeckManifestV21({ ...mergedConfig, playlist: pageOrder });
+  if (!mCheck.ok) throw new Error(`Invalid deck manifest (${effectiveManifestPath}): ${mCheck.errors.join('; ')}`);
+
+  const slidesRoot = mergedConfig.slidesDir
+    ? (path.isAbsolute(mergedConfig.slidesDir) ? mergedConfig.slidesDir : path.resolve(baseDir, mergedConfig.slidesDir))
+    : path.resolve(baseDir, 'slides');
+
+  const resolvedPagesPath = pagesPath ? path.resolve(pagesPath) : path.join(baseDir, 'pages.json');
+  const pagesDoc = existsSync(resolvedPagesPath) ? JSON.parse(readFileSync(resolvedPagesPath, 'utf8')) : null;
+  const pagesMetaById = new Map();
+  for (const p of pagesDoc?.pages || []) {
+    const pid = p.pageId || `p${String(p.slideIndex).padStart(2, '0')}`;
+    pagesMetaById.set(pid, p);
+  }
+
+  const capsules = [];
+  const rawCapsulesMeta = [];
+  const capsuleDirs = [];
+  const allPlaceholdersGuide = [];
+  const healthFailures = [];
+  const pendingGapsChecklist = [];
+  const crossAuditSlides = [];
+
+  const extractXmlText = (xmlStr) => {
+    if (!xmlStr) return '';
+    try {
+      const doc = parseXml(xmlStr);
+      if (!doc?.root) return '';
+      const paras = findAll(doc.root, 'a:p');
+      if (paras.length > 0) {
+        return paras
+          .map((p) => findAll(p, 'a:t').map((t) => getTextContent(t)).join(''))
+          .filter(Boolean)
+          .join('\n');
+      }
+      return findAll(doc.root, 'a:t').map((t) => getTextContent(t)).join('\n');
+    } catch {
+      return '';
+    }
+  };
+
+  for (const pageId of pageOrder) {
+    const capDir = path.join(slidesRoot, pageId);
+    const capPath = path.join(capDir, 'capsule.json');
+    if (!existsSync(capPath)) {
+      throw new Error(`Missing compiled capsule for page "${pageId}": ${capPath}`);
+    }
+    const rawCap = JSON.parse(readFileSync(capPath, 'utf8'));
+    if (rawCap.health && !rawCap.health.ok) {
+      healthFailures.push({ pageId, failedChecks: rawCap.health.failedChecks, checks: rawCap.health.checks });
+    }
+    const slideTxt = extractXmlText(rawCap.slideXml);
+    const slideLeak = slideTxt.match(PLACEHOLDER_LEAK_RE);
+    if (slideLeak) {
+      pendingGapsChecklist.push({ pageId: rawCap.pageId || pageId, source: 'slide', match: slideLeak[0] });
+    }
+    const notesTxt = extractXmlText(rawCap.notesXml);
+    const notesLeak = notesTxt.match(PLACEHOLDER_LEAK_RE);
+    if (notesLeak) {
+      pendingGapsChecklist.push({ pageId: rawCap.pageId || pageId, source: 'notes', match: notesLeak[0] });
+    }
+    if (Array.isArray(rawCap.imagePlaceholdersGuide)) {
+      allPlaceholdersGuide.push(...rawCap.imagePlaceholdersGuide);
+    }
+
+    const pagePlanMeta = pagesMetaById.get(pageId) || {};
+    const pageType = rawCap.pageType || pagePlanMeta.pageType || 'content';
+    const appendixFlag = isAppendixPage({
+      pageType,
+      isAppendix: rawCap.isAppendix ?? pagePlanMeta.isAppendix,
+    });
+
+    crossAuditSlides.push({
+      pageId: rawCap.pageId || pageId,
+      pageType,
+      isAppendix: appendixFlag,
+      title: pagePlanMeta.title || slideTxt.slice(0, 60),
+      text: `${pagePlanMeta.title || ''}\n${slideTxt}`,
+    });
+
+    rawCapsulesMeta.push({
+      pageId: rawCap.pageId || pageId,
+      selectedTemplateId: rawCap.selectedTemplateId || pagePlanMeta.selectedTemplateId || null,
+      layoutPath: rawCap.layoutPath || path.join(capDir, 'layout.json'),
+      healthOk: Boolean(rawCap.health ? rawCap.health.ok : true),
+    });
+
+    capsuleDirs.push(capDir);
+    capsules.push({
+      pageId: rawCap.pageId || pageId,
+      pageType,
+      isAppendix: appendixFlag,
+      section: rawCap.section || pagePlanMeta.section || null,
+      layoutTarget: rawCap.layoutTarget || '../slideLayouts/slideLayout1.xml',
+      slideXml: rawCap.slideXml,
+      relsXml: rawCap.relsXml,
+      notesXml: rawCap.notesXml || null,
+      media: (rawCap.media || []).map((m) => ({
+        localName: m.localName,
+        hash: m.hash,
+        ext: m.ext,
+        contentType: m.contentType,
+        bytes: resolveBlobBytes(baseDir, m, 'base64'),
+      })),
+      charts: (rawCap.charts || []).map((ch) => ({
+        localName: ch.localName,
+        chartXml: ch.chartXml,
+        xlsxBytes: resolveBlobBytes(baseDir, ch, 'xlsxBase64'),
+      })),
+    });
+  }
+
+  if (strictFinal && healthFailures.length > 0) {
+    return {
+      ok: false,
+      stage: 'strict-final-health-gate',
+      healthFailures,
+    };
+  }
+  if (strictFinal && pendingGapsChecklist.length > 0) {
+    return {
+      ok: false,
+      stage: 'strict-final-placeholder-gate',
+      errorCode: 'UNRESOLVED_AUTHORIZED_GAP_IN_STRICT_FINAL',
+      pendingGapsChecklist,
+    };
+  }
+
+  const metricsLedger = mergedConfig.metricsLedger || pagesDoc?.metricsLedger || null;
+  const crossSlideAudit = runCrossSlideAudit({ slides: crossAuditSlides, metricsLedger });
+  if (strictFinal && !crossSlideAudit.ok) {
+    return {
+      ok: false,
+      stage: 'cross-slide-consistency-gate',
+      errorCode: crossSlideAudit.metricsConflicts.length > 0 ? 'METRICS_LEDGER_CONFLICT' : 'TOC_SECTION_DRIFT',
+      crossSlideAudit,
+    };
+  }
+
+  let sections = null;
+  if (Array.isArray(mergedConfig.sections) && mergedConfig.sections.length > 0) {
+    const idxByPageId = new Map(pageOrder.map((pid, idx) => [pid, idx]));
+    sections = mergedConfig.sections.map((s) => ({
+      name: s.name,
+      slideIndices: Array.isArray(s.pageIds)
+        ? s.pageIds.map((pid) => idxByPageId.get(pid)).filter((i) => typeof i === 'number')
+        : (s.slideIndices || []),
+    }));
+  }
+
+  const effectiveSanitize = Boolean(sanitize || strictFinal);
+  const appendixNumbering = Boolean(mergedConfig.appendixNumbering);
+
+  let pptxBytes;
+  let masterGraftReport = null;
+  let masterPptxBytes = null;
+  if (mergedConfig.masterTemplate?.path) {
+    const masterAbs = path.isAbsolute(mergedConfig.masterTemplate.path)
+      ? mergedConfig.masterTemplate.path
+      : path.resolve(baseDir, mergedConfig.masterTemplate.path);
+    if (!existsSync(masterAbs)) {
+      throw new Error(`masterTemplate.path not found: ${masterAbs}`);
+    }
+    const rawMaster = readFileSync(masterAbs);
+    masterPptxBytes = new Uint8Array(rawMaster.buffer, rawMaster.byteOffset, rawMaster.byteLength);
+    const linked = await linkCapsulesWithMasterTemplate(capsules, masterPptxBytes, {
+      masterTemplate: mergedConfig.masterTemplate,
+      sections,
+      brandLabel: mergedConfig.brandLabel || '',
+      appendixNumbering,
+      sanitize: effectiveSanitize,
+      dropHidden: Boolean(dropHidden),
+    });
+    pptxBytes = linked.pptxBytes;
+    masterGraftReport = {
+      masterPath: masterAbs,
+      scaleFactor: linked.scaleFactor,
+      canvas: linked.canvas,
+      slideCount: linked.slideCount,
+    };
+  } else {
+    pptxBytes = await linkCapsulesToPptx(capsules, {
+      palette: mergedConfig.palette || {},
+      theme: mergedConfig.theme || {},
+      fonts: mergedConfig.fonts || null,
+      widthPx: mergedConfig.canvas?.widthPx ?? 1280,
+      heightPx: mergedConfig.canvas?.heightPx ?? 720,
+      widthEmu: mergedConfig.canvas?.widthEmu ?? 12192000,
+      heightEmu: mergedConfig.canvas?.heightEmu ?? 6858000,
+      sections,
+      brandLabel: mergedConfig.brandLabel || '',
+      chrome: mergedConfig.chrome || null,
+      suppressMasterFooter: Boolean(mergedConfig.chrome?.footer && mergedConfig.chrome.footer.enabled !== false),
+      appendixNumbering,
+      sanitize: effectiveSanitize,
+    });
+  }
+
+  let sanitizeReport = null;
+  let forbiddenTermLeaks = [];
+  const forbiddenTerms = Array.isArray(mergedConfig.forbiddenTerms)
+    ? mergedConfig.forbiddenTerms
+    : (Array.isArray(pagesDoc?.forbiddenTerms) ? pagesDoc.forbiddenTerms : []);
+
+  if (effectiveSanitize || forbiddenTerms.length > 0 || dropHidden) {
+    const zipEntries = await readZip(pptxBytes);
+    if (effectiveSanitize || dropHidden) {
+      sanitizeReport = sanitizePptxFilesAst(zipEntries, {
+        sanitizeComments: effectiveSanitize,
+        dropHidden: Boolean(dropHidden),
+        brandLabel: mergedConfig.brandLabel || 'Yuanmou PPT',
+      });
+    }
+    if (forbiddenTerms.length > 0) {
+      forbiddenTermLeaks = scanForbiddenTermsInPptxFiles(zipEntries, forbiddenTerms).matches;
+    }
+    if (effectiveSanitize || dropHidden) {
+      const entries = [...zipEntries.entries()]
+        .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+        .map(([name, data]) => ({ name, data: typeof data === 'string' ? utf8Encode(data) : data }));
+      pptxBytes = await writeZip(entries);
+    }
+  }
+
+  if (strictFinal && forbiddenTermLeaks.length > 0) {
+    return {
+      ok: false,
+      stage: 'strict-final-forbidden-terms-gate',
+      errorCode: 'FORBIDDEN_TERM_LEAK',
+      forbiddenTermLeaks,
+    };
+  }
+
+  const absOut = path.resolve(outPptx);
+  const historyDir = path.join(path.dirname(absOut), 'history');
+  const qaHistoryDir = path.join(baseDir, 'qa', 'history');
+  const hasPriorFailedReceipt =
+    (existsSync(historyDir) && readdirSync(historyDir).some((f) => /\.failed\.receipt\.json$/i.test(f))) ||
+    (existsSync(qaHistoryDir) && readdirSync(qaHistoryDir).some((f) => /\.failed\.receipt\.json$/i.test(f)));
+
+  const effectiveRefDir = refDir ? path.resolve(refDir) : path.resolve(baseDir, 'refs');
+  let pdfPath = null;
+  let compareSheets = [];
+  let qaOverviewSheets = [];
+  let renderSha256 = null;
+  let cacheHits = 0;
+
+  const effectivePdfOut = pdfOut
+    || (prepareAudit ? path.join(path.dirname(absOut), `${path.basename(absOut, path.extname(absOut))}_compare.pdf`) : null);
+
+  if (effectivePdfOut) {
+    const effectiveQaDir = qaDir ? path.resolve(qaDir) : path.resolve(baseDir, 'qa');
+    mkdirSync(effectiveQaDir, { recursive: true });
+    // ADR-047: 4-way concurrent render + per-slide compare_sheet + 4-slides/sheet qa_overview_sheet_NN.png
+    const pdfPages = new Array(capsules.length);
+    compareSheets = new Array(capsules.length);
+    let rCur = 0;
+    const renderWorker = async () => {
+      while (rCur < capsules.length) {
+        const i = rCur++;
+        const cap = capsules[i];
+        const rendered = await renderSingleCapsuleMicroPptx(cap, {
+          slideWorkDir: capsuleDirs[i], palette: mergedConfig.palette || {}, theme: mergedConfig.theme || {},
+          fonts: mergedConfig.fonts || null, brandLabel: mergedConfig.brandLabel || '',
+          widthPx: mergedConfig.canvas?.widthPx ?? 1280, heightPx: mergedConfig.canvas?.heightPx ?? 720,
+          masterPptxBytes, masterTemplate: mergedConfig.masterTemplate || null,
+        });
+        if (rendered.cached) cacheHits++;
+        const refPngPath = resolveRefPngForPage({ refDir: effectiveRefDir, pageId: cap.pageId, slideIndex: i + 1 });
+        pdfPages[i] = { renderedPng: rendered.pngPath, refPng: refPngPath || undefined };
+        const sheet = buildCompareSheetPng({ refPngPath, renderedPngPath: rendered.pngPath, outPath: path.join(effectiveQaDir, `compare_sheet_${cap.pageId}.png`) });
+        compareSheets[i] = { pageId: cap.pageId, slideIndex: i + 1, path: sheet.outPath, renderedPngPath: rendered.pngPath, refPngPath, cached: rendered.cached, tier: rendered.tier, sha256: sha256Hex(sheet.bytes) };
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(4, capsules.length) }, () => renderWorker()));
+    qaOverviewSheets = buildQaOverviewSheets({ compareSheets, outDir: effectiveQaDir });
+    mkdirSync(path.dirname(path.resolve(effectivePdfOut)), { recursive: true });
+    buildComparePdf(pdfPages, effectivePdfOut);
+    pdfPath = path.resolve(effectivePdfOut);
+    renderSha256 = sha256Hex(compareSheets.map((s) => `${s.pageId}:${s.sha256}`).join('|'));
+  } else {
+    renderSha256 = sha256Hex(
+      `${sha256Hex(pptxBytes)}|${capsules.map((c) => `${c.pageId}:${sha256Hex(c.slideXml || '')}`).join('|')}`,
+    );
+  }
+
+  const hasAnyRefPng = compareSheets.some((s) => Boolean(s.refPngPath))
+    || capsules.some((cap, idx) => Boolean(resolveRefPngForPage({ refDir: effectiveRefDir, pageId: cap.pageId, slideIndex: idx + 1 })));
+  const evalTrigger = typeof evaluateBlindEvalTriggerFn === 'function'
+    ? evaluateBlindEvalTriggerFn
+    : ({ slideCount, isReplica, isPathALocalEdit }) => {
+        const trigger = Boolean(isReplica || (slideCount >= 6 && !isPathALocalEdit));
+        return { trigger, reason: trigger ? (isReplica ? '1:1 replica requires FIDELITY.md' : `${slideCount} slides (>=6) requires FIDELITY.md`) : 'exempt' };
+      };
+  const blindEval = evalTrigger({ slideCount: capsules.length, isReplica: hasAnyRefPng, isPathALocalEdit: false });
+
+  // Clean M3->M5 handoff mode: emits compare.pdf, compareSheets, and Render-SHA256.
+  // ADR-035: Surface hard upstream blockers (`healthFailures`, `crossSlideAudit` errors, `forbiddenTermLeaks`)
+  // as `ok: false` BEFORE spending M5 blind-audit tokens (while keeping generated `compareSheets` for inspection).
+  if (prepareAudit) {
+    const preAuditBlockers = [];
+    if (healthFailures.length > 0) preAuditBlockers.push(`${healthFailures.length} slide(s) failed H01/H02/H03 health checks`);
+    if (!crossSlideAudit.ok) {
+      const mc = crossSlideAudit.metricsConflicts?.length || 0;
+      const td = crossSlideAudit.tocDrift?.length || 0;
+      const parts = [
+        ...(mc > 0 ? [`${mc} metrics conflict(s)`] : []),
+        ...(td > 0 ? [`${td} TOC drift(s)`] : []),
+      ];
+      preAuditBlockers.push(`crossSlideAudit detected ${parts.join(' and ') || 'consistency error(s)'}`);
+    }
+    if (forbiddenTermLeaks.length > 0) preAuditBlockers.push(`${forbiddenTermLeaks.length} forbidden term leak(s)`);
+    return {
+      ok: preAuditBlockers.length === 0,
+      stage: preAuditBlockers.length === 0 ? 'audit-prepared' : 'audit-prepare-blocked',
+      ...(preAuditBlockers.length > 0 ? { preAuditBlockers } : {}),
+      schemaVersion: '2.3',
+      outPath: absOut,
+      slideCount: capsules.length,
+      pdfPath,
+      renderSha256,
+      cacheHits,
+      compareSheets,
+      qaOverviewSheets,
+      blindEval,
+      healthFailures,
+      crossSlideAudit,
+      forbiddenTermLeaks,
+      pendingGapsChecklist,
+      imagePlaceholdersGuide: allPlaceholdersGuide,
+    };
+  }
+
+  let fidelityAudit = null;
+  const requireFidelity = Boolean(fidelityPath || (strictFinal && blindEval.trigger));
+
+  if (requireFidelity) {
+    if (strictFinal && blindEval.trigger && blindAuditHostUnsupported && !fidelityPath) {
+      fidelityAudit = {
+        required: true,
+        status: 'host-unsupported-waiver',
+        waiverFlag: '--blind-audit-host-unsupported',
+        expectedRenderSha256: renderSha256,
+        passed: true,
+      };
+    } else {
+      const effectiveFidelityPath = fidelityPath ? path.resolve(fidelityPath) : path.join(baseDir, 'FIDELITY.md');
+      if (!existsSync(effectiveFidelityPath)) {
+        mkdirSync(historyDir, { recursive: true });
+        const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+        writeFileSync(
+          path.join(historyDir, `pack.${stamp}.failed.receipt.json`),
+          JSON.stringify({ stage: 'fidelity-gate', renderSha256, compareSheets, reason: 'missing-fidelity-md' }, null, 2),
+          'utf8',
+        );
+        return {
+          ok: false,
+          stage: 'fidelity-gate',
+          renderSha256,
+          compareSheets,
+          blindEval,
+          error: `Blind audit required (${blindEval.reason}). Supply --fidelity <work/FIDELITY.md> containing "Render-SHA256: ${renderSha256}" or explicit --blind-audit-host-unsupported.`,
+        };
+      }
+      if (typeof parseFidelityReportFn === 'function') {
+        const parsed = parseFidelityReportFn(readFileSync(effectiveFidelityPath, 'utf8'), {
+          expectedRenderSha256: renderSha256 || undefined,
+          requirePriorHistoryForRound2: true,
+          hasPriorFailedReceipt,
+        });
+        fidelityAudit = {
+          required: true,
+          status: parsed.passed ? 'passed' : 'failed',
+          fidelityPath: effectiveFidelityPath,
+          expectedRenderSha256: renderSha256,
+          ...parsed,
+        };
+        if (!parsed.passed) {
+          mkdirSync(historyDir, { recursive: true });
+          const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+          writeFileSync(
+            path.join(historyDir, `pack.${stamp}.failed.receipt.json`),
+            JSON.stringify({ stage: 'fidelity-gate', renderSha256, compareSheets, fidelityAudit }, null, 2),
+            'utf8',
+          );
+          return {
+            ok: false,
+            stage: 'fidelity-gate',
+            renderSha256,
+            compareSheets,
+            blindEval,
+            fidelityAudit,
+          };
+        }
+      }
+    }
+  }
+
+  mkdirSync(path.dirname(absOut), { recursive: true });
+  writeFileSync(absOut, pptxBytes);
+
+  const harvestedTemplates = [];
+  const fidelityAllowsHarvest = !fidelityAudit || fidelityAudit.passed !== false;
+  if (fidelityAllowsHarvest) {
+    const seenTpl = new Set();
+    for (const meta of rawCapsulesMeta) {
+      if (!meta.selectedTemplateId || !meta.healthOk || seenTpl.has(meta.selectedTemplateId)) continue;
+      if (meta.layoutPath && existsSync(meta.layoutPath)) {
+        try {
+          const layoutObj = JSON.parse(readFileSync(meta.layoutPath, 'utf8'));
+          const h = await harvestTemplateIr({ templateId: meta.selectedTemplateId, layoutObj, dbPath });
+          if (h.harvested) {
+            harvestedTemplates.push(h);
+            seenTpl.add(meta.selectedTemplateId);
+          }
+        } catch {
+          // ignore unparseable layout
+        }
+      }
+    }
+  }
+
+  const receipt = {
+    ok: true,
+    schemaVersion: '2.3',
+    packedAt: new Date().toISOString(),
+    outPath: absOut,
+    bytes: pptxBytes.byteLength,
+    sha256: sha256Hex(pptxBytes),
+    slideCount: capsules.length,
+    strictFinal,
+    pdfPath,
+    renderSha256,
+    cacheHits,
+    compareSheets,
+    blindEval,
+    ...(fidelityAudit ? { fidelityAudit } : {}),
+    ...(masterGraftReport ? { masterGraftReport } : {}),
+    crossSlideAudit,
+    ...(sanitizeReport ? { sanitizeReport } : {}),
+    forbiddenTermLeaks,
+    harvestedTemplates,
+    pendingGapsChecklist,
+    imagePlaceholdersGuide: allPlaceholdersGuide,
+  };
+  writeFileSync(`${absOut}.receipt.json`, JSON.stringify(receipt, null, 2), 'utf8');
+  return receipt;
+}

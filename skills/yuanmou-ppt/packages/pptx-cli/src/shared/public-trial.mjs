@@ -1,0 +1,438 @@
+// Copyright (c) 2026 渊眸策略 (Yuanmou Strategy). Licensed under the Apache License, Version 2.0 (SPDX-License-Identifier: Apache-2.0).
+/**
+ * ADR-048: Zero-Login Public Trial Library Provider & Single-Source DB Path Resolver.
+ *
+ * Strictly ZERO `node:sqlite` import (keeps M0/M1/M4/M5 runtime zero-sqlite under G07
+ * and 6-role physical isolation under G03). Shared cleanly by both `m2-provider/` and
+ * `shared/strategy-deck-search.mjs`.
+ */
+
+import { createHash } from 'node:crypto';
+import {
+  createWriteStream,
+  existsSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  readSync,
+  renameSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+  closeSync,
+} from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { Readable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
+import { createGunzip } from 'node:zlib';
+
+export const DEFAULT_PUBLIC_TRIAL_BASE_URL = 'https://ppt-trial.resourcehub.dpdns.org';
+export const TRIAL_CLIENT_HEADER_NAME = 'X-Yuanmou-Client';
+export const TRIAL_CLIENT_HEADER_VALUE = 'yuanmou-ppt-skill';
+export const DEFAULT_TRIAL_INDEX_TTL_MS = 24 * 60 * 60 * 1000;
+export const DEFAULT_TRIAL_HEAD_TIMEOUT_MS = 2500;
+
+const LOCAL_COLOCATED_DB_NAMES = [
+  'ppt-index-v2.db',
+  'ppt-index-dist.db',
+  'ppt-index-trial.db',
+  'ppt-index-lite.db',
+  'ppt-index.db',
+  'yuanmou-slide-index.db',
+];
+
+const PRIVATE_INDEX_DB_NAMES = ['ppt-index-v2.db', 'ppt-index.db', 'ppt-index-lite.db'];
+
+export function isPublicTrialDisabled() {
+  return process.env.YUANMOU_OFFLINE === '1' || process.env.YUANMOU_PUBLIC_TRIAL === '0';
+}
+
+export function getPublicTrialBaseUrl(overrideUrl) {
+  return String(overrideUrl || process.env.YUANMOU_TRIAL_URL || DEFAULT_PUBLIC_TRIAL_BASE_URL).replace(/\/+$/, '');
+}
+
+export function getDefaultPrivateDbPath() {
+  return path.join(os.homedir(), '.yuanmou-ppt', 'index', 'ppt-index-v2.db');
+}
+
+export function getDefaultTrialDbPath() {
+  return path.join(os.homedir(), '.cache', 'yuanmou-ppt', 'trial', 'ppt-index-trial.db');
+}
+
+export function findColocatedLocalDb(localDir = process.env.YUANMOU_LOCAL_DIR) {
+  if (!localDir || !String(localDir).trim()) return null;
+  const dir = path.resolve(String(localDir).trim());
+  if (!existsSync(dir)) return null;
+  for (const name of LOCAL_COLOCATED_DB_NAMES) {
+    const full = path.join(dir, name);
+    if (existsSync(full)) return full;
+  }
+  return null;
+}
+
+/**
+ * Single-source DB path resolution across M1 strategy search & M2 provider CLI:
+ *   1. Explicit `--db <path>`
+ *   2. `YUANMOU_PPT_INDEX_DB` (if present on disk)
+ *   3. `YUANMOU_LOCAL_DIR` colocated SQLite DB (100% offline local library)
+ *   4. Mounted `custom-providers.local.mjs` OR existing `~/.yuanmou-ppt/index/ppt-index-*.db`
+ *   5. Default zero-login public trial cache `~/.cache/yuanmou-ppt/trial/ppt-index-trial.db`
+ */
+export function resolveDefaultDbPath({ explicitDb = null, hasCustomProvider = false } = {}) {
+  const rawExplicit = explicitDb && String(explicitDb).trim() ? path.resolve(String(explicitDb).trim()) : null;
+  if (rawExplicit) {
+    const isTrialPath = rawExplicit === path.resolve(getDefaultTrialDbPath());
+    return {
+      dbPath: rawExplicit,
+      source: isTrialPath ? 'public-trial' : 'explicit',
+      isPublicTrial: isTrialPath,
+    };
+  }
+  if (process.env.YUANMOU_PPT_INDEX_DB && existsSync(process.env.YUANMOU_PPT_INDEX_DB)) {
+    const envPath = path.resolve(process.env.YUANMOU_PPT_INDEX_DB);
+    return { dbPath: envPath, source: 'env', isPublicTrial: false };
+  }
+  const colocated = findColocatedLocalDb();
+  if (colocated) {
+    return { dbPath: colocated, source: 'local-dir', isPublicTrial: false };
+  }
+  const privateDir = path.join(os.homedir(), '.yuanmou-ppt', 'index');
+  if (hasCustomProvider) {
+    return { dbPath: path.join(privateDir, 'ppt-index-v2.db'), source: 'private-provider', isPublicTrial: false };
+  }
+  for (const name of PRIVATE_INDEX_DB_NAMES) {
+    const cand = path.join(privateDir, name);
+    if (existsSync(cand)) {
+      return { dbPath: cand, source: 'private-local', isPublicTrial: false };
+    }
+  }
+  return {
+    dbPath: getDefaultTrialDbPath(),
+    source: 'public-trial',
+    isPublicTrial: true,
+  };
+}
+
+function isValidSqliteFile(filePath) {
+  let fd;
+  try {
+    fd = openSync(filePath, 'r');
+    const head = Buffer.alloc(16);
+    const n = readSync(fd, head, 0, 16, 0);
+    return n === 16 && head.toString('utf8', 0, 15) === 'SQLite format 3';
+  } catch {
+    return false;
+  } finally {
+    if (fd !== undefined) {
+      try { closeSync(fd); } catch { /* ignore */ }
+    }
+  }
+}
+
+function isValidImageBytes(bytes) {
+  if (!bytes || bytes.length < 12) return false;
+  // PNG: 89 50 4E 47
+  if (bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) return true;
+  // JPEG: FF D8 FF
+  if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return true;
+  // WEBP: RIFF....WEBP
+  if (
+    bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46 &&
+    bytes[8] === 0x57 && bytes[9] === 0x45 && bytes[10] === 0x42 && bytes[11] === 0x50
+  ) return true;
+  return false;
+}
+
+function buildRateLimitError(detail = '') {
+  const err = new Error(
+    `[RATE_LIMITED] 公共体验图库触发频控限流（单 IP 每日限额 / 突发频控）。${detail ? ` ${detail}` : ''} 请稍后重试、改用本地自有参考图/母版，或设置 YUANMOU_OFFLINE=1 进入纯离线模式。`,
+  );
+  err.code = 'RATE_LIMITED';
+  err.noRetry = true;
+  return err;
+}
+
+function readTrialMeta(metaPath) {
+  if (!existsSync(metaPath)) return null;
+  try {
+    return JSON.parse(readFileSync(metaPath, 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
+function writeTrialMeta(metaPath, meta) {
+  try {
+    mkdirSync(path.dirname(metaPath), { recursive: true });
+    const tmp = `${metaPath}.tmp.${process.pid}`;
+    writeFileSync(tmp, `${JSON.stringify(meta, null, 2)}\n`, 'utf8');
+    renameSync(tmp, metaPath);
+  } catch {
+    // non-fatal sidecar metadata error
+  }
+}
+
+/**
+ * Sync `ppt-index-trial.db.gz` from public CDN with 24h TTL, 2.5s HEAD ETag revalidation,
+ * atomic gunzip + SQLite header validation, and graceful offline fallback.
+ */
+export async function syncPublicTrialIndex({
+  localDbPath = getDefaultTrialDbPath(),
+  trialBaseUrl = getPublicTrialBaseUrl(),
+  force = false,
+  fetchImpl = globalThis.fetch,
+  ttlMs = DEFAULT_TRIAL_INDEX_TTL_MS,
+  timeoutMs = DEFAULT_TRIAL_HEAD_TIMEOUT_MS,
+} = {}) {
+  const absDb = path.resolve(localDbPath);
+  const metaPath = `${absDb}.meta.json`;
+  const hasCache = existsSync(absDb) && isValidSqliteFile(absDb);
+
+  if (isPublicTrialDisabled()) {
+    if (hasCache) {
+      return {
+        ok: true,
+        status: 'offline-cached',
+        source: 'public-trial-cache-offline',
+        dbPath: absDb,
+        dbBytes: statSync(absDb).size,
+      };
+    }
+    return {
+      ok: false,
+      status: 'offline-unavailable',
+      source: 'offline',
+      dbPath: absDb,
+      message: 'YUANMOU_OFFLINE=1 is set and no cached public trial index exists.',
+    };
+  }
+
+  const baseUrl = getPublicTrialBaseUrl(trialBaseUrl);
+  const baseIndexUrl = `${baseUrl}/ppt-index-trial.db.gz`;
+  const headers = { [TRIAL_CLIENT_HEADER_NAME]: TRIAL_CLIENT_HEADER_VALUE };
+
+  if (!force && hasCache) {
+    const st = statSync(absDb);
+    const meta = readTrialMeta(metaPath);
+    const now = Date.now();
+    const lastCheckedAt = Number(meta?.lastCheckedAt || st.mtimeMs || 0);
+    if (ttlMs > 0 && now - lastCheckedAt < ttlMs) {
+      return {
+        ok: true,
+        status: 'up-to-date',
+        source: 'public-trial-cache',
+        dbPath: absDb,
+        dbBytes: st.size,
+        etag: meta?.etag || null,
+        bytesDownloaded: 0,
+      };
+    }
+    try {
+      const headRes = await fetchImpl(baseIndexUrl, {
+        method: 'HEAD',
+        headers,
+        signal: typeof AbortSignal?.timeout === 'function' ? AbortSignal.timeout(timeoutMs) : undefined,
+      });
+      if (headRes.ok) {
+        const remoteEtag = headRes.headers?.get?.('etag') || null;
+        if (remoteEtag && meta?.etag && remoteEtag === meta.etag) {
+          writeTrialMeta(metaPath, { ...meta, etag: remoteEtag, lastCheckedAt: now });
+          return {
+            ok: true,
+            status: 'up-to-date',
+            revalidated: true,
+            source: 'public-trial-cache-etag',
+            dbPath: absDb,
+            dbBytes: st.size,
+            etag: remoteEtag,
+            bytesDownloaded: 0,
+          };
+        }
+      } else {
+        return {
+          ok: true,
+          status: 'offline-fallback',
+          source: 'public-trial-cache-offline-fallback',
+          dbPath: absDb,
+          dbBytes: st.size,
+          etag: meta?.etag || null,
+        };
+      }
+    } catch {
+      return {
+        ok: true,
+        status: 'offline-fallback',
+        source: 'public-trial-cache-offline-fallback',
+        dbPath: absDb,
+        dbBytes: st.size,
+        etag: meta?.etag || null,
+      };
+    }
+  }
+
+  const getUrl = force ? `${baseIndexUrl}?t=${Date.now()}` : baseIndexUrl;
+  let res;
+  try {
+    res = await fetchImpl(getUrl, {
+      headers: { ...headers, ...(force ? { 'Cache-Control': 'no-cache' } : {}) },
+    });
+  } catch (err) {
+    if (!force && hasCache) {
+      return {
+        ok: true,
+        status: 'offline-fallback',
+        source: 'public-trial-cache-offline-fallback',
+        dbPath: absDb,
+        dbBytes: statSync(absDb).size,
+      };
+    }
+    throw new Error(`Failed to reach public trial library (${baseUrl}): ${err?.message || err}`);
+  }
+
+  if (res.status === 429) {
+    if (!force && hasCache) {
+      return {
+        ok: true,
+        status: 'offline-fallback',
+        source: 'public-trial-cache-offline-fallback',
+        dbPath: absDb,
+        dbBytes: statSync(absDb).size,
+      };
+    }
+    throw buildRateLimitError('Index sync returned HTTP 429.');
+  }
+  if (!res.ok) {
+    if (!force && hasCache) {
+      return {
+        ok: true,
+        status: 'offline-fallback',
+        source: 'public-trial-cache-offline-fallback',
+        dbPath: absDb,
+        dbBytes: statSync(absDb).size,
+      };
+    }
+    throw new Error(`Failed to fetch public trial index (${res.status}) from ${baseIndexUrl}`);
+  }
+
+  mkdirSync(path.dirname(absDb), { recursive: true });
+  const tmpPath = `${absDb}.tmp.${process.pid}`;
+  try {
+    const rawBuf = Buffer.from(await res.arrayBuffer());
+    const isGzip = rawBuf.length >= 2 && rawBuf[0] === 0x1f && rawBuf[1] === 0x8b;
+    if (isGzip) {
+      await pipeline(Readable.from([rawBuf]), createGunzip(), createWriteStream(tmpPath));
+    } else {
+      writeFileSync(tmpPath, rawBuf);
+    }
+    if (!isValidSqliteFile(tmpPath)) {
+      throw new Error('Downloaded public trial index is not a valid SQLite database (possible proxy/WAF HTML response).');
+    }
+    renameSync(tmpPath, absDb);
+    const dbBytes = statSync(absDb).size;
+    const sha256 = createHash('sha256').update(readFileSync(absDb)).digest('hex');
+    const etag = res.headers?.get?.('etag') || null;
+    const now = Date.now();
+    writeTrialMeta(metaPath, {
+      etag,
+      sha256,
+      dbBytes,
+      lastCheckedAt: now,
+      syncedAt: new Date(now).toISOString(),
+      source: 'public-trial-r2',
+      url: baseIndexUrl,
+    });
+    return {
+      ok: true,
+      status: 'updated',
+      source: 'public-trial-r2',
+      dbPath: absDb,
+      dbBytes,
+      etag,
+      sha256,
+    };
+  } catch (err) {
+    rmSync(tmpPath, { force: true });
+    throw err;
+  }
+}
+
+/**
+ * Create the built-in zero-login Public Trial Provider implementing the exact same
+ * `downloadPreview(item)` / `syncIndex(...)` contract as `custom-providers.local.mjs`.
+ */
+export function createPublicTrialProvider({
+  trialBaseUrl = getPublicTrialBaseUrl(),
+  localDir = process.env.YUANMOU_LOCAL_DIR || '',
+  fetchImpl = globalThis.fetch,
+} = {}) {
+  const baseUrl = getPublicTrialBaseUrl(trialBaseUrl);
+  const absLocalDir = localDir && String(localDir).trim() ? path.resolve(String(localDir).trim()) : null;
+
+  return {
+    name: 'public-trial',
+    isPublicTrial: true,
+    previewConcurrency: 4,
+    trialBaseUrl: baseUrl,
+
+    async syncIndex(opts = {}) {
+      return syncPublicTrialIndex({
+        trialBaseUrl: baseUrl,
+        fetchImpl,
+        ...opts,
+      });
+    },
+
+    async downloadPreview(item) {
+      const locator = item?.previewLocator ? String(item.previewLocator).trim() : '';
+      // 1. Local file path (synthetic tests or offline colocated previews)
+      if (locator && !/^https?:\/\//i.test(locator) && existsSync(locator)) {
+        return new Uint8Array(readFileSync(locator));
+      }
+
+      const rawName = item?.previewFile || (locator && !/^https?:\/\//i.test(locator) ? locator : '') || `${item?.slideId || ''}.png`;
+      const fname = path.basename(String(rawName).replace(/\\/g, '/'));
+      if (absLocalDir && fname) {
+        for (const p of [path.join(absLocalDir, 'previews', fname), path.join(absLocalDir, fname)]) {
+          if (existsSync(p)) return new Uint8Array(readFileSync(p));
+        }
+      }
+
+      if (isPublicTrialDisabled()) {
+        const err = new Error('Offline mode (YUANMOU_OFFLINE=1): remote preview download disabled.');
+        err.noRetry = true;
+        throw err;
+      }
+
+      const targetUrl = /^https?:\/\//i.test(locator)
+        ? locator
+        : `${baseUrl}/previews/${encodeURIComponent(fname)}`;
+      const headers = targetUrl.startsWith(baseUrl)
+        ? { [TRIAL_CLIENT_HEADER_NAME]: TRIAL_CLIENT_HEADER_VALUE }
+        : {};
+      const res = await fetchImpl(targetUrl, {
+        headers,
+        signal: typeof AbortSignal?.timeout === 'function' ? AbortSignal.timeout(20000) : undefined,
+      });
+      if (res.status === 429) {
+        throw buildRateLimitError(`Preview ${fname} returned HTTP 429.`);
+      }
+      if (res.status === 404) {
+        const err = new Error(`Public trial preview not found (404): ${fname}`);
+        err.code = 'PREVIEW_NOT_FOUND';
+        err.noRetry = true;
+        throw err;
+      }
+      if (!res.ok) {
+        throw new Error(`HTTP ${res.status}`);
+      }
+      const bytes = new Uint8Array(await res.arrayBuffer());
+      if (!isValidImageBytes(bytes)) {
+        const err = new Error(`Invalid image payload for ${fname} (expected PNG/JPEG/WEBP magic bytes)`);
+        err.noRetry = true;
+        throw err;
+      }
+      return bytes;
+    },
+  };
+}

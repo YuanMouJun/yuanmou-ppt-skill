@@ -9,7 +9,12 @@
 [![Skills](https://img.shields.io/badge/skills.sh-Compatible-161514?style=flat-square)](#装上就能用)
 [![Security: A — Skills Directory](https://www.skillsdirectory.com/api/skills/yuanmoujun-yuanmou-ppt/badge)](https://www.skillsdirectory.com/skills/yuanmoujun-yuanmou-ppt)
 
-**专为整合营销战役（IMC）、品牌策略、新品发布与 Agency 比稿提案打造的原生可编辑 `.pptx` 生成器、截图/PDF 1:1 矢量编译引擎与 `中↔英` 跨语言重构系统。**
+**v1.0.0 — 专为整合营销战役（IMC）、品牌策略、新品发布、活动策划与商业提案打造的 4A 六岗原生可编辑 `.pptx` 引擎、截图/矢量 PDF 1:1 编译系统与既有 `.pptx` 冻结挂载精修工具。**
+
+- **100% 纯 Node.js `>= 22.5` 原生 ESM · 0 第三方 npm 依赖 · 0 Python · `@yuanmou/pptx-core` 100% 浏览器同构**
+- **阿康总控 + 4A 六岗物理隔离与双层真懒加载（`M0–M5`）**：素材盘点（`M0`）→ 纯文本章骨架借壳与口径审计（`M1`）→ 同源三套壳与同系搭档选版（`M2`）→ 3A 密码学几何锁骨（`M3`）→ 3B 干净上下文商业文案精排（`M4`）→ 每轮全新冷启动 + 4 页/张高清总览拼板独立盲审（`M5`）。
+- **零登录免配置公共商业版式体验库（`13,400+` 经 v3.0 视觉重审去劣版式，0 源文件 / 0 隐私泄露）**：内置 `1,004` 套匿名结构案簇与 `183` 套同源视觉套壳（设 `YUANMOU_OFFLINE=1` 可 100% 纯离线运行）。
+- **自研纯 JS 矢量 PDF 提取（`pdftocairo -svg`）、6 类商业矢量宏、客户 VI 母版嫁接与既有 `.pptx` 零文件冻结挂载原位精修**。
 
 ```bash
 npx skills add YuanMouJun/yuanmou-ppt-skill

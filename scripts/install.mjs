@@ -7,31 +7,37 @@ import os from "node:os";
 import path from "node:path";
 import { parseArgs } from "node:util";
 import { fileURLToPath } from "node:url";
-import { KIT_VERSION, discoverRenderToolchain } from "../packages/pptx-kit/index.mjs";
+import { checkEnvironment as probeV2Env } from "../packages/pptx-cli/src/render/pipeline.mjs";
+import { syncSkillPackages } from "./sync_skill_packages.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "..");
+
+async function getKitVersion() {
+  const pkg = JSON.parse(await fs.readFile(path.join(REPO_ROOT, "package.json"), "utf8"));
+  return pkg.version;
+}
 
 function checkEnvironment() {
   const [major, minor] = process.versions.node.split(".").map(Number);
   if (major < 22 || (major === 22 && minor < 5)) {
     throw new Error(`Node.js >= 22.5 is required (current: v${process.versions.node}).`);
   }
-  const tc = discoverRenderToolchain();
+  const env = probeV2Env();
   const missing = [];
-  if (!tc.soffice) missing.push("LibreOffice (soffice)");
-  if (!tc.pdftoppm && !tc.hasPypdfium2) missing.push("Poppler (pdftoppm) 或 pypdfium2");
+  if (!env.tools.soffice) missing.push("LibreOffice (soffice)");
+  if (!env.tools.pdftoppm) missing.push("Poppler (pdftoppm)");
   if (missing.length > 0) {
     console.warn(
-      `[INFO] 未检测到可选真机渲染依赖：${missing.join("、")}。\n` +
-        `Skill 仍可正常安装并在离线代码门禁模式（6 组 15 项检查）及纯 Markdown 策划模式下运行；\n` +
-        `如需开启真机渲染与高清视觉对照验收，建议补充安装：\n` +
+      `[INFO] 未检测到可选 Tier-1 真机渲染依赖：${missing.join("、")}。\n` +
+        `Skill 仍可正常安装并自动使用 Tier-2 纯同构 SVG 近似预览 + 11 道代码硬门禁运行；\n` +
+        `如需开启 Tier-1 高保真渲染与 PDF 对照验收，建议安装：\n` +
         `  • macOS:   brew install --cask libreoffice && brew install poppler\n` +
         `  • Ubuntu:  sudo apt update && sudo apt install -y libreoffice poppler-utils\n` +
-        `  • Windows: winget install TheDocumentFoundation.LibreOffice (并将 poppler 加入 PATH 或 pip install pypdfium2 pillow)`
+        `  • Windows: winget install TheDocumentFoundation.LibreOffice`
     );
   }
-  return { toolchain: tc, missingRenderDeps: missing, mode: tc.canRenderSlides ? "full-visual" : "code-gates-only" };
+  return { toolchain: env.tools, missingRenderDeps: missing, mode: env.renderTier };
 }
 
 const AGENT_TARGETS = {
@@ -84,8 +90,8 @@ async function installToTarget(name, destDir, mode = "symlink") {
       name: "yuanmou-ppt",
       displayName: "渊眸 PPT 全能生成与复刻",
       description:
-        "一句话从零策划生成整套商业 PPT / 13,000+ 免登录商业版式库同构选版 / 图片、截图与 PDF 1:1 复刻（含水墨笔刷与无孔洞蒙版） / 既有 PPTX 母本无损改版（6 组 15 项门禁）。",
-      version: KIT_VERSION,
+        "v1.0.0 四岗物理分家与双层真懒加载商业 PPT 编译器（100% 浏览器同构内核、零 Python、零 npm 依赖、客户 VI 母版嫁接、商业矢量宏、真 .xlsx 图表、冻结挂载精修）。",
+      version: await getKitVersion(),
       author: "渊眸策略 (Yuanmou Strategy)",
       suggestedPrompts: [
         "帮我策划并生成一份 10 页的品牌 Q3 营销增长方案 PPT，先出大纲和选版看板",
@@ -100,6 +106,7 @@ async function installToTarget(name, destDir, mode = "symlink") {
 }
 
 async function main() {
+  await syncSkillPackages();
   const { values } = parseArgs({
     options: {
       target: { type: "string", default: "all" },

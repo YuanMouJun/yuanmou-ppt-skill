@@ -9,7 +9,12 @@
 [![Skills](https://img.shields.io/badge/skills.sh-Compatible-161514?style=flat-square)](#quick-install)
 [![Security: A — Skills Directory](https://www.skillsdirectory.com/api/skills/yuanmoujun-yuanmou-ppt/badge)](https://www.skillsdirectory.com/skills/yuanmoujun-yuanmou-ppt)
 
-**Agency-grade editable `.pptx` generator, 1:1 screenshot/PDF layout compiler & cross-lingual `ZH↔EN` deck engine built for Marketing Campaigns, Brand Strategy, Product Launches, and Pitch Decks.**
+**v1.0.0 — 4A Agency 6-Role Editable `.pptx` Engine, 1:1 Screenshot/PDF Layout Compiler & Frozen `.pptx` Surgical Editor built for Marketing Campaigns, Brand Strategy, Product Launches, and Business Pitch Decks.**
+
+- **100% Pure Node.js `>= 22.5` ESM · 0 npm Dependencies · 0 Python · Browser-Isomorphic `@yuanmou/pptx-core`**
+- **Mother AE + 6 Physically-Isolated Roles (`M0–M5`)**: Asset Intake (`M0`) → Pure-Text Strategy & Chapter Borrowing (`M1`) → Visual Shell Trio & Cohesive Companion Selection (`M2`) → Stage 3A Cryptographic Layout Lock (`M3`) → Stage 3B Clean-Context Copy Polish (`M4`) → Cold-Start Visual QA with 4-Slides/Sheet Contact Sheets (`M5`).
+- **Zero-Login Curated Public Trial Library (`13,400+` Visually-Audited Slides, 0 Source Files)**: Includes `1,004` anonymous deck clusters & `183` cohesive visual shells out of the box (offline-ready via `YUANMOU_OFFLINE=1`).
+- **Pure-JS Vector PDF Extractor, 6 Commercial Vector Macros, Client VI Master Grafting & Zero-File Frozen `.pptx` Mount**.
 
 ```bash
 npx skills add YuanMouJun/yuanmou-ppt-skill

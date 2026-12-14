@@ -1,0 +1,426 @@
+/**
+ * Declarative per-subcommand `--help` specifications for `yuanmou-deck` and `yuanmou-provider`.
+ * Kept in `shared/` so `cli/deck.mjs` stays <150 lines with zero heavy static imports,
+ * and every `<cli> <subcommand> --help` / `-h` exits 0 with zero filesystem writes.
+ */
+
+export const DECK_CLI_HELP = Object.freeze({
+  'check-env': {
+    summary: 'Inspect Tier-1 LibreOffice/Poppler/Fontconfig render capabilities (defer to M3 pre-render).',
+    usage: 'deck_cli.mjs check-env',
+    flags: [],
+    example: 'node scripts/deck_cli.mjs check-env',
+  },
+  'collect-assets': {
+    summary: '[M0 Intern] Collect & deduplicate images from folders/.docx/.pptx, emitting YuanMouPPT/assets_summary.md + optional .pptx outlines & 4x4 contact sheets.',
+    usage: 'deck_cli.mjs collect-assets --dir <path> [--docx <file.docx>] [--pptx <file.pptx>] [--extract-outline] [--contact-sheet] [--out YuanMouPPT/asset_manifest.json]',
+    flags: [
+      '--dir, --in <path>   Input directory or .docx/.pptx file (repeatable or comma-separated)',
+      '--docx <file.docx>   Extract word/media/ with heading & reading-order context (repeatable)',
+      '--pptx <file.pptx>   Extract ppt/media/ with source slide numbers (repeatable)',
+      '--extract-outline    Also emit YuanMouPPT/prev_deck_outline.json (slide titles, media & external video link warnings)',
+      '--contact-sheet      Generate 4x4 labeled PNG contact sheets (YuanMouPPT/asset_contact_sheet_N.png) for 1-glance dirty-image screening',
+      '--out <path>         Output manifest path (default: YuanMouPPT/asset_manifest.json; auto-writes sibling assets_summary.md)',
+    ],
+    example: 'node scripts/deck_cli.mjs collect-assets --dir inputs/photos --pptx old.pptx --extract-outline --contact-sheet --out YuanMouPPT/asset_manifest.json',
+  },
+  'screen-assets': {
+    summary: '[M0 Intern] Atomically mark screened assets as usable=false (--drop) or usable=true (--keep) and regenerate assets_summary.md (zero inline scripts).',
+    usage: 'deck_cli.mjs screen-assets --manifest <YuanMouPPT/asset_manifest.json> [--drop id1,img.jpg] [--keep id2] [--reason <text>] [--note <text>]',
+    flags: [
+      '--manifest, --in <path>  Path to asset_manifest.json (default: YuanMouPPT/asset_manifest.json)',
+      '--drop <ids/names>       Comma-separated asset IDs or filenames to mark usable=false',
+      '--keep <ids/names>       Comma-separated asset IDs or filenames to restore usable=true',
+      '--reason <text>          Optional dropReason tag for dropped assets',
+      '--note <text>            Optional sceneNote tag for kept assets',
+    ],
+    example: 'node scripts/deck_cli.mjs screen-assets --manifest YuanMouPPT/asset_manifest.json --drop asset_03,watermark.jpg --reason text_overlay',
+  },
+  'search-ref-decks': {
+    summary: '[M1 Strategy] Pure-text read-only search across complete historical decks with same-scenario boosting (zero images).',
+    usage: 'deck_cli.mjs search-ref-decks --db <ppt-index-v2.db> --query "<keywords>" [--scenario <event|pitch|seeding|corporate|editorial|data|product|training>] [--topic <topic>] [--limit 8]',
+    flags: [
+      '--db <sqlite>        Path to SQLite slide/deck index database (required)',
+      '--query, --keywords  Search keywords matching deck title, topic, page titles & logic (required)',
+      '--scenario <name>    Optional scenario hint for same-category deck prioritization',
+      '--topic <text>       Optional business_topic filter',
+      '--min-pages <n>      Minimum slide count per deck (default: 4)',
+      '--limit <n>          Max reference decks returned (default: 8)',
+    ],
+    example: 'node scripts/deck_cli.mjs search-ref-decks --db ~/.yuanmou-ppt/index/ppt-index-v2.db --scenario event --query "新春 年会 联欢 破冰" --limit 8',
+  },
+  'ref-deck-outline': {
+    summary: '[M1 Strategy] Print compact pure-text page-by-page strategy outline & title chain of a reference deck (zero images).',
+    usage: 'deck_cli.mjs ref-deck-outline [--db <ppt-index-v2.db>] --deck <full_sha256_or_prefix> [--full]',
+    flags: [
+      '--db <sqlite>        Path to SQLite index (auto-resolves ~/.yuanmou-ppt/index/ppt-index-v2.db)',
+      '--deck <hash>        Full 64-char deck hash or >=8-char prefix (required)',
+      '--full               Emit full verbose per-page JSON instead of compact outlineLines',
+    ],
+    example: 'node scripts/deck_cli.mjs ref-deck-outline --deck 4ad3a7279edc',
+  },
+  'fetch-ref-source': {
+    summary: '[M1 Strategy] On-demand pure-text deep extraction of a reference .pptx/.pdf deck into YuanMouPPT/refs_source/<hash>_text.md (zero images).',
+    usage: 'deck_cli.mjs fetch-ref-source --deck <hash> [--db <sqlite>] [--file <local.pptx|pdf>] [--out YuanMouPPT/refs_source] [--max-pages 40]',
+    flags: [
+      '--deck <hash>        Reference deck hash or prefix from search-ref-decks',
+      '--file <path>        Optional local .pptx or .pdf file to extract pure text from directly',
+      '--out <dir>          Output directory for source & *_text.md (default: YuanMouPPT/refs_source)',
+      '--max-pages <n>      Max pages to extract text from (default: 40)',
+    ],
+    example: 'node scripts/deck_cli.mjs fetch-ref-source --deck 6def627bec53 --out YuanMouPPT/refs_source',
+  },
+  'validate-plan': {
+    summary: '[M1 Strategy] Validate YuanMouPPT/pages.json (>=3 ref decks + chapter-level structurePlan on full decks >=6 pages), auto-emitting YuanMouPPT/outline.md.',
+    usage: 'deck_cli.mjs validate-plan --plan <YuanMouPPT/pages.json> [--min-ref-decks 3] [--offline]',
+    flags: [
+      '--plan <path>        Path to pages.json (default: YuanMouPPT/pages.json; auto-writes sibling outline.md with chapter skeleton)',
+      '--min-ref-decks <n>  Minimum distinct borrowedDecks required for full decks >=6 pages (default: 3)',
+      '--offline            Explicitly exempt offline/no-DB plans from >=3 reference deck & structurePlan gates',
+    ],
+    example: 'node scripts/deck_cli.mjs validate-plan --plan YuanMouPPT/pages.json',
+  },
+  'audit-gaps': {
+    summary: '[M1 Strategy] Cross-audit missing data, missing images vs usable asset_manifest.json (refreshing assets_summary.md), TOC & metrics ledger.',
+    usage: 'deck_cli.mjs audit-gaps --plan <YuanMouPPT/pages.json> [--assets YuanMouPPT/asset_manifest.json] [--out YuanMouPPT/gaps_report.json] [--md-out YuanMouPPT/gaps_feedback.md]',
+    flags: [
+      '--plan <path>        Path to pages.json (default: YuanMouPPT/pages.json)',
+      '--assets <path>      Path to asset_manifest.json (default: YuanMouPPT/asset_manifest.json)',
+      '--out <path>         JSON report path (default: YuanMouPPT/gaps_report.json)',
+      '--md-out <path>      Optional human-readable Markdown gap feedback checklist',
+    ],
+    example: 'node scripts/deck_cli.mjs audit-gaps --plan YuanMouPPT/pages.json --assets YuanMouPPT/asset_manifest.json --out YuanMouPPT/gaps_report.json --md-out YuanMouPPT/gaps_feedback.md',
+  },
+  'plan-workers': {
+    summary: '[M3 Designer] Split pages.json + deck_blueprint.json into physically separated 3A skeleton_brief.json & 3B content_brief.json.',
+    usage: 'deck_cli.mjs plan-workers --plan <YuanMouPPT/pages.json> [--blueprint YuanMouPPT/deck_blueprint.json] [--assets YuanMouPPT/asset_manifest.json] [--deck YuanMouPPT/deck.json] [--concurrency 4]',
+    flags: [
+      '--plan <path>        Path to pages.json (default: YuanMouPPT/pages.json)',
+      '--blueprint <path>   Path to deck_blueprint.json',
+      '--assets <path>      Path to asset_manifest.json',
+      '--deck, --contract   Path to deck.json',
+      '--out <path>         Output worker plan JSON (default: YuanMouPPT/worker_plan.json)',
+      '--concurrency <n>    Max parallel M3 workers (default: 4)',
+    ],
+    example: 'node scripts/deck_cli.mjs plan-workers --plan YuanMouPPT/pages.json --blueprint YuanMouPPT/deck_blueprint.json --deck YuanMouPPT/deck.json',
+  },
+  'lock-layout': {
+    summary: '[M3 Designer · Stage 3A] Verify pure skeleton layout.json (zero business copy), compute slot char budgets, write cryptographic layout.lock.json & cache IR.',
+    usage: 'deck_cli.mjs lock-layout --deck <YuanMouPPT/deck.json> --layout <YuanMouPPT/slides/p01/layout.json> [--page p01] [--compare --ref YuanMouPPT/refs/p01.png]',
+    flags: [
+      '--deck, --contract   Path to deck.json (default: YuanMouPPT/deck.json)',
+      '--layout <path>      Path to pure skeleton layout.json (required)',
+      '--out <path>         Custom layout.lock.json output path (default: sibling layout.lock.json)',
+      '--page <pageId>      Target pageId',
+      '--compare, --render  Render neutral skeleton preview side-by-side against --ref PNG',
+      '--ref <png>          Reference template PNG for skeleton comparison',
+    ],
+    example: 'node scripts/deck_cli.mjs lock-layout --deck YuanMouPPT/deck.json --layout YuanMouPPT/slides/p01/layout.json --compare --ref YuanMouPPT/refs/p01.png',
+  },
+  'plan-copy-batches': {
+    summary: '[M4 Copy Director · Stage 3B] Chunk locked slides into lean 3-slide copy batches (strategy + deck palette + slot budgets, zero layout coordinates).',
+    usage: 'deck_cli.mjs plan-copy-batches --plan <YuanMouPPT/pages.json> [--worker-plan YuanMouPPT/worker_plan.json] [--batch-size 3] [--out YuanMouPPT/copy_batches]',
+    flags: [
+      '--plan <path>        Path to pages.json (default: YuanMouPPT/pages.json)',
+      '--worker-plan <path> Path to worker_plan.json (default: YuanMouPPT/worker_plan.json)',
+      '--batch-size <n>     Slides per lean copy batch, 2..6 (default: 3)',
+      '--out <dir>          Output directory for batch_XX.json files (default: YuanMouPPT/copy_batches)',
+    ],
+    example: 'node scripts/deck_cli.mjs plan-copy-batches --plan YuanMouPPT/pages.json --batch-size 3',
+  },
+  'validate-copy': {
+    summary: '[M4 Copy Director · Stage 3B] Validate all data.json against outer-box geometry lock, slot budgets & metricsLedger; emits human-readable YuanMouPPT/copy_deck.md.',
+    usage: 'deck_cli.mjs validate-copy --plan <YuanMouPPT/pages.json> [--slides-dir YuanMouPPT/slides] [--md-out YuanMouPPT/copy_deck.md] [--strict-budgets]',
+    flags: [
+      '--plan <path>        Path to pages.json (default: YuanMouPPT/pages.json)',
+      '--slides-dir <dir>   Slides root directory (default: YuanMouPPT/slides)',
+      '--md-out <path>      Human-readable copy review Markdown (default: YuanMouPPT/copy_deck.md)',
+      '--strict-budgets     Treat severe slot budget overflows as hard errors',
+    ],
+    example: 'node scripts/deck_cli.mjs validate-copy --plan YuanMouPPT/pages.json --md-out YuanMouPPT/copy_deck.md',
+  },
+  'build-slide': {
+    summary: '[M3 Designer] Verify layout.lock.json immutability, compile layout.json + data.json into capsule.json, and optionally render & compare.',
+    usage: 'deck_cli.mjs build-slide --deck <YuanMouPPT/deck.json> --layout <layout.json> [--data data.json] [--require-lock] [--page p01] [--compare] [--replica] [--ref ref.png]',
+    flags: [
+      '--deck, --contract   Path to deck.json (default: YuanMouPPT/deck.json)',
+      '--layout <path>      Path to slide layout.json (required)',
+      '--data <path>        Slide data.json (outer-box geometry/fills/fonts hard-locked; in-box typography unlocked per ADR-038)',
+      '--require-lock       Fail if layout.lock.json is missing or tampered',
+      '--unlock-layout      Explicitly bypass lock check when intentionally revising skeleton',
+      '--page <pageId>      Target pageId',
+      '--out <path>         Output capsule.json path',
+      '--compare            Render slide, create side-by-side compare PNG/PDF, and compute edge similarity',
+      '--replica            Strict 1:1 replica mode (disables autoFix geometry mutation)',
+      '--ref <png>          Explicit reference template PNG path',
+      '--ref-dir <dir>      Directory of reference PNGs (default: YuanMouPPT/refs)',
+      '--qa-dir <dir>       Output directory for compare PNGs (default: YuanMouPPT/qa)',
+      '--harvest            Optionally save verified layout IR into local cache',
+    ],
+    example: 'node scripts/deck_cli.mjs build-slide --deck YuanMouPPT/deck.json --layout YuanMouPPT/slides/p01/layout.json --data YuanMouPPT/slides/p01/data.json --page p01 --compare --ref YuanMouPPT/refs/p01.png',
+  },
+  pack: {
+    summary: '[M3/M5] Link slide capsules into final .pptx + compare.pdf + HD renderedPngPath; --prepare-audit before M5, then --strict-final --fidelity.',
+    usage: 'deck_cli.mjs pack --deck <YuanMouPPT/deck.json> --out <output/final.pptx> [--prepare-audit | --strict-final --fidelity YuanMouPPT/FIDELITY.md] [--pdf output/compare.pdf]',
+    flags: [
+      '--deck, --manifest   Path to deck.json (default: YuanMouPPT/deck.json)',
+      '--out <pptx>         Output .pptx path (default: output/final.pptx)',
+      '--prepare-audit      Build audit package + compare.pdf + renderedPngPath without emitting a failed receipt',
+      '--strict-final       Enforce M5 blind-audit FIDELITY.md + Render-SHA256 + cross-slide & sanitization gates',
+      '--fidelity <md>      Path to M5 FIDELITY.md report',
+      '--pdf <path>         Output compare PDF path',
+      '--ref-dir <dir>      Reference PNG directory for side-by-side compare PDF',
+      '--pages <path>       Optional pages.json for cross-slide TOC/ledger audit',
+      '--sanitize           Strip authoring metadata and scan forbidden terms',
+      '--drop-hidden        Drop hidden slides before final delivery',
+    ],
+    example: 'node scripts/deck_cli.mjs pack --deck YuanMouPPT/deck.json --out output/final.pptx --prepare-audit --pdf output/compare.pdf --ref-dir YuanMouPPT/refs',
+  },
+  'qa-audit': {
+    summary: '[M5 QA Director] Verify cold-start FIDELITY.md score/P0/Render-SHA256, upstream owner attribution & legacy source-deck leakage.',
+    usage: 'deck_cli.mjs qa-audit --fidelity <YuanMouPPT/FIDELITY.md> [--render-sha <64hex>] [--source-terms "BrandA,BrandB"] [--pptx output/final.pptx]',
+    flags: [
+      '--fidelity <md>      Path to FIDELITY.md (default: YuanMouPPT/FIDELITY.md)',
+      '--render-sha <hex>   Expected 64-char Render-SHA256 fingerprint',
+      '--source-terms <csv> Comma-separated legacy brand/source terms to verify zero leakage in --pptx',
+      '--pptx <path>        Optional compiled .pptx to scan for legacy source-deck term leakage',
+    ],
+    example: 'node scripts/deck_cli.mjs qa-audit --fidelity YuanMouPPT/FIDELITY.md --render-sha <64hex>',
+  },
+  'extract-pptx-layout': {
+    summary: '[M3 Designer · Stage 3A] Pure-JS 1:1 OOXML source extractor: converts a slide from local .pptx (or library --template-id) into blank-slot layout.json + extracted_media + extract_report.json.',
+    usage: 'deck_cli.mjs extract-pptx-layout (--pptx <file.pptx> --page <1based> | --template-id <slideId> [--db <sqlite>]) --out <YuanMouPPT/slides/p01/layout.json> [--deck YuanMouPPT/deck.json] [--recolor-accent]',
+    flags: [
+      '--pptx, --in <file>    Local source .pptx file',
+      '--template-id <id>     Library slide template ID (auto-resolves physical page & cached/local-provider .pptx)',
+      '--db <sqlite>          Optional SQLite index path for --template-id lookup',
+      '--page <n>             1-based physical slide index in --pptx (default: 1)',
+      '--out <layout.json>    Output blank-slot layout.json path',
+      '--deck <deck.json>     Optional deck.json for target canvas & palette',
+      '--page-id <id>         Target pageId (default: parent dir of --out)',
+      '--recolor-accent       Recolor ONLY chromatic accents (RGB chroma >= 0.16) to deck.json palette, preserving neutral black/gray/beige/white',
+    ],
+    example: 'node scripts/deck_cli.mjs extract-pptx-layout --template-id CP_abc123 --deck YuanMouPPT/deck.json --recolor-accent --out YuanMouPPT/slides/p07/layout.json',
+  },
+  'extract-pptx-layout': {
+    summary: '[M3 Designer] Pure-JS 1:1 source .pptx layout extractor (single slide or --from-worker-plan 4-way batch).',
+    usage: 'deck_cli.mjs extract-pptx-layout (--pptx <file.pptx> --page <N> | --template-id <id> | --from-worker-plan <worker_plan.json>) [--deck YuanMouPPT/deck.json] [--recolor-accent]',
+    flags: [
+      '--from-worker-plan <json>  Batch-extract all non-preseeded templates from worker_plan.json (4-way deduped concurrency)',
+      '--pptx, --in <file>        Local source .pptx file',
+      '--template-id <id>         Library slide ID (resolves cached or local source .pptx)',
+      '--page <n>                 1-based slide index when using --pptx',
+      '--deck <path>              Target deck.json for canvas size & accent palette',
+      '--recolor-accent           Neutral-preserving RGB Chroma (>=0.16) accent recolor',
+      '--concurrency <1..4>       Max parallel extractions in batch mode (default: 4)',
+    ],
+    example: 'node scripts/deck_cli.mjs extract-pptx-layout --from-worker-plan YuanMouPPT/worker_plan.json --deck YuanMouPPT/deck.json',
+  },
+  'pdf-extract-layout': {
+    summary: '[M3 Designer] Pure-JS vector PDF extractor (pdftocairo -svg + pdftotext + pdfimages -> layout.json / .pptx).',
+    usage: 'deck_cli.mjs pdf-extract-layout --in <file.pdf> --out <YuanMouPPT/pdf-vector> [--pages 1-5] [--compile-pptx]',
+    flags: [
+      '--in, --pdf <file>   Input PDF file (required)',
+      '--out <dir>          Output directory (default: YuanMouPPT/pdf-vector)',
+      '--pages <spec>       Optional page range/list (e.g. "1,3-5")',
+      '--compile-pptx       Also compile extracted layouts into editable .pptx',
+    ],
+    example: 'node scripts/deck_cli.mjs pdf-extract-layout --in ref.pdf --out YuanMouPPT/pdf-vector --pages 1-3',
+  },
+  mount: {
+    summary: '[M3 Surgery] Mount existing .pptx into frozen workspace extracting slides, XML, comments & hidden states.',
+    usage: 'deck_cli.mjs mount --in <source.pptx> --work <YuanMouPPT/mounted>',
+    flags: ['--in, --pptx <file>  Source .pptx (required)', '--work, --out <dir>  Mount workspace dir (default: YuanMouPPT/mounted)'],
+    example: 'node scripts/deck_cli.mjs mount --in client.pptx --work YuanMouPPT/mounted',
+  },
+  checkout: {
+    summary: '[M3 Surgery] Export editable text/table/comment JSON for one mounted slide.',
+    usage: 'deck_cli.mjs checkout --work <YuanMouPPT/mounted> --page <1|pageId> [--out slide.json]',
+    flags: ['--work <dir>         Mounted workspace dir', '--page <id>          1-based slide index or pageId', '--out <path>         Optional JSON output file'],
+    example: 'node scripts/deck_cli.mjs checkout --work YuanMouPPT/mounted --page 3 --out YuanMouPPT/p03_edit.json',
+  },
+  apply: {
+    summary: '[M3 Surgery] Apply text/style patch to one mounted slide with zero untouched-slide mutation.',
+    usage: 'deck_cli.mjs apply --work <YuanMouPPT/mounted> --page <1|pageId> --patch <patch.json> [--out output/edited.pptx] [--compare]',
+    flags: ['--work <dir>         Mounted workspace dir', '--page <id>          Target slide', '--patch <json>       Patch JSON file (required)', '--out <pptx>         Output .pptx path', '--compare            Render before/after comparison', '--sanitize           Sanitize metadata/forbidden terms'],
+    example: 'node scripts/deck_cli.mjs apply --work YuanMouPPT/mounted --page 3 --patch YuanMouPPT/p03_patch.json --out output/v2.pptx --compare',
+  },
+  insert: {
+    summary: '[M3 Surgery] Insert a new slide JSON into a mounted .pptx at a specified position.',
+    usage: 'deck_cli.mjs insert --work <YuanMouPPT/mounted> --slide <slide.json> [--at <1based> | --after <pageId>] [--out output.pptx]',
+    flags: ['--work <dir>         Mounted workspace dir', '--slide <json>       New slide JSON (required)', '--at <n>             1-based insertion position', '--after <pageId>     Insert after given pageId', '--out <pptx>         Output .pptx path'],
+    example: 'node scripts/deck_cli.mjs insert --work YuanMouPPT/mounted --slide YuanMouPPT/new_slide.json --at 4 --out output/v2.pptx',
+  },
+  remove: {
+    summary: '[M3 Surgery] Remove a slide cleanly from a mounted .pptx (auto-GC orphaned media).',
+    usage: 'deck_cli.mjs remove --work <YuanMouPPT/mounted> --page <1|pageId> [--out output.pptx]',
+    flags: ['--work <dir>         Mounted workspace dir', '--page <id>          Slide to remove (required)', '--out <pptx>         Output .pptx path'],
+    example: 'node scripts/deck_cli.mjs remove --work YuanMouPPT/mounted --page 5 --out output/v2.pptx',
+  },
+  move: {
+    summary: '[M3 Surgery] Reorder a slide inside a mounted .pptx.',
+    usage: 'deck_cli.mjs move --work <YuanMouPPT/mounted> --page <1|pageId> --to <1basedIndex> [--out output.pptx]',
+    flags: ['--work <dir>         Mounted workspace dir', '--page <id>          Slide to move (required)', '--to <n>             Destination 1-based index (required)', '--out <pptx>         Output .pptx path'],
+    example: 'node scripts/deck_cli.mjs move --work YuanMouPPT/mounted --page 8 --to 3 --out output/v2.pptx',
+  },
+  'inspect-ref': {
+    summary: '[M3 Designer] Generate a coordinate-grid overlay PNG for visual reference measurement.',
+    usage: 'deck_cli.mjs inspect-ref --in <ref.png> --out <YuanMouPPT/ref_grid.png>',
+    flags: ['--in <png>           Input reference PNG', '--out <png>          Grid-overlay PNG output'],
+    example: 'node scripts/deck_cli.mjs inspect-ref --in YuanMouPPT/refs/p01.png --out YuanMouPPT/qa/p01_grid.png',
+  },
+});
+
+export const PROVIDER_CLI_HELP = Object.freeze({
+  status: {
+    summary: '[M2 Art Director] Check local SQLite index path, FTS5 capabilities, custom provider, and prune expired (2h TTL) preview cache.',
+    usage: 'provider_cli.mjs status [--db <sqlite>] [--cache-dir <dir>]',
+    flags: ['--db <sqlite>        SQLite index path (default: ~/.yuanmou-ppt/index/ppt-index-v2.db)', '--cache-dir <dir>    Preview cache directory (2h TTL preserved)'],
+    example: 'node scripts/provider_cli.mjs status',
+  },
+  'build-fts': {
+    summary: '[M2 Art Director] Build/rebuild full-library CJK Bigram FTS5 index (pages_fts) without deleting any rows.',
+    usage: 'provider_cli.mjs build-fts [--db <sqlite>]',
+    flags: ['--db <sqlite>        SQLite index path'],
+    example: 'node scripts/provider_cli.mjs build-fts',
+  },
+  'batch-search': {
+    summary: '[M2 Art Director] Same-scenario 4-factor + MMR selection with in-place locked Visual Shells, default-unchecked reselection board & 404 backfill.',
+    usage: 'provider_cli.mjs batch-search --plan <YuanMouPPT/pages.json> [--db <sqlite>] [--scenario <event|pitch|seeding|...>] [--anchor-deck <hash>] [--style-query "<style>"] [--tone light|dark] [--reselect-from selections.json]',
+    flags: [
+      '--plan <path>        Path to pages.json (default: YuanMouPPT/pages.json)',
+      '--db <sqlite>        SQLite index path',
+      '--scenario <name>    Universal scenario hint (event|pitch|seeding|corporate|editorial|data|product|training)',
+      '--deck-scope <csv>   Restrict search to specific deckHash prefixes (eliminates ad-hoc SQL)',
+      '--style <profile>    consulting | event | editorial | corporate | seeding | product | data',
+      '--tone <light|dark>  Preferred tone polarity (strictly scopes content pages; hero cover/section/ending auto-exempt)',
+      '--strict-tone        Strictly require tone polarity match on content pages',
+      '--strict-hero-tone   Also enforce --tone on cover/section/ending hero slides',
+      '--vector-only        Only recall 0-image vector layouts',
+      '--limit <n>          Board cards & preview downloads per page (default: 3)',
+      '--recall-pool <n>    Internal pure-text recall pool with auto-backfill on 404 previews (default: 10)',
+      '--anchor-deck <hash> Chosen Visual Shell deckHash (locks Cover/Section/Ending in-place without re-picking & soft-boosts qualified body slides)',
+      '--unlock-agenda      Keep agenda/TOC unlocked for re-picking even if anchor deck has a TOC slide',
+      '--style-query <text> Visual color/style terms (e.g. "红金 国风 新春 喜庆") for hero & style matching',
+      '--page <id>          Refresh only one page in existing batch_candidates & selection_board',
+      '--pages <csv>        Refresh multiple comma-separated pageIds in existing batch_candidates & selection_board',
+      '--reselect-from <json> Read { lockedShell, selected, reselect } JSON, auto-exclude rejected cards, refresh ONLY unchecked pages & keep picked pages checked',
+      '--exclude <csv>      Comma-separated slideIds to exclude when refreshing',
+      '--no-previews        Skip downloading preview PNGs',
+      '--no-audit-sheets    Skip generating YuanMouPPT/board_audit_sheet_*.png contact sheets',
+    ],
+    example: 'node scripts/provider_cli.mjs batch-search --plan YuanMouPPT/pages.json --scenario event --anchor-deck 1a2b3c4d --style-query "红金 国风 新春" --tone light --limit 3 --out YuanMouPPT/batch_candidates.json --board YuanMouPPT/selection_board.html',
+  },
+  'search-shells': {
+    summary: '[M2 Art Director] Search or compose curated Visual Shells ([Cover | Agenda | Section | Ending]) & emit shell_trio.png (filters blank previews, prefers complete 4-piece .pptx shells).',
+    usage: 'provider_cli.mjs search-shells [--db <sqlite>] [--scenario <event|pitch|...>] [--style-query "<color & style>"] [--limit 3..12] [--decks h1,h2,h3] [--labels "风格A|风格B|风格C"] [--out YuanMouPPT/shells/shells.json]',
+    flags: [
+      '--scenario <name>    Universal scenario hint (event|pitch|seeding|corporate|editorial|data|product|training)',
+      '--style-query <text> Color & style terms (e.g. "红金 国风 新春" / "深蓝 科技 极简")',
+      '--min-stars <n>      Minimum avg shell stars (default: 2.5)',
+      '--limit <n>          Number of distinct visual shell styles to probe (1..12, default: 3)',
+      '--decks <csv>        Compose specific curated deckHashes (e.g. h1,h2,h3) into final shell_trio.png with 0 Python',
+      '--labels <pipe-sep>  Optional Chinese style titles separated by "|" (e.g. "正红鎏金盛典风|红白现代晚宴风|朱红国潮风")',
+      '--exclude-decks <csv> Comma-separated deckHash prefixes to exclude',
+      '--out <json>         Output shells JSON path (default: YuanMouPPT/shells/shells.json)',
+      '--trio <png>         Combined visual preview sheet path (default: YuanMouPPT/shells/shell_trio.png)',
+    ],
+    example: 'node scripts/provider_cli.mjs search-shells --scenario event --style-query "红金 国风 新春 喜庆" --limit 6 --out YuanMouPPT/shells/shells.json',
+  },
+  'search-slides': {
+    summary: '[M2 Art Director] Single-page template search across the full library with 4-factor RecSys + MMR.',
+    usage: 'provider_cli.mjs search-slides [--db <sqlite>] [--page-type cover|agenda|section|content|ending] [--scenario <name>] [--deck-scope <csv>] [--style <profile>] [--tone light|dark] [--keywords "<text>"] [--limit 6]',
+    flags: [
+      '--page-type <type>   cover | agenda | section | content | ending',
+      '--scenario <name>    Universal scenario hint for within-scenario calibration',
+      '--deck-scope <csv>   Restrict search to specific deckHash prefixes',
+      '--role <cnRole>      Business purpose / page role filter',
+      '--archetype <name>   Layout archetype filter',
+      '--style <profile>    consulting | event | editorial | corporate | seeding | product | data',
+      '--keywords, --query  Visual/structural keywords',
+      '--target-images <n>  Desired image slot count',
+      '--vector-only        Restrict to 0-image vector layouts',
+      '--limit <n>          Candidates to return (default: 6)',
+    ],
+    example: 'node scripts/provider_cli.mjs search-slides --page-type content --scenario event --keywords "四栏 对比" --limit 6',
+  },
+  'search-decks': {
+    summary: '[M2 Art Director] List high-star complete decks grouped by full_sha256 for visual style anchoring.',
+    usage: 'provider_cli.mjs search-decks [--db <sqlite>] [--min-stars 4] [--tone light|dark] [--limit 10]',
+    flags: ['--min-stars <n>      Minimum average stars (default: 4)', '--tone <light|dark>  Tone polarity filter', '--limit <n>          Max decks returned (default: 10)'],
+    example: 'node scripts/provider_cli.mjs search-decks --min-stars 4 --tone light --limit 10',
+  },
+  'deck-outline': {
+    summary: '[M2 Art Director] Inspect full slide list of a visual template deck including transferability & layout traits.',
+    usage: 'provider_cli.mjs deck-outline --deck <full_sha256> [--db <sqlite>]',
+    flags: ['--deck <hash>        Full 64-char deck hash (required)', '--db <sqlite>        SQLite index path'],
+    example: 'node scripts/provider_cli.mjs deck-outline --deck <full_sha256>',
+  },
+  'build-blueprint': {
+    summary: '[M2 Art Director] Freeze user/M2 selections ({ lockedShell, selected, reselect } or flat map) into YuanMouPPT/deck_blueprint.json & land YuanMouPPT/refs/<pageId>.png.',
+    usage: 'provider_cli.mjs build-blueprint --candidates <YuanMouPPT/batch_candidates.json> [--selections YuanMouPPT/selections.json] --out <YuanMouPPT/deck_blueprint.json> [--refs-out YuanMouPPT/refs]',
+    flags: [
+      '--candidates <json>  Path to batch_candidates.json (default: YuanMouPPT/batch_candidates.json)',
+      '--selections <json>  Copied JSON from selection_board.html ({ lockedShell, selected, reselect } or flat map)',
+      '--allow-partial      Allow building blueprint even if selections.json still lists unchecked reselect pages',
+      '--out <json>         Output blueprint path (default: YuanMouPPT/deck_blueprint.json)',
+      '--refs-out <dir>     Reference PNG landing directory (default: YuanMouPPT/refs)',
+    ],
+    example: 'node scripts/provider_cli.mjs build-blueprint --candidates YuanMouPPT/batch_candidates.json --selections YuanMouPPT/selections.json --out YuanMouPPT/deck_blueprint.json',
+  },
+  feedback: {
+    summary: '[M2 Art Director] Record objective slide defect blacklist or verified QA score in item_quality.sqlite.',
+    usage: 'provider_cli.mjs feedback --slide <slideId> [--blacklist | --unblacklist] [--verified-score <0..100>] [--reason "<text>"]',
+    flags: ['--slide <id>         Target slideId (required)', '--blacklist          Permanently exclude broken template', '--verified-score <n> Objective 0..100 QA render score'],
+    example: 'node scripts/provider_cli.mjs feedback --slide CP_xxx --blacklist --reason "broken_crop"',
+  },
+  'sync-index': {
+    summary: '[M2 Art Director] Stream-sync remote SQLite template index.',
+    usage: 'provider_cli.mjs sync-index [--meta-url <url>] [--db <sqlite>] [--full]',
+    flags: ['--meta-url <url>     Remote index metadata URL', '--full               Download full index'],
+    example: 'node scripts/provider_cli.mjs sync-index --full',
+  },
+});
+
+export function formatCliHelp(cliName, specs, cmd) {
+  const key = cmd === 'search' ? 'search-slides' : cmd;
+  const spec = key && key !== 'help' && key !== '--help' && key !== '-h' ? specs[key] : null;
+  if (spec) {
+    const lines = [
+      `${cliName} ${key} — ${spec.summary}`,
+      '',
+      `Usage:`,
+      `  ${spec.usage}`,
+    ];
+    if (spec.flags?.length) {
+      lines.push('', 'Options:');
+      for (const f of spec.flags) lines.push(`  ${f}`);
+    }
+    if (spec.example) {
+      lines.push('', 'Example:', `  ${spec.example}`);
+    }
+    return lines.join('\n');
+  }
+  const cmds = Object.keys(specs);
+  const lines = [
+    `Usage: ${cliName} <${cmds.join('|')}> [options]`,
+    '',
+    'Run `<cli> <subcommand> --help` for exact flags and examples:',
+  ];
+  for (const c of cmds) {
+    lines.push(`  ${c.padEnd(20)} ${specs[c].summary}`);
+  }
+  return lines.join('\n');
+}
+
+export function printDeckCliHelp(cmd) {
+  const text = formatCliHelp('yuanmou-deck', DECK_CLI_HELP, cmd);
+  console.log(text);
+  return { ok: true, help: true, command: cmd || 'help', text };
+}
+
+export function printProviderCliHelp(cmd) {
+  const text = formatCliHelp('yuanmou-provider', PROVIDER_CLI_HELP, cmd);
+  console.log(text);
+  return { ok: true, help: true, command: cmd || 'help', text };
+}

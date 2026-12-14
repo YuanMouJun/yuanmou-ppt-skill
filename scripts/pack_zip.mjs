@@ -9,7 +9,8 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawnSync } from "node:child_process";
 import { generateSkillManifest } from "./sync_skill_manifest.mjs";
-import { buildZipBuffer } from "../packages/pptx-kit/index.mjs";
+import { syncSkillPackages } from "./sync_skill_packages.mjs";
+import { writeZip } from "../packages/pptx-core/index.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "..");
@@ -37,7 +38,7 @@ async function writeZipCrossPlatform(stageRoot, rootFolderName, outZip) {
     }
   }
   await walk(path.join(stageRoot, rootFolderName));
-  await fs.writeFile(outZip, buildZipBuffer(entries));
+  await fs.writeFile(outZip, await writeZip(entries));
 }
 
 async function copyClean(src, dest) {
@@ -45,12 +46,13 @@ async function copyClean(src, dest) {
     recursive: true,
     filter: (p) => {
       const base = path.basename(p);
-      return base !== ".DS_Store" && base !== "__pycache__" && !base.endsWith(".pyc") && !base.endsWith(".local.mjs");
+      return base !== ".DS_Store" && base !== "__pycache__" && !base.endsWith(".pyc") && !base.endsWith(".py") && !base.endsWith(".local.mjs");
     },
   });
 }
 
 async function main() {
+  await syncSkillPackages();
   await generateSkillManifest();
   const pkg = JSON.parse(await fs.readFile(path.join(REPO_ROOT, "package.json"), "utf8"));
   const distDir = path.join(REPO_ROOT, "dist");

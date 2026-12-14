@@ -1,0 +1,1339 @@
+/**
+ * M2 Art Direction & Million-Scale Template Provider Module (v1.0.0).
+ * Strictly isolated: zero imports from m0-intake, m1-strategy, or m3-capsule.
+ */
+
+import { createHash } from 'node:crypto';
+import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { assignSharedLayoutGroups } from '../../../pptx-core/index.mjs';
+import {
+  cleanupPreviewCache,
+  downloadPreviewsWithConcurrency,
+  searchSlidesV2,
+  searchDecks,
+  deckOutline,
+  lookupSlideById,
+  lookupDeckShellSlides,
+  searchVisualShellsV2,
+  composeVisualShellsByDecks,
+  syncIndexStreaming,
+  probeIndexCapabilities,
+  loadCustomProvider,
+} from './sqlite-v2.mjs';
+import { printProviderCliHelp } from '../shared/cli-help.mjs';
+import { createPublicTrialProvider, isPublicTrialDisabled, resolveDefaultDbPath, syncPublicTrialIndex } from '../shared/public-trial.mjs';
+import { buildLabeledRowGridPng } from '../vision/compare.mjs';
+import {
+  buildCjkBigramFtsIndex,
+  detectHueFamilyFromVisualFields,
+  estimateSlotCapacity,
+  extractChromeFamily,
+  hasSevereDefect,
+  isPhotoDumpSlide,
+  loadObjectiveItemQualityMap,
+  recordObjectiveItemFeedback,
+  resolveStyleProfile,
+  toCjkBigramText,
+} from './recsys.mjs';
+import {
+  buildCohesiveCompanionPool,
+  evaluateM1PassThroughInPool,
+  formatCohesivePoolBannerHtml,
+  resolveSelectionScopeMode,
+  runCohesivePoolSearchForPage,
+} from './companion-pool.mjs';
+
+export { assignSharedLayoutGroups };
+export * from './sqlite-v2.mjs';
+export * from './recsys.mjs';
+export * from './companion-pool.mjs';
+
+/**
+ * ADR-025: Deterministic M1 -> M2 structural intent normalizer.
+ * Converts English/Chinese `logicType`, custom `topology` patterns (`timeline_table`, `four_stage_progression`,
+ * `split_two_column`, `three_zone_flow`, `split_primary_alt`, etc.) and `pageType`/`pageRole` into exact
+ * canonical `{ archetype, diagramFamily, capacityTier, minTextSlots, inferredKeywords }` so M2's structural
+ * factor NEVER degrades even when M1 omits `archetype` or writes Chinese `logicType`.
+ */
+export function normalizePageStructuralIntent(page = {}) {
+  const pType = String(page.pageType || 'content').trim().toLowerCase();
+  const role = String(page.pageRole || '').trim();
+  const rawLogic = String(page.logicType || '').trim().toLowerCase();
+  const rawVisualRel = String(page.visualRelation || '').trim().toLowerCase();
+  const topo = page.topology && typeof page.topology === 'object' ? page.topology : {};
+  const pat = String(topo.pattern || '').trim().toLowerCase();
+  const cols = Number(topo.columns || 0);
+  const cards = Number(topo.cardCount || topo.nodeCount || 0);
+  const rows = Number(topo.rowCount || 0);
+
+  let archetype = page.archetype ? String(page.archetype).trim() : null;
+  let diagramFamily = page.diagramFamily ? String(page.diagramFamily).trim() : null;
+  let capacityTier = page.capacityTier ? String(page.capacityTier).trim() : (topo.usesTable ? 'tabular' : null);
+  let minTextSlots = typeof page.minTextSlots === 'number' ? page.minTextSlots : undefined;
+
+  if (!archetype) {
+    if (pType === 'cover' || pType === 'section' || pType === 'ending') {
+      archetype = 'hero_statement';
+    } else if (pType === 'agenda' || pType === 'toc') {
+      archetype = cards >= 4 || cols >= 4 ? 'process_pipeline' : 'hero_statement';
+    } else if (
+      /timeline|rundown|schedule|gantt|时序|时间轴|日程|流程总表/.test(`${pat} ${rawLogic} ${page.title || ''}`) ||
+      (topo.usesTable && rows >= 4)
+    ) {
+      archetype = 'event_rundown';
+      diagramFamily = diagramFamily || 'timeline';
+      capacityTier = capacityTier || 'tabular';
+    } else if (/comparison|vs|contrast|对比|双案|平替|备选|primary_alt/.test(`${pat} ${rawLogic} ${rawVisualRel}`)) {
+      archetype = 'comparison_table';
+      diagramFamily = diagramFamily || 'comparison';
+    } else if (/funnel|漏斗|转化/.test(`${pat} ${rawLogic} ${rawVisualRel}`)) {
+      archetype = 'funnel_flow';
+      diagramFamily = diagramFamily || 'funnel';
+    } else if (/cycle|loop|flywheel|循环|闭环|飞轮/.test(`${pat} ${rawLogic} ${rawVisualRel}`)) {
+      archetype = 'ecosystem_flow';
+      diagramFamily = diagramFamily || 'cycle';
+    } else if (/process|flow|step|stage|progression|流程|步骤|递进|阶段|动线/.test(`${pat} ${rawLogic} ${rawVisualRel}`)) {
+      archetype = 'process_pipeline';
+      diagramFamily = diagramFamily || 'flow';
+    } else if (/matrix|grid|parallel|card|column|pillar|并列|矩阵|多维|三栏|四栏/.test(`${pat} ${rawLogic} ${rawVisualRel}`)) {
+      archetype = 'matrix_grid';
+      diagramFamily = diagramFamily || 'matrix';
+    } else if (/hierarchy|layer|总分|层级|金字塔|架构/.test(`${pat} ${rawLogic} ${rawVisualRel}`)) {
+      archetype = 'layered_architecture';
+      diagramFamily = diagramFamily || 'hierarchy';
+    } else if (role === '内容示例' || role === '案例展示' || /gallery|showcase/.test(pat)) {
+      archetype = 'evidence_showcase';
+    } else if (cols >= 2 || cards >= 3) {
+      archetype = 'matrix_grid';
+    }
+  }
+
+  if (!capacityTier) {
+    if (topo.density === 'high' || rows >= 5 || cards >= 5) capacityTier = 'dense';
+    else if (topo.density === 'low') capacityTier = 'compact';
+  }
+  if (minTextSlots === undefined && pType === 'content' && cards >= 3) {
+    minTextSlots = Math.min(8, cards + 1);
+  }
+
+  const kwList = [];
+  if (Array.isArray(page.keywords)) kwList.push(...page.keywords.filter(Boolean));
+  else if (typeof page.keywords === 'string' && page.keywords.trim()) kwList.push(page.keywords.trim());
+  if (page.styleQuery) kwList.push(String(page.styleQuery));
+  if (page.visualRelation) kwList.push(String(page.visualRelation));
+  if (rawLogic && !/^(parallel|process|comparison|timeline|hierarchy)$/.test(rawLogic)) kwList.push(rawLogic);
+  if (page.title) kwList.push(String(page.title));
+
+  return {
+    archetype,
+    diagramFamily,
+    capacityTier,
+    minTextSlots,
+    inferredKeywords: kwList.join(' ').trim(),
+  };
+}
+
+function parseArgs(argv) {
+  const cmd = argv[0] || 'help';
+  /** @type {Record<string, string | boolean>} */
+  const flags = {};
+  for (let i = 1; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === '-h' || a === '--help') {
+      flags.help = true;
+      continue;
+    }
+    if (a.startsWith('--')) {
+      const key = a.slice(2);
+      const next = argv[i + 1];
+      if (!next || next.startsWith('--') || next === '-h') flags[key] = true;
+      else { flags[key] = next; i++; }
+    }
+  }
+  return { cmd, flags };
+}
+
+function defaultCacheDir() {
+  return path.join(os.homedir(), '.yuanmou-ppt', 'preview-cache');
+}
+
+function resolveTargetImagesCount(page) {
+  if (!page || typeof page !== 'object') return undefined;
+  const raw = page.imageSlotsNeeded !== undefined ? page.imageSlotsNeeded : page.targetImages;
+  if (typeof raw === 'number' && Number.isFinite(raw)) return Math.max(0, Math.round(raw));
+  if (Array.isArray(raw)) return raw.length;
+  if (typeof raw === 'string' && /^\d+$/.test(raw.trim())) return Number(raw.trim());
+  return undefined;
+}
+
+const htmlEsc = (s) =>
+  String(s ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+
+/**
+ * Generate a compact single-select HTML board (`selection_board.html`, ADR-027 + ADR-028):
+ * - Locked Shell pages (`shellLocked: true`) render in-place as compact read-only bars (no re-selection needed).
+ * - Unlocked content pages default to UNCHECKED (clicking a checked card unchecks it); unchecked pages are exported
+ *   in `reselect: [...]` so M2 automatically re-searches ONLY those pages while preserving picked ones.
+ * - Every candidate card surfaces its source deck filename (`fileName`) and `[同场景]` badge.
+ */
+export function buildSelectionBoardHtml(batchResults, opts = {}) {
+  const boardDir = opts.boardOut ? path.dirname(path.resolve(opts.boardOut)) : null;
+  const preselectedMap = opts.preselectedMap && typeof opts.preselectedMap === 'object' ? opts.preselectedMap : {};
+  const esc = htmlEsc;
+
+  const resolveThumbHtml = (c) => {
+    if (!c) return '<div class="noimg">暂无缩略图</div>';
+    if (c.boardAssetRelPath) {
+      return `<img class="th" src="${esc(c.boardAssetRelPath)}" loading="lazy" alt="${esc(c.slideId)}">`;
+    }
+    if (c.localPreviewPath) {
+      const imgSrc = boardDir
+        ? path.relative(boardDir, c.localPreviewPath).replace(/\\/g, '/')
+        : c.localPreviewPath;
+      return `<img class="th" src="${esc(imgSrc)}" loading="lazy" alt="${esc(c.slideId)}">`;
+    }
+    if (c.previewLocator && /^https?:\/\//i.test(c.previewLocator)) {
+      return `<img class="th" src="${esc(c.previewLocator)}" loading="lazy" alt="${esc(c.slideId)}">`;
+    }
+    return '<div class="noimg">暂无缩略图（离线模式）</div>';
+  };
+
+  const renderCandidateCards = (candidates, radioName, dataMembers = '', preselectedSlideId = null) => {
+    if (!candidates || candidates.length === 0) return '<div class="c"><em>Offline / No DB match</em></div>';
+    return candidates
+      .map((c) => {
+        const badge = c.precompiledIr ? '<span class="ir">IR</span>' : '';
+        const imgSlots = typeof c.imageSlots === 'number' ? c.imageSlots : 0;
+        const slotBadge = imgSlots === 0
+          ? '<span class="vec">[纯矢量 0 图]</span>'
+          : `<span class="pic">[含 ${imgSlots} 个配图槽 · 缺图自动留可替换占位框]</span>`;
+        const trText = c.transferabilityLabel ? `${c.transferability}/5 (${c.transferabilityLabel})` : `${c.transferability}/5`;
+        const trBadge = c.transferability ? `<span class="tr">可迁移性 ${esc(trText)}</span>` : '';
+        const thumbHtml = resolveThumbHtml(c);
+        const memAttr = dataMembers ? ` data-members="${esc(dataMembers)}"` : '';
+        const bd = c.scoreBreakdown;
+        const scoreTag = bd
+          ? `<span class="sc" title="结构${bd.struct} 风格${bd.style} 工艺${bd.craft} 连贯${bd.session} 门控×${bd.gate}">推荐分 ${esc(c.score)}</span>`
+          : '';
+        const anchorBadge = c.fromAnchorShell
+          ? `<span class="ir">[主视觉套壳 · 同源 ★${c.stars ?? '?'}]</span>`
+          : (c.fromAnchorDeck ? `<span class="ir">[同方案 · ★${c.stars ?? '?'}]</span>` : '');
+        const compBadge = !c.fromAnchorShell && !c.fromAnchorDeck && c.fromCompanionDeck
+          ? '<span class="comp">[同系搭档]</span>'
+          : (!c.fromAnchorShell && !c.fromAnchorDeck && c.fromEscapeHatch ? '<span class="esc">[稀缺图谱]</span>' : '');
+        const scenBadge = !c.fromAnchorShell && !c.fromAnchorDeck && !c.fromCompanionDeck && !c.fromEscapeHatch && c.sameScenarioMatch
+          ? '<span class="scen">[同场景]</span>'
+          : '';
+        const m1Badge = c.fromM1Reference
+          ? (c.m1DemotedReference
+            ? `<span class="tr">[M1策略原页 · 仅参考 ★${c.stars ?? '?'}]</span>`
+            : `<span class="m1ref">[M1参考原页 · ★${c.stars ?? '?'}]</span>`)
+          : '';
+        const cleanDeckName = String(c.fileName || '').replace(/\.(pptx|pdf)$/i, '');
+        const srcDeckHtml = cleanDeckName
+          ? `<div class="src" title="${esc(cleanDeckName)}">来源：${esc(cleanDeckName.slice(0, 34))}${cleanDeckName.length > 34 ? '…' : ''}</div>`
+          : '';
+        const subMeta = [c.archetype, c.toneChrome].filter(Boolean).join(' · ');
+        const isPreChecked = Boolean(preselectedSlideId && c.slideId === preselectedSlideId);
+        return `<label class="c" onmousedown="prepRadio(this)"><input type="radio" name="${esc(radioName)}"${memAttr} value="${esc(c.slideId)}"${isPreChecked ? ' checked' : ''} onclick="clickRadio(this)">${thumbHtml}<div><b>${esc(c.slideId)}</b> ★${c.stars} ${scoreTag} ${anchorBadge} ${compBadge} ${scenBadge} ${m1Badge} ${trBadge} ${badge}</div>${srcDeckHtml}<div class="bdg">${slotBadge}</div><small>${esc(subMeta)}</small><p>${esc((c.rawLayout || '').slice(0, 72))}</p></label>`;
+      })
+      .join('');
+  };
+
+  const formatGroupRangeLabel = (groupPages) => {
+    const idxs = [...new Set(groupPages.map((x) => Number(x.slideIndex)).filter(Number.isFinite))].sort((a, b) => a - b);
+    if (idxs.length <= 1) return idxs.length === 1 ? `P${idxs[0]}` : '共版';
+    let contiguous = true;
+    for (let i = 1; i < idxs.length; i++) {
+      if (idxs[i] !== idxs[i - 1] + 1) {
+        contiguous = false;
+        break;
+      }
+    }
+    return contiguous ? `P${idxs[0]}–P${idxs[idxs.length - 1]}` : idxs.map((n) => `P${n}`).join(' / ');
+  };
+
+  const renderedGroups = new Set();
+  const sections = [];
+  let lockedShellCount = 0;
+  let selectablePageCount = 0;
+
+  for (const page of batchResults) {
+    const pid = String(page.pageId || `p${String(page.slideIndex).padStart(2, '0')}`);
+
+    // ADR-028: Locked Visual Shell pages render in-place as compact read-only fixed rows (zero re-picking!)
+    if (page.shellLocked && page.candidates?.[0]) {
+      lockedShellCount++;
+      const locked = page.candidates[0];
+      const pageLabel = page.pageId ? `${page.pageId} · P${page.slideIndex}` : `P${page.slideIndex}`;
+      const pageTag = [page.pageType || 'section', page.pageRole].filter(Boolean).join(' · ');
+      const cleanDeckName = String(locked.fileName || '').replace(/\.(pptx|pdf)$/i, '');
+      sections.push(
+        `<section class="shell-locked" data-shell-locked="1" data-page-id="${esc(pid)}" data-slide-id="${esc(locked.slideId)}" data-page-count="1"><div class="locked-row"><div class="locked-info"><div class="row-head"><span class="tag">${esc(pageTag)}</span><span class="st-pill locked">已锁定主视觉套壳 · 无需重选</span></div><b>${esc(pageLabel)} ${esc(page.title)}</b><small>已原位固定为所选套壳：<b>${esc(locked.slideId)}</b> ★${locked.stars ?? '?'}${cleanDeckName ? ` ｜ ${esc(cleanDeckName.slice(0, 42))}` : ''}</small></div><div class="locked-thumb">${resolveThumbHtml(locked)}</div></div></section>`,
+      );
+      continue;
+    }
+
+    selectablePageCount++;
+
+    if (page.sharedLayoutGroup && Array.isArray(page.sharedGroupMembers) && page.sharedGroupMembers.length >= 2) {
+      if (renderedGroups.has(page.sharedLayoutGroup)) continue;
+      renderedGroups.add(page.sharedLayoutGroup);
+      const groupPages = batchResults.filter((x) => !x.shellLocked && x.sharedLayoutGroup === page.sharedLayoutGroup);
+      const rangeLabel = formatGroupRangeLabel(groupPages);
+      const grpBadge = `[${page.sharedGroupLabel || '共享版式'} · 共 ${groupPages.length} 页]`;
+      const memberIds = groupPages.map((x) => x.pageId || String(x.slideIndex)).join(',');
+      const titlesList = groupPages.map((x) => `P${x.slideIndex} ${x.title}`).join(' / ');
+      const preId = preselectedMap[String(groupPages[0]?.pageId || '')] || null;
+      const allGroupPreSame = preId && groupPages.every((gp) => preselectedMap[String(gp.pageId || '')] === preId);
+      const pillClass = allGroupPreSame ? 'st-pill picked' : 'st-pill reselect';
+      const pillText = allGroupPreSame ? '已挑定 ✓' : '未勾（将重选）';
+      const summaryCard = `<div class="orig grp-card"><div class="row-head"><span class="tag">${esc(grpBadge)}</span><span class="${pillClass}">${pillText}</span></div><b>${esc(rangeLabel)} 共版选型</b><small>${esc(titlesList)}</small><button type="button" class="split-btn" onclick="toggleSplit('${esc(page.sharedLayoutGroup)}')">[拆开单独选]</button></div>`;
+      const mergedRow = `<section class="grp-merged" data-grp="${esc(page.sharedLayoutGroup)}" data-members="${esc(memberIds)}" data-page-count="${groupPages.length}"${allGroupPreSame ? ' data-picked="1"' : ''}><div class="g">${summaryCard}${renderCandidateCards(page.candidates, `grp:${page.sharedLayoutGroup}`, memberIds, allGroupPreSame ? preId : null)}</div></section>`;
+      const splitRows = groupPages.map((gp) => {
+        const gpid = String(gp.pageId || `p${String(gp.slideIndex).padStart(2, '0')}`);
+        const gpPre = preselectedMap[gpid] || null;
+        const entities = Array.isArray(gp.hardEntities) && gp.hardEntities.length
+          ? `<div class="ent">硬实体(${gp.hardEntities.length}): ${esc(gp.hardEntities.join(' / '))}</div>`
+          : '';
+        const pageLabel = gp.pageId ? `${gp.pageId} · P${gp.slideIndex}` : `P${gp.slideIndex}`;
+        const gpTag = [gp.pageType || 'content', gp.pageRole].filter(Boolean).join(' · ');
+        const gpMeta = [gp.archetype, gp.diagramFamily || '无图示'].filter(Boolean).join(' · ');
+        const sc = `<div class="orig"><div class="row-head"><span class="tag">${esc(gpTag)}</span><span class="${gpPre ? 'st-pill picked' : 'st-pill reselect'}">${gpPre ? '已挑定 ✓' : '未勾（将重选）'}</span></div><b>${esc(pageLabel)} ${esc(gp.title)}</b><small>${esc(gpMeta)}</small>${entities}</div>`;
+        return `<section class="grp-split" data-grp="${esc(page.sharedLayoutGroup)}" data-page-id="${esc(gpid)}" data-page-count="1"${gpPre ? ' data-picked="1"' : ''} style="display:none"><div class="g">${sc}${renderCandidateCards(gp.candidates, `p:${gpid}`, '', gpPre)}</div></section>`;
+      }).join('');
+      sections.push(mergedRow + splitRows);
+      continue;
+    }
+
+    const preId = preselectedMap[pid] || null;
+    const entities = Array.isArray(page.hardEntities) && page.hardEntities.length
+      ? `<div class="ent">硬实体(${page.hardEntities.length}): ${esc(page.hardEntities.join(' / '))}</div>`
+      : '';
+    const pageLabel = page.pageId ? `${page.pageId} · P${page.slideIndex}` : `P${page.slideIndex}`;
+    const pageTag = [page.pageType || 'content', page.pageRole].filter(Boolean).join(' · ');
+    const pageMeta = [page.archetype, page.diagramFamily || '无图示'].filter(Boolean).join(' · ');
+    const borrowInfo = page.borrowedFrom?.fileName
+      ? `<div class="brw">M1 参考：${esc(page.borrowedFrom.fileName)}${page.borrowedFrom.physicalPage ? ` P${page.borrowedFrom.physicalPage}` : ''}</div>`
+      : '';
+    const summaryCard = `<div class="orig"><div class="row-head"><span class="tag">${esc(pageTag)}</span><span class="${preId ? 'st-pill picked' : 'st-pill reselect'}">${preId ? '已挑定 ✓' : '未勾（将重选）'}</span></div><b>${esc(pageLabel)} ${esc(page.title)}</b><small>${esc(pageMeta)}</small>${borrowInfo}${entities}</div>`;
+    sections.push(`<section data-page-id="${esc(pid)}" data-page-count="1"${preId ? ' data-picked="1"' : ''}><div class="g">${summaryCard}${renderCandidateCards(page.candidates, `p:${pid}`, '', preId)}</div></section>`);
+  }
+
+  const poolBannerHtml = formatCohesivePoolBannerHtml(opts.cohesivePool, esc);
+  return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>Yuanmou v1.0.0 Selection Board</title><style>body{font-family:system-ui,-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;background:#0f172a;color:#e2e8f0;margin:0;padding:0 16px 32px}.topbar{position:sticky;top:0;z-index:50;display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;background:rgba(15,23,42,.96);backdrop-filter:blur(8px);border-bottom:1px solid #1e293b;padding:12px 4px;margin-bottom:12px}.topbar h2{margin:0;font-size:15px}.topbar .hint{font-size:12px;color:#94a3b8;margin-top:3px}.pool-bar{display:flex;align-items:center;flex-wrap:wrap;gap:8px;background:#111c33;border:1px solid #1e3a5f;border-radius:8px;padding:8px 12px;margin-bottom:14px;font-size:12px;color:#cbd5e1}.pool-chip{padding:2px 8px;border-radius:999px;font-size:11px;font-weight:600}.pool-chip.anchor{background:#065f46;color:#a7f3d0}.pool-chip.comp{background:#7c2d12;color:#fed7aa}.pool-chip.esc{background:#4c1d95;color:#e9d5ff}.comp{background:#c2410c;color:#ffedd5;font-size:10px;padding:1px 5px;border-radius:3px;margin-left:4px;font-weight:600}.esc{background:#6d28d9;color:#ede9fe;font-size:10px;padding:1px 5px;border-radius:3px;margin-left:4px;font-weight:600}.bar-actions{display:flex;align-items:center;gap:10px;flex-wrap:wrap}.prog{font-size:13px;background:#1e293b;border:1px solid #334155;padding:6px 10px;border-radius:6px;color:#cbd5e1}.prog b{color:#38bdf8}.prog b.ok{color:#34d399}.prog b.warn{color:#fbbf24}section{margin-bottom:14px}.shell-locked{margin-bottom:10px}.locked-row{display:flex;align-items:center;justify-content:space-between;gap:14px;background:#0b192c;border:1px dashed #10b981;border-radius:8px;padding:8px 12px}.locked-info{flex:1;min-width:0}.locked-thumb{width:176px;flex-shrink:0}.locked-thumb .th{margin:0}.g{display:grid;grid-template-columns:240px repeat(auto-fill,minmax(230px,1fr));gap:10px}.orig{background:#172554;border:1px solid #1d4ed8;border-radius:8px;padding:10px}.grp-card{background:#1e1b4b;border-color:#6366f1}.row-head{display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:4px}.st-pill{font-size:10px;padding:2px 6px;border-radius:999px;background:#1e293b;color:#94a3b8;border:1px solid #334155;white-space:nowrap}.st-pill.picked{background:#065f46;color:#6ee7b7;border-color:#10b981}.st-pill.locked{background:#064e3b;color:#a7f3d0;border-color:#10b981}.st-pill.reselect{background:#451a03;color:#fde68a;border-color:#d97706}.split-btn{margin-top:8px;padding:4px 8px;font-size:11px;background:#312e81;color:#c7d2fe;border:1px solid #6366f1;border-radius:4px;cursor:pointer}.tag{font-size:11px;color:#93c5fd}.brw{font-size:11px;color:#a7f3d0;margin-top:4px}.ent{font-size:11px;color:#fde68a;margin-top:6px}.c{display:block;background:#1e293b;border:1px solid #334155;border-radius:8px;padding:10px;cursor:pointer;transition:border-color .15s,background .15s}.c:has(input:checked){border-color:#38bdf8;background:#0c4a6e;box-shadow:0 0 0 1px #38bdf8}.th{width:100%;aspect-ratio:16/9;object-fit:cover;border-radius:4px;margin:6px 0;background:#020617;display:block}.noimg{width:100%;aspect-ratio:16/9;display:flex;align-items:center;justify-content:center;font-size:11px;color:#64748b;background:#0f172a;border-radius:4px;margin:6px 0}.ir{background:#10b981;color:#022c22;font-size:10px;padding:1px 4px;border-radius:3px;margin-left:4px;font-weight:600}.scen{background:#065f46;color:#6ee7b7;font-size:10px;padding:1px 5px;border-radius:3px;margin-left:4px;font-weight:600}.m1ref{background:#f59e0b;color:#451a03;font-size:10px;padding:1px 5px;border-radius:3px;margin-left:4px;font-weight:600}.tr{background:#334155;color:#e2e8f0;font-size:10px;padding:1px 4px;border-radius:3px;margin-left:4px}.sc{background:#1e3a8a;color:#bfdbfe;font-size:10px;padding:1px 5px;border-radius:3px;margin-left:4px}.src{font-size:11px;color:#93c5fd;margin-top:4px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.bdg{margin-top:4px}.vec{background:#064e3b;color:#6ee7b7;font-size:10px;padding:1px 5px;border-radius:3px}.pic{background:#1e3a8a;color:#93c5fd;font-size:10px;padding:1px 5px;border-radius:3px}small{color:#94a3b8;display:block;margin-top:4px;font-size:11px}p{font-size:11px;color:#cbd5e1;margin:6px 0 0}.btn{padding:8px 14px;background:#2563eb;color:#fff;border:0;border-radius:6px;cursor:pointer;font-size:13px;font-weight:600;transition:background .15s}.btn.ok{background:#059669}.btn-sec{background:#334155;color:#e2e8f0}.toast{position:fixed;right:20px;bottom:20px;z-index:99;background:#065f46;color:#ecfdf5;border:1px solid #10b981;padding:10px 16px;border-radius:8px;font-size:13px;box-shadow:0 10px 25px rgba(0,0,0,.4);opacity:0;transform:translateY(8px);pointer-events:none;transition:opacity .2s,transform .2s}.toast.show{opacity:1;transform:translateY(0)}</style></head><body><div class="topbar"><div><h2>美术指导选版看板（默认不勾选 · 满意点选，留空即要求重选该页）</h2><div class="hint">封面/章节/封底已原位固定无需重选；点击已选卡片可取消勾选</div></div><div class="bar-actions"><span class="prog" id="prog">已锁定套壳 <b class="ok">${lockedShellCount}</b> 页 ｜ 已选正文 <b>0</b> / ${selectablePageCount} 页 ｜ 未勾待重选 <b class="warn">${selectablePageCount}</b> 页</span><button type="button" class="btn" id="copyBtn" onclick="copySel()">复制选版结果</button><button type="button" class="btn btn-sec" onclick="downloadSel()">下载 selections.json</button></div></div>${poolBannerHtml}${sections.join('')}<pre id="o"></pre><div class="toast" id="toast"></div><script>const splitGroups=new Set();let toastTimer=null;function showToast(msg){const t=document.getElementById('toast');t.textContent=msg;t.classList.add('show');clearTimeout(toastTimer);toastTimer=setTimeout(()=>t.classList.remove('show'),3600);}function prepRadio(lbl){const inp=lbl.querySelector('input[type="radio"]');if(inp)inp.dataset.prev=inp.checked?'1':'0';}function clickRadio(inp){if(inp.dataset.prev==='1'){inp.checked=false;inp.dataset.prev='0';}syncSectionState(inp.closest('section'));}function syncSectionState(sec){if(!sec||sec.dataset.shellLocked==='1')return;const checked=sec.querySelector('input[type="radio"]:checked');const pill=sec.querySelector('.st-pill');if(checked){sec.dataset.picked='1';if(pill){pill.textContent='已挑定 ✓';pill.className='st-pill picked';}}else{delete sec.dataset.picked;if(pill){pill.textContent='未勾（将重选）';pill.className='st-pill reselect';}}updateProgress();}function updateProgress(){let locked=0,picked=0,selectable=0;document.querySelectorAll('section').forEach(sec=>{if(sec.style.display==='none')return;const cnt=Number(sec.dataset.pageCount||1);if(sec.dataset.shellLocked==='1'){locked+=cnt;return;}selectable+=cnt;if(sec.querySelector('input[type="radio"]:checked'))picked+=cnt;});const unsel=Math.max(0,selectable-picked);document.getElementById('prog').innerHTML='已锁定套壳 <b class="ok">'+locked+'</b> 页 ｜ 已选正文 <b>'+picked+'</b> / '+selectable+' 页 ｜ 未勾待重选 <b class="warn">'+unsel+'</b> 页';}function toggleSplit(g){const on=!splitGroups.has(g);if(on)splitGroups.add(g);else splitGroups.delete(g);document.querySelectorAll('.grp-merged[data-grp="'+g+'"]').forEach(e=>e.style.display=on?'none':'');document.querySelectorAll('.grp-split[data-grp="'+g+'"]').forEach(e=>e.style.display=on?'':'none');updateProgress();}function collectSel(){const lockedShell={},selected={},reselect=[];document.querySelectorAll('section').forEach(sec=>{if(sec.style.display==='none')return;if(sec.dataset.shellLocked==='1'){lockedShell[sec.dataset.pageId]=sec.dataset.slideId;return;}const checked=sec.querySelector('input[type="radio"]:checked');if(checked){if(checked.dataset.members){checked.dataset.members.split(',').forEach(m=>selected[m]=checked.value);}else{selected[sec.dataset.pageId||checked.name.replace(/^p:/,'')]=checked.value;}}else{if(sec.dataset.members){sec.dataset.members.split(',').forEach(m=>reselect.push(m));}else if(sec.dataset.pageId){reselect.push(sec.dataset.pageId);}}});return {lockedShell,selected,reselect};}function fallbackCopy(text){const ta=document.createElement('textarea');ta.value=text;ta.style.position='fixed';ta.style.opacity='0';document.body.appendChild(ta);ta.select();let ok=false;try{ok=document.execCommand('copy');}catch{}document.body.removeChild(ta);return ok;}async function copySel(){const r=collectSel();const s=JSON.stringify(r,null,2);document.getElementById('o').textContent=s;let copied=false;if(navigator.clipboard&&navigator.clipboard.writeText){try{await navigator.clipboard.writeText(s);copied=true;}catch{copied=fallbackCopy(s);}}else{copied=fallbackCopy(s);}const btn=document.getElementById('copyBtn');btn.textContent=copied?'已复制 ✓':'已生成（请全选下方 JSON）';btn.classList.add('ok');setTimeout(()=>{btn.textContent='复制选版结果';btn.classList.remove('ok');},2400);const doneCnt=Object.keys(r.lockedShell).length+Object.keys(r.selected).length;const msg=r.reselect.length>0?('已复制！已定 '+doneCnt+' 页，另有 '+r.reselect.length+' 页（'+r.reselect.join(', ')+'）未勾选 → 贴回对话将自动只重选这 '+r.reselect.length+' 页'):('已复制全部 '+doneCnt+' 页定版结果！直接粘贴回对话即可进入正式制作');showToast(copied?msg:'已生成选版 JSON，可点击右侧「下载 selections.json」');}function downloadSel(){const r=collectSel();const s=JSON.stringify(r,null,2);const blob=new Blob([s],{type:'application/json'});const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download='selections.json';a.click();URL.revokeObjectURL(a.href);showToast('已下载 selections.json（已定 '+(Object.keys(r.lockedShell).length+Object.keys(r.selected).length)+' 页，待重选 '+r.reselect.length+' 页）');}updateProgress();</script></body></html>`;
+}
+
+export async function runProviderCli(argv = process.argv.slice(2)) {
+  const { cmd, flags } = parseArgs(argv);
+  if (cmd === 'help' || cmd === '--help' || cmd === '-h' || flags.help) {
+    return printProviderCliHelp(cmd);
+  }
+  const cacheDir = String(flags['cache-dir'] || defaultCacheDir());
+  const customProvider = await loadCustomProvider(flags['custom-provider'] ? String(flags['custom-provider']) : undefined);
+  const dbInfo = resolveDefaultDbPath({ explicitDb: flags.db ? String(flags.db) : null, hasCustomProvider: Boolean(customProvider) });
+  const dbPath = dbInfo.dbPath;
+  const usePublicTrial = !customProvider && !isPublicTrialDisabled() && (dbInfo.isPublicTrial || flags['public-trial'] === true || Boolean(process.env.YUANMOU_TRIAL_URL));
+  const activeProvider = customProvider || (usePublicTrial ? createPublicTrialProvider() : null);
+  const previewDlOpts = {
+    prefetch: typeof activeProvider?.prefetchPreviews === 'function' ? activeProvider.prefetchPreviews.bind(activeProvider) : undefined,
+    downloader: typeof activeProvider?.downloadPreview === 'function' ? activeProvider.downloadPreview.bind(activeProvider) : undefined,
+    ...(activeProvider?.previewConcurrency ? { concurrency: activeProvider.previewConcurrency } : {}),
+  };
+  if (usePublicTrial && !existsSync(dbPath) && !['status', 'sync-index', 'feedback', 'build-blueprint'].includes(cmd)) {
+    try { await syncPublicTrialIndex({ localDbPath: dbPath }); } catch { /* graceful offline fallback */ }
+  }
+
+  if (cmd === 'status') {
+    const exists = existsSync(dbPath);
+    let capabilities = null;
+    if (exists) {
+      const db = new DatabaseSync(dbPath, { open: true, readOnly: true });
+      try { capabilities = probeIndexCapabilities(db); } finally { db.close(); }
+    }
+    const cleaned = cleanupPreviewCache(cacheDir);
+    const out = {
+      ok: true,
+      dbPath,
+      dbSource: dbInfo.source,
+      dbExists: exists,
+      providerMode: customProvider ? 'custom' : (usePublicTrial ? 'public-trial' : 'local'),
+      customProviderLoaded: Boolean(customProvider),
+      customProviderName: customProvider?.name || activeProvider?.name || null,
+      capabilities,
+      cacheCleaned: cleaned.removed,
+    };
+    console.log(JSON.stringify(out, null, 2));
+    return out;
+  }
+
+  if (cmd === 'sync-index') {
+    const metaUrl = flags['meta-url'] ? String(flags['meta-url']) : customProvider?.metaUrl;
+    if (!metaUrl && typeof customProvider?.fetchMeta !== 'function') {
+      if (usePublicTrial || (!customProvider && !isPublicTrialDisabled())) {
+        const res = await syncPublicTrialIndex({ localDbPath: dbPath, force: flags.force === true });
+        console.log(JSON.stringify(res, null, 2));
+        return res;
+      }
+      throw new Error('sync-index requires --meta-url <url>, a mounted custom-providers.local.mjs, or online public-trial access (unset YUANMOU_OFFLINE)');
+    }
+    const res = await syncIndexStreaming({
+      metaUrl,
+      localDbPath: dbPath,
+      preferHot4Star: flags.full !== true,
+      headers: customProvider?.headers || {},
+      fetchMeta: typeof customProvider?.fetchMeta === 'function'
+        ? customProvider.fetchMeta.bind(customProvider)
+        : undefined,
+      downloader: typeof customProvider?.openDownloadStream === 'function'
+        ? customProvider.openDownloadStream.bind(customProvider)
+        : undefined,
+    });
+    console.log(JSON.stringify(res, null, 2));
+    return res;
+  }
+
+  if (cmd === 'build-fts') {
+    if (!existsSync(dbPath)) throw new Error(`SQLite DB not found: ${dbPath}`);
+    const res = buildCjkBigramFtsIndex(dbPath);
+    console.log(JSON.stringify(res, null, 2));
+    return res;
+  }
+
+  if (cmd === 'feedback') {
+    const slideId = String(flags.slide || flags.id || '').trim();
+    if (!slideId) throw new Error('feedback requires --slide <slideId> [--blacklist] [--verified-score <0..100>]');
+    const res = recordObjectiveItemFeedback({
+      slideId,
+      blacklisted: flags.blacklist === true ? true : (flags.unblacklist === true ? false : undefined),
+      reason: flags.reason ? String(flags.reason) : undefined,
+      verifiedScore: flags['verified-score'] !== undefined ? Number(flags['verified-score']) : undefined,
+      qualityDbPath: flags['quality-db'] ? String(flags['quality-db']) : undefined,
+    });
+    console.log(JSON.stringify(res, null, 2));
+    return res;
+  }
+
+  if (cmd === 'search-slides' || cmd === 'search') {
+    const excludeSlideIds = flags.exclude
+      ? String(flags.exclude).split(',').map((s) => s.trim()).filter(Boolean)
+      : [];
+    const deckScopeHashes = flags['deck-scope']
+      ? String(flags['deck-scope']).split(',').map((s) => s.trim()).filter(Boolean)
+      : [];
+    const res = searchSlidesV2(dbPath, {
+      pageType: flags['page-type'] ? String(flags['page-type']) : undefined,
+      pageRole: flags.role ? String(flags.role) : undefined,
+      archetype: flags.archetype ? String(flags.archetype) : undefined,
+      diagramFamily: flags.diagram ? String(flags.diagram) : undefined,
+      styleProfile: flags.style ? String(flags.style) : undefined,
+      scenario: flags.scenario ? String(flags.scenario) : undefined,
+      deckScopeHashes,
+      visualQuery: flags.visual ? String(flags.visual) : undefined,
+      keywords: flags.keywords ? String(flags.keywords) : (flags.query ? String(flags.query) : undefined),
+      preferredTonePolarity: flags.tone ? String(flags.tone) : undefined,
+      strictTonePolarity: flags['strict-tone'] === true,
+      strictHeroTone: flags['strict-hero-tone'] === true,
+      targetImages: flags['target-images'] !== undefined ? Number(flags['target-images']) : undefined,
+      capacityTier: flags['capacity-tier'] ? String(flags['capacity-tier']) : undefined,
+      vectorOnly: flags['vector-only'] === true,
+      excludeSlideIds,
+      minStars: flags['min-stars'] !== undefined ? Number(flags['min-stars']) : undefined,
+      limit: flags.limit ? Number(flags.limit) : 6,
+    });
+    console.log(JSON.stringify(res, null, 2));
+    return res;
+  }
+
+  if (cmd === 'search-decks') {
+    const res = searchDecks(dbPath, {
+      minStars: flags['min-stars'] ? Number(flags['min-stars']) : 4,
+      limit: flags.limit ? Number(flags.limit) : 10,
+      tonePolarity: flags.tone ? String(flags.tone) : null,
+    });
+    const out = { ok: true, ...res };
+    console.log(JSON.stringify(out, null, 2));
+    return out;
+  }
+
+  if (cmd === 'deck-outline') {
+    const deckHash = String(flags.deck || flags['deck-hash'] || '');
+    if (!deckHash) throw new Error('deck-outline requires --deck <full_sha256>');
+    const res = deckOutline(dbPath, deckHash);
+    const pages = res.pages || res.slides || [];
+    const out = { ok: true, ...res, pages };
+    console.log(JSON.stringify(out, null, 2));
+    return out;
+  }
+
+  if (cmd === 'search-shells') {
+    const scenario = flags.scenario ? String(flags.scenario) : null;
+    const styleQuery = String(flags['style-query'] || flags['visual-query'] || flags.query || '');
+    const limit = flags.limit ? Math.max(1, Math.min(12, Number(flags.limit))) : 3;
+    const minShellStars = flags['min-stars'] ? Number(flags['min-stars']) : 2.5;
+    const excludeDeckHashes = flags['exclude-decks']
+      ? String(flags['exclude-decks']).split(',').map((s) => s.trim()).filter(Boolean)
+      : [];
+    const explicitDecks = flags.decks
+      ? String(flags.decks).split(',').map((s) => s.trim()).filter(Boolean)
+      : [];
+    const customLabels = flags.labels || flags.titles
+      ? String(flags.labels || flags.titles).split('|').map((s) => s.trim())
+      : [];
+    const outJson = path.resolve(String(flags.out || 'YuanMouPPT/shells/shells.json'));
+    const outDir = path.dirname(outJson);
+    const trioPngOut = path.resolve(String(flags.trio || path.join(outDir, 'shell_trio.png')));
+    mkdirSync(outDir, { recursive: true });
+
+    const fetchLimit = (flags['no-previews'] !== true && explicitDecks.length === 0)
+      ? Math.min(18, limit + (usePublicTrial ? 1 : 4))
+      : limit;
+    const res = existsSync(dbPath)
+      ? (explicitDecks.length > 0
+        ? composeVisualShellsByDecks(dbPath, explicitDecks, customLabels)
+        : searchVisualShellsV2(dbPath, { scenario, styleQuery, minShellStars, limit: fetchLimit, excludeDeckHashes }))
+      : { ok: true, shells: [], totalEligibleDecks: 0 };
+
+    let shells = res.shells || [];
+    let previewsReady = 0;
+    const trioRows = [];
+
+    if (flags['no-previews'] !== true && shells.length > 0) {
+      const itemsMap = new Map();
+      for (const sh of shells) {
+        for (const k of ['cover', 'agenda', 'section', 'ending']) {
+          const sl = sh.slides?.[k];
+          if (sl?.slideId && !itemsMap.has(sl.slideId)) itemsMap.set(sl.slideId, sl);
+        }
+      }
+      const dlList = await downloadPreviewsWithConcurrency(Array.from(itemsMap.values()), cacheDir, previewDlOpts);
+      const pathById = new Map();
+      for (const r of dlList) {
+        if (r?.path && existsSync(r.path)) {
+          pathById.set(r.slideId, r.path);
+          if (r.status === 'downloaded' || r.status === 'cached') previewsReady++;
+        }
+      }
+      const resolveLocalPreview = (sl) => {
+        if (!sl) return null;
+        const p = pathById.get(sl.slideId) || null;
+        if (p) return p;
+        if (sl.previewLocator && !/^https?:\/\//i.test(sl.previewLocator) && existsSync(sl.previewLocator)) {
+          return sl.previewLocator;
+        }
+        return null;
+      };
+      // ADR-043: Drop shells whose core slides (cover/section/ending) failed preview download so 0 blank gray rows appear
+      if (explicitDecks.length === 0) {
+        const validShells = shells.filter((sh) => {
+          const core = ['cover', 'section', 'ending'].map((k) => resolveLocalPreview(sh.slides?.[k]));
+          return core.every(Boolean);
+        });
+        const letters = ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J', 'K', 'L'];
+        shells = (validShells.length > 0 ? validShells : shells).slice(0, limit).map((sh, idx) => ({
+          ...sh,
+          shellLabel: letters[idx] || String(idx + 1),
+        }));
+      }
+      const assetsDir = path.join(outDir, 'assets');
+      mkdirSync(assetsDir, { recursive: true });
+      for (let i = 0; i < shells.length; i++) {
+        const sh = shells[i];
+        const rowItems = [];
+        const keys = sh.slides?.agenda ? ['cover', 'agenda', 'section', 'ending'] : ['cover', 'section', 'ending'];
+        keys.forEach((k, colIdx) => {
+          const sl = sh.slides?.[k];
+          if (!sl) return;
+          const localPath = resolveLocalPreview(sl);
+          if (localPath && !pathById.has(sl.slideId)) previewsReady++;
+          if (localPath) {
+            const dest = path.join(assetsDir, `${sl.slideId}.png`);
+            copyFileSync(localPath, dest);
+            sl.localPreviewPath = dest;
+          }
+          rowItems.push({ label: `${i + 1}-${colIdx + 1}`, path: sl.localPreviewPath || null });
+        });
+        const stripPath = path.join(outDir, `shell_${sh.shellLabel}.png`);
+        const strip = buildLabeledRowGridPng({ rows: [{ rowLabel: String(i + 1), items: rowItems }], outPath: stripPath, cellW: 360, cellH: 202 });
+        if (strip) sh.stripPngPath = strip.outPath;
+        trioRows.push({ rowLabel: String(i + 1), items: rowItems });
+      }
+    } else if (explicitDecks.length === 0) {
+      shells = shells.slice(0, limit);
+    }
+
+    if (customLabels.length > 0 && explicitDecks.length === 0) {
+      shells.forEach((sh, i) => {
+        if (customLabels[i]) sh.styleTitle = customLabels[i];
+      });
+    }
+
+    let trioSheet = null;
+    if (trioRows.length > 0) {
+      trioSheet = buildLabeledRowGridPng({ rows: trioRows, outPath: trioPngOut, cellW: 340, cellH: 192 });
+    }
+
+    const payload = {
+      ok: true,
+      schemaVersion: '2.3',
+      curated: Boolean(explicitDecks.length > 0),
+      detectedScenario: res.detectedScenario || null,
+      styleQuery: res.styleQuery || styleQuery || null,
+      totalEligibleDecks: res.totalEligibleDecks || 0,
+      previewsReady,
+      trioPngPath: trioSheet?.outPath || null,
+      outPath: outJson,
+      shells,
+    };
+    writeFileSync(outJson, JSON.stringify(payload, null, 2), 'utf8');
+    console.log(JSON.stringify(payload, null, 2));
+    return payload;
+  }
+
+  if (cmd === 'batch-search') {
+    const planPath = String(flags.plan || 'YuanMouPPT/pages.json');
+    const boardOut = String(flags.board || 'YuanMouPPT/selection_board.html');
+    const jsonOut = String(flags.out || 'YuanMouPPT/batch_candidates.json');
+    const rawPlanText = readFileSync(planPath, 'utf8');
+    const plan = JSON.parse(rawPlanText);
+
+    // ADR-030 Machine Guard: If a sibling `gaps_report.json` exists, verify it matches current `pages.json`
+    // (page count + SHA-256) so AE/scripts can NEVER hand-edit pages.json while bypassing M1 `audit-gaps`!
+    if (flags['allow-stale-gaps'] !== true) {
+      const siblingGapsPath = path.join(path.dirname(path.resolve(planPath)), 'gaps_report.json');
+      if (existsSync(siblingGapsPath)) {
+        try {
+          const gaps = JSON.parse(readFileSync(siblingGapsPath, 'utf8'));
+          const actualCount = Array.isArray(plan.pages) ? plan.pages.length : 0;
+          const mdCountMatch = String(gaps.gapFeedbackMarkdown || '').match(/总页数[：:]\s*(\d+)\s*页/);
+          const recordedCount = typeof gaps.planPagesCount === 'number'
+            ? gaps.planPagesCount
+            : (mdCountMatch ? Number(mdCountMatch[1]) : null);
+          const actualSha = createHash('sha256').update(rawPlanText).digest('hex');
+          const countMismatch = recordedCount !== null && recordedCount !== actualCount;
+          const shaMismatch = Boolean(gaps.planSha256 && gaps.planSha256 !== actualSha);
+          if (countMismatch || shaMismatch) {
+            throw new Error(
+              `STALE_GAPS_REPORT: ${path.basename(planPath)} 当前为 ${actualCount} 页，但同目录 gaps_report.json 仍停留在旧版（${recordedCount ?? '?'} 页）。请交由 M1 策略总监同步重跑 validate-plan 与 audit-gaps 刷新账本（或显式传 --allow-stale-gaps）。`,
+            );
+          }
+        } catch (err) {
+          if (String(err?.message || '').startsWith('STALE_GAPS_REPORT:')) throw err;
+        }
+      }
+    }
+    // ADR-009: Default Top-3 board cards & preview downloads; wide pure-text recall pool (default 10)
+    const limit = flags.limit ? Math.max(1, Number(flags.limit)) : 3;
+    const recallPool = Math.max(limit, flags['recall-pool'] ? Number(flags['recall-pool']) : 10);
+    const preferredTonePolarity = flags.tone ? String(flags.tone) : plan.tonePolarity || undefined;
+    const globalStyleQuery = String(flags['style-query'] || flags['visual-query'] || plan.styleQuery || '').trim();
+    const anchorDeckHash = flags['anchor-deck']
+      ? String(flags['anchor-deck']).trim()
+      : (plan.anchorDeckHash ? String(plan.anchorDeckHash).trim() : null);
+    const anchorShell = anchorDeckHash && existsSync(dbPath) ? lookupDeckShellSlides(dbPath, anchorDeckHash) : null;
+
+    // ADR-028: Support `--pages P07,P12` and `--reselect-from <selections.json>` partial re-selection loop
+    let preselectedMap = {};
+    const targetPageSet = new Set();
+    if (flags.page) targetPageSet.add(String(flags.page).trim());
+    if (flags.pages) {
+      for (const tok of String(flags.pages).split(',').map((s) => s.trim()).filter(Boolean)) {
+        targetPageSet.add(tok);
+      }
+    }
+    const excludeSlideIds = flags.exclude
+      ? String(flags.exclude).split(',').map((s) => s.trim()).filter(Boolean)
+      : [];
+    const excludeSet = new Set(excludeSlideIds);
+
+    let reselectFromUsed = false;
+    let prevBatchObj = null;
+    if (existsSync(jsonOut)) {
+      try { prevBatchObj = JSON.parse(readFileSync(jsonOut, 'utf8')); } catch { prevBatchObj = null; }
+    }
+    if (flags['reselect-from'] && existsSync(String(flags['reselect-from']))) {
+      reselectFromUsed = true;
+      const selObj = JSON.parse(readFileSync(String(flags['reselect-from']), 'utf8'));
+      if (selObj && typeof selObj === 'object') {
+        if (selObj.selected && typeof selObj.selected === 'object') {
+          preselectedMap = { ...selObj.selected };
+        }
+        const reselectList = Array.isArray(selObj.reselect) ? selObj.reselect.map((x) => String(x).trim()).filter(Boolean) : [];
+        for (const pid of reselectList) targetPageSet.add(pid);
+        // Auto-exclude ALL previously shown candidates on reselect pages so rejected cards never repeat
+        if (reselectList.length > 0 && prevBatchObj) {
+          const reselectSet = new Set(reselectList);
+          for (const oldP of prevBatchObj.pages || []) {
+            if (reselectSet.has(String(oldP.pageId)) || reselectSet.has(String(oldP.slideIndex))) {
+              for (const c of oldP.candidates || []) {
+                if (c?.slideId) {
+                  excludeSet.add(c.slideId);
+                  if (!excludeSlideIds.includes(c.slideId)) excludeSlideIds.push(c.slideId);
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+
+    const hasPartialFilter = targetPageSet.size > 0;
+    const groupedAllPages = assignSharedLayoutGroups(plan.pages || []);
+    const pagesToSearch = reselectFromUsed && targetPageSet.size === 0
+      ? []
+      : groupedAllPages.filter((p) => {
+          if (!hasPartialFilter) return true;
+          return targetPageSet.has(String(p.pageId || '')) || targetPageSet.has(String(p.slideIndex));
+        });
+
+    const globalVectorOnly = flags['vector-only'] === true;
+    const explicitScenario = flags.scenario ? String(flags.scenario) : (plan.deckScenario || undefined);
+    const deckScopeHashes = flags['deck-scope']
+      ? String(flags['deck-scope']).split(',').map((s) => s.trim()).filter(Boolean)
+      : [];
+    const resolvedAnchorHash = anchorShell?.deckHash || anchorDeckHash || null;
+    const targetContentPages = pagesToSearch.filter((p) => {
+      const pt = String(p.pageType || 'content').trim().toLowerCase();
+      return pt !== 'cover' && pt !== 'section' && pt !== 'ending' && pt !== 'agenda' && pt !== 'toc';
+    });
+
+    // ADR-045: 3-Tier Scope Router (`direct` | `inherit` | `cohesive_pool`) + Gap-Driven 1-2 Companion Deck Pool
+    const scopeMode = resolveSelectionScopeMode({
+      targetContentCount: targetContentPages.length,
+      hasExplicitDeckScope: deckScopeHashes.length > 0,
+      hasPartialFilter,
+      reselectFromUsed,
+      prevCohesivePool: prevBatchObj?.cohesivePool || null,
+      resolvedAnchorDeckHash: resolvedAnchorHash,
+      disableCompanionPool: flags['no-companion-pool'] === true,
+    });
+    const cohesivePool = (scopeMode === 'cohesive_pool' || scopeMode === 'inherit') && existsSync(dbPath)
+      ? buildCohesiveCompanionPool(dbPath, {
+          contentPages: pagesToSearch,
+          normalizeFn: normalizePageStructuralIntent,
+          anchorDeckHash: resolvedAnchorHash,
+          anchorShell,
+          explicitTone: preferredTonePolarity || null,
+          styleQuery: globalStyleQuery,
+          scenario: explicitScenario,
+          prevPool: prevBatchObj?.cohesivePool || null,
+          mode: scopeMode,
+        })
+      : null;
+    const useCohesivePool = Boolean(
+      cohesivePool &&
+      (cohesivePool.poolHashes.length >= 2 ||
+        (cohesivePool.poolHashes.length === 1 && cohesivePool.anchorDeckHash &&
+          ((cohesivePool.anchorCoverage?.tables || 0) + (cohesivePool.anchorCoverage?.photoSplits || 0) + (cohesivePool.anchorCoverage?.archetypes?.length || 0)) >= 4)),
+    );
+    const corePoolSet = useCohesivePool ? new Set(cohesivePool.poolHashes) : new Set();
+    const companionHashSet = useCohesivePool ? new Set((cohesivePool.companionDecks || []).map((d) => d.deckHash)) : new Set();
+    const effectiveTonePolarity = preferredTonePolarity || (useCohesivePool ? cohesivePool.contentPolarity : undefined) || undefined;
+    const effectiveTargetHue = (useCohesivePool ? cohesivePool.contentHueFamily : null) ||
+      detectHueFamilyFromVisualFields(
+        globalStyleQuery,
+        anchorShell?.cover?.background,
+        anchorShell?.cover?.toneChrome,
+        anchorShell?.cover?.visualTraits,
+        anchorShell?.cover?.rawVisual,
+      );
+    let sessionChromeFamily = (useCohesivePool ? cohesivePool.contentChromeFamily : null) ||
+      (anchorShell?.cover?.toneChrome ? extractChromeFamily(anchorShell.cover.toneChrome) : null);
+
+    const preferredDeckHashes = [];
+    if (useCohesivePool) {
+      preferredDeckHashes.push(...cohesivePool.poolHashes);
+    } else {
+      if (anchorShell?.deckHash) preferredDeckHashes.push(anchorShell.deckHash);
+      if (Array.isArray(plan.borrowedDecks)) {
+        for (const bd of plan.borrowedDecks) {
+          const h = typeof bd === 'string' ? bd : bd?.deckHash;
+          if (h && !preferredDeckHashes.includes(h)) preferredDeckHashes.push(h);
+        }
+      }
+      for (const p of plan.pages || []) {
+        const h = p.borrowedFrom?.deckHash;
+        if (h && !preferredDeckHashes.includes(h)) preferredDeckHashes.push(h);
+      }
+    }
+    const recentArchetypes = [];
+    // ADR-036 + ADR-045: Progressive count-based soft penalty inside cohesive_pool (avoids exhausting 2-3 deck pools
+    // or flat-offset clone-stamping); strict Rank-#1 hard dedupe retained for direct full-library mode.
+    const usedContentTopSlideIds = new Set(Object.values(preselectedMap || {}).map((s) => String(s).trim()).filter(Boolean));
+    const usedContentTopCount = new Map();
+    for (const sid of usedContentTopSlideIds) usedContentTopCount.set(sid, 1);
+    const softSeenRunnerUpSlideIds = new Set();
+    const sharedGroupLeadTopByGroup = new Map();
+    const escapePages = [];
+    const escapeCap = Math.max(1, Math.ceil(targetContentPages.length * 0.20));
+    if (hasPartialFilter && prevBatchObj) {
+      for (const oldP of prevBatchObj.pages || []) {
+        const isTarget = targetPageSet.has(String(oldP.pageId)) || targetPageSet.has(String(oldP.slideIndex));
+        if (isTarget || oldP.shellLocked) continue;
+        const oldCands = Array.isArray(oldP.candidates) ? oldP.candidates : [];
+        if (oldCands[0]?.slideId) {
+          const s0 = String(oldCands[0].slideId);
+          usedContentTopSlideIds.add(s0);
+          usedContentTopCount.set(s0, (usedContentTopCount.get(s0) || 0) + 1);
+        }
+        for (let ci = 1; ci < oldCands.length; ci++) {
+          if (oldCands[ci]?.slideId) softSeenRunnerUpSlideIds.add(String(oldCands[ci].slideId));
+        }
+      }
+    }
+    const planStyle = flags.style ? String(flags.style) : (plan.styleProfile || plan.deckScenario || undefined);
+    const qualityMap = loadObjectiveItemQualityMap(flags['quality-db'] ? String(flags['quality-db']) : undefined);
+
+    const batchResults = pagesToSearch.map((p) => {
+      // ADR-025: deterministically normalize Chinese/English logicType & custom topology into exact archetype/diagramFamily
+      const norm = normalizePageStructuralIntent(p);
+      const targetImages = resolveTargetImagesCount(p);
+      // ADR-044: When M1 writes comparison_table with usesTable=false & photos needed (e.g. side-by-side dual game cards),
+      // route to matrix_grid so Excel tables don't hijack visual 2-column comparison slides.
+      const effectiveArchetype = (norm.archetype === 'comparison_table' && p.topology?.usesTable === false && (targetImages ?? 0) >= 1)
+        ? 'matrix_grid'
+        : norm.archetype;
+      const effectiveDiagram = norm.diagramFamily;
+      const capacityTier = norm.capacityTier || undefined;
+      const targetNodeCount = Number(p.topology?.cardCount || p.topology?.nodeCount || 0) || undefined;
+      const pagePreferredDecks = (!useCohesivePool && p.borrowedFrom?.deckHash)
+        ? [p.borrowedFrom.deckHash, ...preferredDeckHashes.filter((h) => h !== p.borrowedFrom.deckHash)]
+        : preferredDeckHashes;
+      const pageTypeLow = String(p.pageType || 'content').trim().toLowerCase();
+      const isHeroOrAgenda = pageTypeLow === 'cover' || pageTypeLow === 'section' || pageTypeLow === 'ending' || pageTypeLow === 'agenda' || pageTypeLow === 'toc';
+
+      // ADR-028: When `--anchor-deck` already locked the Visual Shell at Pause #1, lock Cover / Section / Ending
+      // (and Agenda if the shell includes one) in-place directly — NEVER make the user re-pick shells at Pause #2!
+      if (anchorShell && isHeroOrAgenda) {
+        const shellKey = pageTypeLow === 'cover'
+          ? 'cover'
+          : (pageTypeLow === 'section' ? 'section' : (pageTypeLow === 'ending' ? 'ending' : 'agenda'));
+        const allowLockAgenda = shellKey !== 'agenda' || flags['unlock-agenda'] !== true;
+        const shellSlide = allowLockAgenda ? anchorShell[shellKey] : null;
+        if (shellSlide && !excludeSet.has(shellSlide.slideId)) {
+          const lockedCand = {
+            ...shellSlide,
+            score: 100,
+            fromAnchorShell: true,
+            sameScenarioMatch: true,
+          };
+          return {
+            pageId: p.pageId || `p${String(p.slideIndex).padStart(2, '0')}`,
+            slideIndex: p.slideIndex,
+            title: p.title,
+            pageType: p.pageType || 'content',
+            pageRole: p.pageRole,
+            archetype: effectiveArchetype,
+            diagramFamily: effectiveDiagram ?? null,
+            visualRelation: p.visualRelation || null,
+            capacityTier: capacityTier || null,
+            hardEntities: Array.isArray(p.hardEntities) ? p.hardEntities : [],
+            shellLocked: true,
+            recallPoolEvaluated: 1,
+            candidates: [lockedCand],
+            _reserveCandidates: [],
+          };
+        }
+      }
+
+      const groupKey = p.sharedLayoutGroup ? String(p.sharedLayoutGroup) : null;
+      const groupLeadTopId = groupKey ? sharedGroupLeadTopByGroup.get(groupKey) : null;
+      const useScopedPoolForPage = useCohesivePool && !isHeroOrAgenda;
+      const pageExcludeIds = (isHeroOrAgenda || useScopedPoolForPage)
+        ? excludeSlideIds
+        : [...new Set([...excludeSlideIds, ...usedContentTopSlideIds].filter((id) => !groupLeadTopId || id !== groupLeadTopId))];
+      const pageSoftPenalizeIds = (isHeroOrAgenda || useScopedPoolForPage)
+        ? []
+        : [...softSeenRunnerUpSlideIds].filter((id) => !groupLeadTopId || id !== groupLeadTopId);
+      const pageSoftPenaltyMap = useScopedPoolForPage
+        ? new Map([...usedContentTopCount.entries()].filter(([id]) => !groupLeadTopId || id !== groupLeadTopId).map(([id, cnt]) => [id, Math.min(24, cnt * 8)]))
+        : null;
+
+      const pageSearchOpts = {
+        pageType: p.pageType,
+        pageRole: p.pageRole,
+        archetype: effectiveArchetype,
+        diagramFamily: effectiveDiagram,
+        styleProfile: p.styleProfile || planStyle,
+        scenario: explicitScenario,
+        deckScenario: plan.deckScenario,
+        deckScopeHashes: useScopedPoolForPage ? cohesivePool.poolHashes : deckScopeHashes,
+        relaxMmrDeckLock: useScopedPoolForPage,
+        anchorDeckHash: cohesivePool?.anchorDeckHash || resolvedAnchorHash,
+        styleQuery: globalStyleQuery || undefined,
+        targetHueFamily: effectiveTargetHue || undefined,
+        visualQuery: [globalStyleQuery, norm.inferredKeywords].filter(Boolean).join(' '),
+        capacityTier,
+        minTextSlots: norm.minTextSlots,
+        targetNodeCount,
+        targetImages,
+        vectorOnly: globalVectorOnly || p.vectorOnly === true,
+        preferredTonePolarity: effectiveTonePolarity,
+        strictTonePolarity: flags['strict-tone'] === true,
+        strictHeroTone: flags['strict-hero-tone'] === true,
+        preferredDeckHashes: pagePreferredDecks,
+        sessionChromeFamily,
+        recentArchetypes,
+        excludeSlideIds: pageExcludeIds,
+        softPenalizeSlideIds: pageSoftPenalizeIds,
+        softPenaltyMap: pageSoftPenaltyMap,
+        minStars: flags['min-stars'] !== undefined ? Number(flags['min-stars']) : undefined,
+        limit: recallPool,
+      };
+      let fullPool = [];
+      let coreAdequate = false;
+      if (useScopedPoolForPage && existsSync(dbPath)) {
+        ({ fullPool, coreAdequate } = runCohesivePoolSearchForPage({
+          dbPath,
+          searchFn: searchSlidesV2,
+          page: p,
+          pageSearchOpts,
+          companionHashSet,
+          effectiveArchetype,
+          capacityTier,
+          targetImages,
+          effectiveTonePolarity,
+          reselectFromUsed,
+          limit,
+          recallPool,
+          excludeSlideIds,
+          escapePages,
+          escapeCap,
+        }));
+      } else {
+        fullPool = [...((existsSync(dbPath) ? searchSlidesV2(dbPath, pageSearchOpts) : { candidates: [] }).candidates || [])];
+      }
+
+      // ADR-026 + ADR-036 + ADR-045 (Quality & Pool-Gated M1 Pass-Through):
+      const borrowedSlideId = p.borrowedFrom?.contentPageId ? String(p.borrowedFrom.contentPageId) : null;
+      if (borrowedSlideId && !excludeSet.has(borrowedSlideId) && !qualityMap.get(borrowedSlideId)?.blacklisted && existsSync(dbPath)) {
+        const existingIdx = fullPool.findIndex((c) => c.slideId === borrowedSlideId);
+        let m1Cand = null;
+        if (existingIdx >= 0) {
+          [m1Cand] = fullPool.splice(existingIdx, 1);
+        } else {
+          m1Cand = lookupSlideById(dbPath, borrowedSlideId, pageSearchOpts);
+          if (m1Cand && m1Cand.score === undefined) m1Cand.score = 72;
+        }
+        if (m1Cand) {
+          const m1Stars = Number(m1Cand.stars || 0);
+          if (m1Stars <= 1 || hasSevereDefect(m1Cand)) m1Cand = null;
+        }
+        let m1PoolVerdict = 'keep_normal';
+        if (m1Cand && useScopedPoolForPage) {
+          m1PoolVerdict = evaluateM1PassThroughInPool(m1Cand, {
+            corePoolSet,
+            targetPolarity: effectiveTonePolarity || null,
+            targetHueFamily: effectiveTargetHue || null,
+            coreAdequate,
+          }).action;
+          if (m1PoolVerdict === 'drop') m1Cand = null;
+        }
+        if (m1Cand) {
+          m1Cand.fromM1Reference = true;
+          m1Cand.m1SlotPassThrough = true;
+          const m1Stars = Number(m1Cand.stars || 0);
+          const pageWantsPhoto = effectiveArchetype === 'evidence_showcase' || String(p.pageRole || '').trim() === '内容示例' || String(p.pageRole || '').trim() === '案例展示';
+          const photoMismatch = pageTypeLow === 'content' && !pageWantsPhoto && isPhotoDumpSlide(m1Cand);
+          const m1Arch = String(m1Cand.archetype || '').trim().toLowerCase();
+          const archMismatch = Boolean(
+            pageTypeLow === 'content' &&
+            effectiveArchetype &&
+            effectiveArchetype !== 'editorial_freeform' &&
+            effectiveArchetype !== 'hero_statement' &&
+            m1Arch &&
+            m1Arch !== effectiveArchetype &&
+            !(effectiveArchetype === 'comparison_table' && m1Arch === 'comparison_table') &&
+            !(effectiveArchetype === 'event_rundown' && m1Arch === 'process_pipeline'),
+          );
+          const isLowQualityOrMismatch = m1PoolVerdict === 'demote_reference' || m1Stars < 3 || photoMismatch || (archMismatch && m1Stars < 4);
+          if (isLowQualityOrMismatch && fullPool.length > 0) {
+            m1Cand.m1DemotedReference = true;
+            const insertAt = Math.min(Math.max(1, limit - 1), fullPool.length);
+            fullPool.splice(insertAt, 0, m1Cand);
+          } else {
+            m1Cand.m1DemotedReference = false;
+            fullPool.unshift(m1Cand);
+          }
+        }
+      }
+
+      const widePoolCount = fullPool.length;
+      const candidates = fullPool.slice(0, limit);
+      const reserveCandidates = fullPool.slice(limit, recallPool);
+
+      const top = candidates[0];
+      if (!isHeroOrAgenda && top?.slideId) {
+        usedContentTopSlideIds.add(top.slideId);
+        usedContentTopCount.set(top.slideId, (usedContentTopCount.get(top.slideId) || 0) + 1);
+        if (groupKey && !sharedGroupLeadTopByGroup.has(groupKey)) {
+          sharedGroupLeadTopByGroup.set(groupKey, top.slideId);
+        }
+      }
+      if (!isHeroOrAgenda && !useScopedPoolForPage) {
+        for (let ci = 1; ci < candidates.length; ci++) {
+          if (candidates[ci]?.slideId) softSeenRunnerUpSlideIds.add(candidates[ci].slideId);
+        }
+      }
+      if (!useCohesivePool && !anchorShell && top?.deckHash && Number(top.stars || 0) >= 4 && !preferredDeckHashes.includes(top.deckHash)) {
+        preferredDeckHashes.push(top.deckHash);
+      }
+      if (!sessionChromeFamily && top?.toneChrome) {
+        sessionChromeFamily = extractChromeFamily(top.toneChrome);
+      }
+      if (top?.archetype) {
+        recentArchetypes.push(top.archetype);
+      }
+      return {
+        pageId: p.pageId || `p${String(p.slideIndex).padStart(2, '0')}`,
+        slideIndex: p.slideIndex,
+        title: p.title,
+        pageType: p.pageType || 'content',
+        pageRole: p.pageRole,
+        archetype: effectiveArchetype,
+        diagramFamily: effectiveDiagram ?? null,
+        visualRelation: p.visualRelation || null,
+        capacityTier: capacityTier || null,
+        hardEntities: Array.isArray(p.hardEntities) ? p.hardEntities : [],
+        ...(p.borrowedFrom ? { borrowedFrom: p.borrowedFrom } : {}),
+        recallPoolEvaluated: widePoolCount,
+        ...(p.sharedLayoutGroup ? {
+          sharedLayoutGroup: p.sharedLayoutGroup,
+          sharedGroupLabel: p.sharedGroupLabel,
+          sharedGroupMembers: p.sharedGroupMembers,
+          isSharedGroupLead: p.isSharedGroupLead,
+        } : {}),
+        candidates,
+        _reserveCandidates: reserveCandidates,
+      };
+    });
+
+    let previewsDownloaded = 0;
+    let previewBackfills = 0;
+    const boardAssetsDir = path.join(path.dirname(path.resolve(boardOut)), 'board_assets');
+    if (flags['no-previews'] !== true) {
+      const fetchPreviewBatch = async (items) => {
+        if (items.length === 0) return new Map();
+        const dlResults = await downloadPreviewsWithConcurrency(items, cacheDir, previewDlOpts);
+        const map = new Map();
+        for (const r of dlResults) {
+          if (r?.path && existsSync(r.path)) {
+            map.set(r.slideId, r.path);
+            if (r.status === 'downloaded' || r.status === 'cached') previewsDownloaded++;
+          }
+        }
+        return map;
+      };
+
+      const attachPreview = (c, pathById) => {
+        let cached = pathById.get(c.slideId) || null;
+        if (!cached && c.previewLocator && !/^https?:\/\//i.test(c.previewLocator) && existsSync(c.previewLocator)) {
+          cached = c.previewLocator;
+          previewsDownloaded++;
+        }
+        c.localPreviewPath = cached;
+        if (cached) {
+          mkdirSync(boardAssetsDir, { recursive: true });
+          const destFile = `${c.slideId}.png`;
+          copyFileSync(cached, path.join(boardAssetsDir, destFile));
+          c.boardAssetRelPath = `board_assets/${destFile}`;
+          return true;
+        }
+        return Boolean(c.previewLocator && /^https?:\/\//i.test(c.previewLocator));
+      };
+
+      const uniqueItemsMap = new Map();
+      for (const page of batchResults) {
+        for (const c of page.candidates) {
+          if (!uniqueItemsMap.has(c.slideId)) uniqueItemsMap.set(c.slideId, c);
+        }
+      }
+      const primaryPathById = await fetchPreviewBatch(Array.from(uniqueItemsMap.values()));
+
+      // R9 (ADR-021): Auto-backfill from Top-10 reserve pool whenever a Top-3 candidate 404s on preview download
+      const backfillQueueMap = new Map();
+      const pagesNeedingBackfill = [];
+      for (const page of batchResults) {
+        const okList = [];
+        let missingSlots = 0;
+        for (const c of page.candidates) {
+          if (attachPreview(c, primaryPathById)) okList.push(c);
+          else missingSlots++;
+        }
+        if (missingSlots > 0 && Array.isArray(page._reserveCandidates) && page._reserveCandidates.length > 0) {
+          const reserveSlice = page._reserveCandidates.slice(0, missingSlots + 2);
+          for (const rc of reserveSlice) {
+            if (!backfillQueueMap.has(rc.slideId)) backfillQueueMap.set(rc.slideId, rc);
+          }
+          pagesNeedingBackfill.push({ page, okList, missingSlots, reserveSlice });
+        }
+      }
+      if (backfillQueueMap.size > 0) {
+        const reservePathById = await fetchPreviewBatch(Array.from(backfillQueueMap.values()));
+        for (const entry of pagesNeedingBackfill) {
+          const seen = new Set(entry.okList.map((c) => c.slideId));
+          for (const rc of entry.reserveSlice) {
+            if (entry.okList.length >= limit) break;
+            if (seen.has(rc.slideId)) continue;
+            if (attachPreview(rc, reservePathById)) {
+              entry.okList.push(rc);
+              seen.add(rc.slideId);
+              previewBackfills++;
+            }
+          }
+          if (entry.okList.length > 0) {
+            entry.page.candidates = entry.okList;
+          }
+        }
+      }
+    }
+    for (const page of batchResults) {
+      delete page._reserveCandidates;
+    }
+
+    let finalPages = batchResults;
+    if ((hasPartialFilter || reselectFromUsed) && existsSync(jsonOut)) {
+      try {
+        const prev = JSON.parse(readFileSync(jsonOut, 'utf8'));
+        if (Array.isArray(prev?.pages) && prev.pages.length > 0) {
+          const updatedByKey = new Map();
+          for (const r of batchResults) {
+            updatedByKey.set(String(r.pageId), r);
+            updatedByKey.set(String(r.slideIndex), r);
+          }
+          let replaced = false;
+          finalPages = prev.pages.map((oldP) => {
+            const match = updatedByKey.get(String(oldP.pageId)) || updatedByKey.get(String(oldP.slideIndex));
+            if (match) {
+              replaced = true;
+              return match;
+            }
+            return oldP;
+          });
+          if (!replaced && batchResults.length > 0) {
+            finalPages = [...prev.pages, ...batchResults];
+          }
+        }
+      } catch {
+        finalPages = batchResults;
+      }
+    }
+
+    const persistedCohesivePool = useCohesivePool
+      ? { ...cohesivePool, escapePages: [...new Set([...(prevBatchObj?.cohesivePool?.escapePages || []), ...escapePages])] }
+      : (prevBatchObj?.cohesivePool && (hasPartialFilter || reselectFromUsed) ? prevBatchObj.cohesivePool : null);
+
+    mkdirSync(path.dirname(path.resolve(jsonOut)), { recursive: true });
+    writeFileSync(
+      jsonOut,
+      JSON.stringify({
+        schemaVersion: '2.3',
+        ...(anchorShell ? { anchorDeckHash: anchorShell.deckHash, anchorDeckFileName: anchorShell.fileName } : (anchorDeckHash ? { anchorDeckHash } : {})),
+        ...(globalStyleQuery ? { styleQuery: globalStyleQuery } : {}),
+        ...(persistedCohesivePool ? { cohesivePool: persistedCohesivePool } : {}),
+        pages: finalPages,
+      }, null, 2),
+      'utf8',
+    );
+    const html = buildSelectionBoardHtml(finalPages, { boardOut, preselectedMap, cohesivePool: persistedCohesivePool });
+    mkdirSync(path.dirname(path.resolve(boardOut)), { recursive: true });
+    writeFileSync(boardOut, html, 'utf8');
+
+    // ADR-026 + ADR-028: Auto-stitch compact M2 Pre-Audit Contact Sheets focused on unlocked selectable pages
+    const auditSheets = [];
+    const pagesForAudit = finalPages.filter((pg) => !pg.shellLocked);
+    const auditTargetPages = pagesForAudit.length > 0 ? pagesForAudit : finalPages;
+    if (previewsDownloaded > 0 && flags['no-audit-sheets'] !== true) {
+      const boardBaseDir = path.dirname(path.resolve(boardOut));
+      const rowsPerSheet = 4;
+      for (let start = 0; start < auditTargetPages.length; start += rowsPerSheet) {
+        const slice = auditTargetPages.slice(start, start + rowsPerSheet);
+        const sheetIdx = Math.floor(start / rowsPerSheet) + 1;
+        const gridRows = slice.map((pg) => ({
+          rowLabel: String(pg.slideIndex ?? ''),
+          items: (pg.candidates || []).slice(0, limit).map((c, cIdx) => {
+            const imgAbs = c.boardAssetRelPath
+              ? path.join(boardBaseDir, c.boardAssetRelPath)
+              : (c.localPreviewPath || null);
+            return {
+              label: `${pg.slideIndex ?? '?'}-${cIdx + 1}`,
+              path: imgAbs && existsSync(imgAbs) ? imgAbs : null,
+            };
+          }),
+        }));
+        const sheetOut = path.join(boardBaseDir, `board_audit_sheet_${sheetIdx}.png`);
+        const built = buildLabeledRowGridPng({ rows: gridRows, outPath: sheetOut, cellW: 320, cellH: 180 });
+        if (built) {
+          auditSheets.push({
+            sheetIndex: sheetIdx,
+            path: built.outPath,
+            pageIds: slice.map((pg) => pg.pageId),
+          });
+        }
+      }
+    }
+
+    const shellLockedCount = finalPages.filter((pg) => pg.shellLocked).length;
+    const summary = {
+      ok: true,
+      boardLimitPerPage: limit,
+      recallPoolPerPage: recallPool,
+      ...(anchorShell ? { anchorDeckHash: anchorShell.deckHash, anchorDeckFileName: anchorShell.fileName } : {}),
+      pagesCount: finalPages.length,
+      shellLockedCount,
+      selectablePagesCount: finalPages.length - shellLockedCount,
+      updatedPagesCount: batchResults.length,
+      previewsReady: previewsDownloaded,
+      previewBackfills,
+      boardAssetsDir: previewsDownloaded > 0 ? boardAssetsDir : null,
+      auditSheets,
+      candidatesJson: path.resolve(jsonOut),
+      selectionBoardHtml: path.resolve(boardOut),
+      boardBytes: Buffer.byteLength(html, 'utf8'),
+    };
+    console.log(JSON.stringify(summary, null, 2));
+    return summary;
+  }
+
+  if (cmd === 'build-blueprint') {
+    const candidatesPath = String(flags.candidates || 'YuanMouPPT/batch_candidates.json');
+    const selectionsPath = flags.selections ? String(flags.selections) : null;
+    const outPath = String(flags.out || 'YuanMouPPT/deck_blueprint.json');
+    const refsOutDir = flags['refs-out']
+      ? path.resolve(String(flags['refs-out']))
+      : path.resolve(path.dirname(path.resolve(outPath)), 'refs');
+    const batch = JSON.parse(readFileSync(candidatesPath, 'utf8'));
+    const rawSelections = selectionsPath && existsSync(selectionsPath)
+      ? JSON.parse(readFileSync(selectionsPath, 'utf8'))
+      : {};
+
+    // ADR-028: Support structured `{ lockedShell, selected, reselect }`, `{ selections }`, and legacy flat maps
+    let selections = {};
+    if (rawSelections && typeof rawSelections === 'object') {
+      if (Array.isArray(rawSelections.reselect) && rawSelections.reselect.length > 0 && flags['allow-partial'] !== true) {
+        throw new Error(
+          `RESELECT_PENDING: selections.json 尚有 ${rawSelections.reselect.length} 页未勾选待重选 (${rawSelections.reselect.join(', ')})，请先执行 batch-search --reselect-from 重新选版（或显式传 --allow-partial）。`,
+        );
+      }
+      if (rawSelections.lockedShell || rawSelections.selected) {
+        selections = {
+          ...(rawSelections.lockedShell && typeof rawSelections.lockedShell === 'object' ? rawSelections.lockedShell : {}),
+          ...(rawSelections.selected && typeof rawSelections.selected === 'object' ? rawSelections.selected : {}),
+        };
+      } else if (rawSelections.selections && typeof rawSelections.selections === 'object') {
+        selections = { ...rawSelections.selections };
+      } else {
+        selections = { ...rawSelections };
+      }
+    }
+
+    const pagesList = batch.pages || [];
+    const candidateById = new Map();
+    for (const p of pagesList) {
+      for (const c of p.candidates || []) {
+        if (c?.slideId && !candidateById.has(c.slideId)) {
+          candidateById.set(c.slideId, c);
+        }
+      }
+    }
+
+    const groupLeadChosen = new Map();
+    for (const p of pagesList) {
+      const grp = p.sharedLayoutGroup;
+      if (!grp || groupLeadChosen.has(grp)) continue;
+      if (!p.isSharedGroupLead && pagesList.some((x) => x.sharedLayoutGroup === grp && x.isSharedGroupLead)) {
+        continue;
+      }
+      const leadPickedId = selections[String(p.pageId)]
+        || selections[String(p.slideIndex)]
+        || selections[`grp:${grp}`];
+      const leadChosen = (leadPickedId
+        ? ((p.candidates || []).find((c) => c.slideId === leadPickedId) || candidateById.get(leadPickedId))
+        : null) || p.candidates?.[0] || null;
+      if (leadChosen) groupLeadChosen.set(grp, leadChosen);
+    }
+
+    let refsLanded = 0;
+    const slides = pagesList.map((p) => {
+      const pickedId = selections[String(p.pageId)]
+        || selections[String(p.slideIndex)]
+        || (p.sharedLayoutGroup ? selections[`grp:${p.sharedLayoutGroup}`] : undefined);
+      let chosen = null;
+      if (pickedId) {
+        chosen = (p.candidates || []).find((c) => c.slideId === pickedId) || candidateById.get(pickedId) || null;
+      }
+      if (!chosen && p.sharedLayoutGroup && groupLeadChosen.has(p.sharedLayoutGroup)) {
+        chosen = groupLeadChosen.get(p.sharedLayoutGroup);
+      }
+      if (!chosen) {
+        chosen = p.candidates?.[0] || null;
+      }
+      const hardEntities = Array.isArray(p.hardEntities) ? p.hardEntities : [];
+      const templateSlotCapacity = estimateSlotCapacity(chosen);
+      const isMinimalistPage = ['cover', 'agenda', 'section', 'ending'].includes(String(p.pageType || '').toLowerCase());
+      const columnExpansionRequired =
+        !isMinimalistPage && templateSlotCapacity !== null && hardEntities.length > templateSlotCapacity;
+
+      const defaultPageId = `p${String(p.slideIndex).padStart(2, '0')}`;
+      const pageId = p.pageId || defaultPageId;
+      const hasCustomPageId = Boolean(p.pageId && p.pageId !== defaultPageId);
+      let refPngPath = null;
+      const cachedSrc = chosen?.localPreviewPath
+        || (chosen?.slideId ? path.join(cacheDir, `${chosen.slideId}.png`) : null);
+      if (cachedSrc && existsSync(cachedSrc)) {
+        mkdirSync(refsOutDir, { recursive: true });
+        const byPageId = path.join(refsOutDir, `${pageId}.png`);
+        const bySlideIdx = path.join(refsOutDir, `slide-${String(p.slideIndex).padStart(2, '0')}.png`);
+        copyFileSync(cachedSrc, byPageId);
+        if (bySlideIdx !== byPageId) copyFileSync(cachedSrc, bySlideIdx);
+        refPngPath = hasCustomPageId ? byPageId : bySlideIdx;
+        refsLanded++;
+      }
+
+      return {
+        pageId,
+        slideIndex: p.slideIndex,
+        title: p.title,
+        pageType: p.pageType || 'content',
+        pageRole: p.pageRole,
+        archetype: p.archetype,
+        diagramFamily: p.diagramFamily ?? null,
+        hardEntities,
+        ...(p.sharedLayoutGroup ? {
+          sharedLayoutGroup: p.sharedLayoutGroup,
+          sharedGroupLabel: p.sharedGroupLabel,
+          sharedGroupMembers: p.sharedGroupMembers,
+          isSharedGroupLead: p.isSharedGroupLead,
+        } : {}),
+        selectedTemplateId: chosen?.slideId || null,
+        transferability: chosen?.transferability ?? null,
+        transferabilityLabel: chosen?.transferabilityLabel ?? null,
+        templateSlotCapacity,
+        columnExpansionRequired,
+        entityDelta: templateSlotCapacity !== null ? hardEntities.length - templateSlotCapacity : 0,
+        tone_chrome: chosen?.toneChrome ?? null,
+        raw_layout: chosen?.rawLayout ?? null,
+        raw_visual: chosen?.rawVisual ?? null,
+        slot_v2: chosen?.slotV2 ?? null,
+        preview_locator: chosen?.previewLocator ?? null,
+        refPngPath,
+        precompiledIr: chosen?.precompiledIr ?? null,
+      };
+    });
+
+    const blueprint = { schemaVersion: '2.3', generatedAt: new Date().toISOString(), refsDir: refsLanded > 0 ? refsOutDir : null, slides };
+    mkdirSync(path.dirname(path.resolve(outPath)), { recursive: true });
+    writeFileSync(outPath, JSON.stringify(blueprint, null, 2), 'utf8');
+    console.log(JSON.stringify({ ok: true, outPath: path.resolve(outPath), slideCount: slides.length, refsLanded, refsDir: blueprint.refsDir }, null, 2));
+    return blueprint;
+  }
+
+  return printProviderCliHelp('help');
+}

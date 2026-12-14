@@ -1,8 +1,8 @@
 {
   "name": "@yuanmou/pptx-kit",
-  "version": "0.9.3",
-  "latestHighlights": "Gate precision & workflow hardening: cryptographic template-clone fingerprint exemptions, rotated AABB & layout/master bg inheritance, >=20pt headline_orphan_wrap & prioritized warnByCode, dual-metric photo-masked edge audit with anti-cheat cap, shard receipt aggregation & stale cleanup, PDF RGBA rebuild_assets extraction + self-check triage, local-board, charts fills alias & zero baseline, macOS system fontconfig | 门禁精准化与全链路加固：官方模板直拷几何指纹免误报、旋转AABB与母版背景继承、>=20pt大标题单字孤行升级fail与warnByCode优先级聚合、双口径去图结构边缘相似度（含防作弊上限）、分片回执自动聚合与失效清理、PDF自动自检降级与无损RGBA素材直提、本地选版看板local-board、图表fills别名与零基线、macOS系统fontconfig直连",
-  "description": "Agency-grade Editable PPTX Generator, 1:1 Screenshot/PDF Layout Compiler & Cross-Lingual ZH↔EN Deck Engine for Marketing Campaigns (IMC), Brand Strategy, Product Launches, and Executive Pitch Decks — 13,000+ commercial layouts, live .xlsx Excel charts, lossless .pptx surgery, zero npm dependencies",
+  "version": "1.0.0",
+  "latestHighlights": "4A 6-role physically-isolated PPTX engine, zero-login curated public trial library (13.4K v3.0-audited slides / 1,004 anonymous clusters / 183 visual shells), pure-JS vector PDF extractor & frozen PPTX mount | 4A 六岗物理隔离可编辑 PPTX 引擎、零登录去劣新版公共版式体验库（13,473 页真实 v3.0 星级 / 1,004 套匿名案簇 / 183 套视觉套壳）、纯 JS 矢量 PDF 提取与既有 PPTX 冻结挂载精修",
+  "description": "Agency-grade Editable PPTX Compiler, 1:1 Screenshot/PDF Layout Replica & Cross-Lingual ZH↔EN Deck Engine — 100% browser-isomorphic core, zero npm deps, zero Python",
   "keywords": [
     "ppt-generator",
     "ai-ppt",
@@ -29,7 +29,10 @@
   "type": "module",
   "author": "渊眸策略 (Yuanmou Strategy)",
   "exports": {
-    ".": "./packages/pptx-kit/index.mjs",
+    ".": "./packages/pptx-core/index.mjs",
+    "./core": "./packages/pptx-core/index.mjs",
+    "./cli": "./packages/pptx-cli/index.mjs",
+    "./legacy": "./packages/pptx-kit/index.mjs",
     "./providers": "./packages/pptx-kit/src/providers/index.mjs",
     "./finalizer": "./packages/pptx-kit/src/finalizer.mjs"
   },
@@ -37,6 +40,18 @@
     "node": ">=22.5.0"
   },
   "scripts": {
+    "test": "node --test tests/*.test.mjs",
+    "test:arch": "node --test tests/module-isolation.test.mjs",
+    "test:core": "node --test tests/compiler.test.mjs tests/xml-ast.test.mjs tests/zip.test.mjs tests/font-metrics.test.mjs tests/isomorphism.test.mjs",
+    "test:m0": "node --test tests/m0-intake.test.mjs",
+    "test:m1": "node --test tests/m1-strategy.test.mjs",
+    "test:m2": "node --test tests/m2-provider.test.mjs",
+    "test:m3": "node --test tests/m3-capsule.test.mjs",
+    "test:m4": "node --test tests/m4-copy.test.mjs",
+    "test:m5": "node --test tests/m5-qa.test.mjs",
+    "gate:dev": "node scripts/dev_gate.mjs",
+    "gate:full": "node scripts/dev_gate.mjs --full",
+    "gate:push": "node scripts/dev_gate.mjs --push-check",
     "sync:manifest": "node scripts/sync_skill_manifest.mjs",
     "release": "node scripts/release.mjs",
     "release:verify": "node scripts/release.mjs --verify-only",
@@ -48,7 +63,6 @@
     "pack:workbuddy": "node scripts/pack_workbuddy_marketplace.mjs",
     "showcase:m1": "node examples/m1-showcase/build_m1_showcase.mjs",
     "benchmark:m1": "node examples/m1-1to1-clone/build_1to1_clones.mjs",
-    "benchmark:m2": "node examples/m2-surgery-and-data/build_m2_benchmark.mjs",
-    "test:m3": "node examples/m3-finalizer-and-providers/verify_m3_and_providers.mjs"
+    "benchmark:m2": "node examples/m2-surgery-and-data/build_m2_benchmark.mjs"
   }
 }

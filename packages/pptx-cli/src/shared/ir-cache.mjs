@@ -1,0 +1,182 @@
+/**
+ * Local Precompiled IR Cache Flywheel (v1.0.0).
+ * Strictly zero static import of `m2-provider` or `node:sqlite` — only dynamically
+ * imports `../m2-provider/sqlite-v2.mjs` when an explicit writable `dbPath` is passed.
+ */
+
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+export function getIrCacheDir() {
+  if (process.env.YUANMOU_IR_CACHE_DIR && process.env.YUANMOU_IR_CACHE_DIR.trim()) {
+    return path.resolve(process.env.YUANMOU_IR_CACHE_DIR.trim());
+  }
+  return path.join(os.homedir(), '.yuanmou-ppt', 'ir-cache');
+}
+
+function safeCacheFileName(templateId) {
+  return String(templateId || 'unknown').replace(/[^a-zA-Z0-9._-]/g, '_');
+}
+
+/**
+ * Strip business-specific absolute paths & volatile page fields before caching a layout IR.
+ */
+export function sanitizeLayoutForIrCache(layoutObj) {
+  if (!layoutObj || typeof layoutObj !== 'object') return null;
+  const clone = JSON.parse(JSON.stringify(layoutObj));
+  delete clone.pageId;
+  delete clone.slideIndex;
+  delete clone.speakerNotes;
+  delete clone.authorizedGaps;
+  delete clone.dataPath;
+  delete clone.capsulePath;
+
+  const stripPaths = (node) => {
+    if (!node || typeof node !== 'object') return;
+    if (Array.isArray(node)) {
+      node.forEach(stripPaths);
+      return;
+    }
+    if (typeof node.src === 'string' && (path.isAbsolute(node.src) || node.src.includes('YuanMouPPT/') || node.src.includes('work/') || node.src.includes('assets/'))) {
+      delete node.src;
+      if (node.type === 'image') node.placeholder = true;
+    }
+    if (typeof node.imageSrc === 'string' && (path.isAbsolute(node.imageSrc) || node.imageSrc.includes('YuanMouPPT/') || node.imageSrc.includes('work/') || node.imageSrc.includes('assets/'))) {
+      delete node.imageSrc;
+    }
+    for (const v of Object.values(node)) stripPaths(v);
+  };
+  stripPaths(clone);
+  return clone;
+}
+
+const GENERIC_PLACEHOLDER_RE = /^(标题|副标题|正文|内容|占位|示例|模块|卡片|阶段|步骤|层级|目录|结论|要点|标签|数据|来源|页眉|页脚|备注|章节|核心|图标|图片|案例|说明|概要|概览|总结|\s|[0-9A-Za-z._:/\-·•|（）()【】\[\]])+$/;
+
+function extractNodePlainText(node) {
+  if (!node || typeof node !== 'object') return '';
+  if (typeof node.text === 'string') return node.text;
+  if (Array.isArray(node.paragraphs)) {
+    return node.paragraphs
+      .map((p) => {
+        if (typeof p === 'string') return p;
+        if (typeof p?.text === 'string') return p.text;
+        if (Array.isArray(p?.runs)) return p.runs.map((r) => (typeof r?.text === 'string' ? r.text : '')).join('');
+        return '';
+      })
+      .join(' ')
+      .trim();
+  }
+  return '';
+}
+
+/**
+ * Guard against IR cache poisoning: reject layouts containing unslotted non-decor CJK business copy
+ * so client-specific wording never contaminates the reusable template IR cache.
+ * @param {any} layoutObj
+ * @returns {{ clean: boolean, offendingNodes: Array<{ id: string, sample: string }> }}
+ */
+export function detectUnslottedBusinessCopy(layoutObj) {
+  const offendingNodes = [];
+  const walk = (node, inheritedSlotted = false) => {
+    if (!node || typeof node !== 'object') return;
+    if (Array.isArray(node)) {
+      node.forEach((n) => walk(n, inheritedSlotted));
+      return;
+    }
+    const isSlotted = inheritedSlotted || Boolean(node.slot || node.slotId || node.type === 'repeat');
+    const isDecor = Boolean(node.decor === true || node.isDecor === true || node.role === 'decor' || node.role === 'chrome');
+    if (!isSlotted && !isDecor) {
+      const txt = extractNodePlainText(node).trim();
+      if (txt && /[\u4e00-\u9fff]{4,}/.test(txt) && !GENERIC_PLACEHOLDER_RE.test(txt)) {
+        offendingNodes.push({ id: String(node.id || 'anonymous'), sample: txt.slice(0, 40) });
+      }
+    }
+    if (Array.isArray(node.children)) {
+      node.children.forEach((c) => walk(c, isSlotted));
+    }
+  };
+  if (Array.isArray(layoutObj?.nodes)) walk(layoutObj.nodes, false);
+  return { clean: offendingNodes.length === 0, offendingNodes };
+}
+
+export function hasLocalExtractedMediaDependency(layoutObj) {
+  let found = false;
+  const walk = (node) => {
+    if (found || !node || typeof node !== 'object') return;
+    if (Array.isArray(node)) { node.forEach(walk); return; }
+    if (node.type === 'image' && !node.slot && typeof node.src === 'string' && node.src.includes('extracted_media/')) {
+      found = true;
+      return;
+    }
+    if (Array.isArray(node.children)) node.children.forEach(walk);
+    if (node.itemTemplate) walk(node.itemTemplate);
+  };
+  if (Array.isArray(layoutObj?.nodes)) walk(layoutObj.nodes);
+  return found;
+}
+
+export function saveIrToLocalCache(templateId, layoutObj) {
+  if (!templateId || !layoutObj) return null;
+  if (hasLocalExtractedMediaDependency(layoutObj)) return null;
+  const guard = detectUnslottedBusinessCopy(layoutObj);
+  if (!guard.clean) return null;
+  const sanitized = sanitizeLayoutForIrCache(layoutObj);
+  if (!sanitized) return null;
+  const dir = getIrCacheDir();
+  mkdirSync(dir, { recursive: true });
+  const filePath = path.join(dir, `${safeCacheFileName(templateId)}.layout.json`);
+  writeFileSync(filePath, JSON.stringify({
+    ...sanitized,
+    _irCacheMeta: {
+      templateId: String(templateId),
+      cachedAt: new Date().toISOString(),
+    },
+  }, null, 2), 'utf8');
+  return filePath;
+}
+
+export function loadIrFromLocalCache(templateId) {
+  if (!templateId) return null;
+  const filePath = path.join(getIrCacheDir(), `${safeCacheFileName(templateId)}.layout.json`);
+  if (!existsSync(filePath)) return null;
+  try {
+    return JSON.parse(readFileSync(filePath, 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
+export async function harvestTemplateIr({ templateId, layoutObj, dbPath = null }) {
+  if (!templateId || !layoutObj) return { harvested: false };
+  if (hasLocalExtractedMediaDependency(layoutObj)) {
+    return {
+      harvested: false,
+      templateId: String(templateId),
+      reason: 'contains-local-extracted-media',
+    };
+  }
+  const guard = detectUnslottedBusinessCopy(layoutObj);
+  if (!guard.clean) {
+    return {
+      harvested: false,
+      templateId: String(templateId),
+      reason: 'unslotted-business-copy-rejected',
+      offendingNodes: guard.offendingNodes,
+    };
+  }
+  const cachePath = saveIrToLocalCache(templateId, layoutObj);
+  let dbHarvested = false;
+  if (dbPath && existsSync(dbPath)) {
+    try {
+      const sanitized = sanitizeLayoutForIrCache(layoutObj);
+      const { harvestPrecompiledIr } = await import('../m2-provider/sqlite-v2.mjs');
+      harvestPrecompiledIr({ dbPath, slideId: String(templateId), slideIr: sanitized });
+      dbHarvested = true;
+    } catch {
+      // Read-only or non-matching SQLite DB: silently skip without blocking delivery
+      dbHarvested = false;
+    }
+  }
+  return { harvested: Boolean(cachePath), templateId: String(templateId), cachePath, dbHarvested };
+}

@@ -14,10 +14,12 @@ node_modules/
 .env.*
 !.env.example
 *.local.mjs
+custom-providers-local.txt
 
 # Staging receipts & transient build outputs
 .yuanmou-finalizer/
 .codex-finalizer/
+YuanMouPPT/
 examples/*/output/
 examples/*/references/
 examples/*/assets/

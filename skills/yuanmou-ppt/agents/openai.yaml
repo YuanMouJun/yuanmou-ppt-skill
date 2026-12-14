@@ -1,7 +1,7 @@
 interface:
-  display_name: "Yuanmou PPT (Marketing, Pitch & 1:1 Editable PPTX)"
-  short_description: "Agency-grade editable .pptx generator, 13,000+ 4A campaign/business layouts, 1:1 screenshot/PDF vector replica, ZH-EN deck reflow & live .xlsx charts"
-  default_prompt: "Route this task per yuanmou-ppt (outline only / legacy .pptx surgery / cross-lingual ZH-EN spec reflow / 1:1 reference replica / from-scratch 13,000+ layout selection), build a 100% native editable .pptx in my target language, and run full QA verification."
+  display_name: "Yuanmou PPT v1.0 (4A 6-Role Editable PPTX Engine)"
+  short_description: "v1.0.0 0-dep 0-Python editable .pptx compiler: 6 physically-isolated 4A roles (M0-M5), cryptographic layout lock, pure-JS vector PDF extractor & frozen PPTX mount"
+  default_prompt: "Route this task per yuanmou-ppt v1.0.0 (Mother AE + M0-M5 6-role physical isolation), lazy-load only the active role manual, build a 100% native editable .pptx, and pass deterministic QA + independent visual audit."
 policy:
   products:
     - chatgpt
