@@ -97,17 +97,21 @@ test('Arch 2: cli/deck.mjs is a thin lazy dispatcher (<150 lines) with zero heav
   }
 });
 
-test('Arch 3: SKILL_DEV.md exists at repo root ONLY (never inside skills/yuanmou-ppt/) and ir-contracts.md < 7.5 KB', async () => {
-  assert.ok(existsSync(path.join(REPO_ROOT, 'SKILL_DEV.md')), 'Root SKILL_DEV.md must exist');
+test('Arch 3: Internal dev docs (SKILL_DEV.md / DECISIONS.md) NEVER exist in public repo and ir-contracts.md < 7.5 KB', async () => {
+  assert.equal(existsSync(path.join(REPO_ROOT, 'SKILL_DEV.md')), false, 'SKILL_DEV.md must NEVER exist in public repo root');
+  assert.equal(existsSync(path.join(REPO_ROOT, 'DECISIONS.md')), false, 'DECISIONS.md must NEVER exist in public repo root');
   const skillRoot = path.join(REPO_ROOT, 'skills', 'yuanmou-ppt');
-  const findSkillDev = async (dir) => {
+  const findForbiddenDevDoc = async (dir) => {
     for (const ent of await fs.readdir(dir, { withFileTypes: true })) {
       const full = path.join(dir, ent.name);
-      if (ent.isDirectory()) await findSkillDev(full);
-      else assert.notEqual(ent.name, 'SKILL_DEV.md', `SKILL_DEV.md must NEVER exist inside skills/yuanmou-ppt/: ${full}`);
+      if (ent.isDirectory()) await findForbiddenDevDoc(full);
+      else {
+        assert.notEqual(ent.name, 'SKILL_DEV.md', `SKILL_DEV.md must NEVER exist inside skills/yuanmou-ppt/: ${full}`);
+        assert.notEqual(ent.name, 'DECISIONS.md', `DECISIONS.md must NEVER exist inside skills/yuanmou-ppt/: ${full}`);
+      }
     }
   };
-  await findSkillDev(skillRoot);
+  await findForbiddenDevDoc(skillRoot);
 
   const irStat = await fs.stat(path.join(skillRoot, 'references', 'ir-contracts.md'));
   assert.ok(irStat.size < 7680, `ir-contracts.md must be < 7.5 KB (7680 bytes), got ${irStat.size} bytes`);

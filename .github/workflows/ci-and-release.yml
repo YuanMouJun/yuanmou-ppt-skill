@@ -28,7 +28,7 @@ jobs:
         with:
           node-version: "22"
 
-      - name: Run SKILL_DEV.md G01-G11 Dev Gate, Full Tests & Multi-Platform Bundle Audit
+      - name: Run G01-G13 Dev Gate, Full Tests & Multi-Platform Bundle Audit
         run: |
           npm run gate:dev
           node scripts/release.mjs --verify-only

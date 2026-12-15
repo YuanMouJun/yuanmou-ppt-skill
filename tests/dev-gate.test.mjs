@@ -20,7 +20,7 @@ test('Dev Gate (negative fault injection): catches mirror drift (G02), cross-rol
   const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'ym_devgate_neg_'));
   try {
     // Lightweight copy of repo files needed by G01-G11 (skipping .git/dist)
-    for (const item of ['package.json', 'SKILL_DEV.md', 'DECISIONS.md', 'packages', 'skills', 'scripts', 'tests']) {
+    for (const item of ['package.json', 'packages', 'skills', 'scripts', 'tests']) {
       await fs.cp(path.join(REPO_ROOT, item), path.join(tmp, item), {
         recursive: true,
         filter: (src) => !src.endsWith('.DS_Store') && !src.includes(`${path.sep}dist${path.sep}`),
@@ -36,7 +36,8 @@ test('Dev Gate (negative fault injection): catches mirror drift (G02), cross-rol
     const origM1 = await fs.readFile(m1File, 'utf8');
     await fs.writeFile(m1File, `import '../m2-provider/recsys.mjs';\n${origM1}`, 'utf8');
 
-    // 3. Inject G06 SKILL_DEV.md leak inside skills/yuanmou-ppt/
+    // 3. Inject G06 internal dev doc leak into public repo root & skills/yuanmou-ppt/
+    await fs.writeFile(path.join(tmp, 'SKILL_DEV.md'), '# leaked internal dev doc\n', 'utf8');
     await fs.writeFile(path.join(tmp, 'skills', 'yuanmou-ppt', 'SKILL_DEV.md'), '# leaked dev doc\n', 'utf8');
 
     // 4. Inject G09 host absolute path leak

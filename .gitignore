@@ -16,6 +16,10 @@ node_modules/
 *.local.mjs
 custom-providers-local.txt
 
+# Never commit internal dev manuals or ADR logs into the public repository!
+SKILL_DEV.md
+DECISIONS.md
+
 # Staging receipts & transient build outputs
 .yuanmou-finalizer/
 .codex-finalizer/

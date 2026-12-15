@@ -249,21 +249,20 @@ async function gate05BrowserIsomorphicCore(root) {
   return issues;
 }
 
-/** G06: Prompt lazy-loading budgets, SKILL_DEV.md isolation, 5 role manuals completeness & zero stale CLI docs */
+/** G06: Prompt lazy-loading budgets, zero internal dev docs (SKILL_DEV/DECISIONS) in public repo, 5 role manuals & zero stale CLI docs */
 async function gate06PromptBudgetsAndManuals(root) {
   const issues = [];
-  if (!existsSync(path.join(root, 'SKILL_DEV.md'))) {
-    issues.push('Root SKILL_DEV.md is missing');
-  }
-  if (!existsSync(path.join(root, 'DECISIONS.md'))) {
-    issues.push('Root DECISIONS.md (mandatory ADR log) is missing');
+  for (const forbiddenRootDoc of ['SKILL_DEV.md', 'DECISIONS.md']) {
+    if (existsSync(path.join(root, forbiddenRootDoc))) {
+      issues.push(`Forbidden internal dev doc ${forbiddenRootDoc} in public repository root (keep strictly in private workspace .agents/)`);
+    }
   }
   const skillRoot = path.join(root, 'skills', 'yuanmou-ppt');
   const allSkillFiles = await walkFiles(skillRoot);
   for (const f of allSkillFiles) {
     const base = path.basename(f);
     if (base === 'SKILL_DEV.md' || base === 'DECISIONS.md') {
-      issues.push(`Forbidden root dev doc ${base} inside terminal skill bundle: ${path.relative(root, f)}`);
+      issues.push(`Forbidden internal dev doc ${base} inside terminal skill bundle: ${path.relative(root, f)}`);
     }
   }
 

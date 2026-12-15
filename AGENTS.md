@@ -1,6 +1,6 @@
 # `yuanmou-ppt-skill` Repository Maintainer & Agent Rules (`v1.0.0`)
 
-> 完整架构拓扑、4A 六岗物理边界（M0 实习生 / M1 策略总监 / M2 美术指导 / M3 视觉设计师 / M4 文案指导 / M5 质检总监）、质量左移与精准追责总则（R0）、人类做 PPT 第一性思维总则（H0）及双层真懒加载规范详见仓库根目录 [`SKILL_DEV.md`](./SKILL_DEV.md)。**严禁将 `SKILL_DEV.md` 或 `DECISIONS.md` 复制或打包进 `skills/yuanmou-ppt/`**。
+> **Public Repo Boundary**: Keep internal engineering playbooks and ADR logs (`SKILL_DEV.md` / `DECISIONS.md`) strictly outside this public repository and never bundle them into `skills/yuanmou-ppt/`.
 
 ## 0. Human-First PPT Workflow Principle (H0)
 
