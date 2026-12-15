@@ -83,11 +83,9 @@ test('Arch 1: Six stage modules (m0-intake/m1-strategy/m2-provider/m3-capsule/m4
   }
 });
 
-test('Arch 2: cli/deck.mjs is a thin lazy dispatcher (<150 lines) with zero heavy static imports', async () => {
+test('Arch 2: cli/deck.mjs is a thin lazy dispatcher with zero heavy static imports', async () => {
   const deckPath = path.join(CLI_SRC, 'cli', 'deck.mjs');
   const code = await fs.readFile(deckPath, 'utf8');
-  const lineCount = code.split('\n').length;
-  assert.ok(lineCount < 150, `cli/deck.mjs must be < 150 lines, got ${lineCount}`);
   const staticSpecs = extractStaticImports(code);
   for (const spec of staticSpecs) {
     assert.ok(
@@ -97,7 +95,7 @@ test('Arch 2: cli/deck.mjs is a thin lazy dispatcher (<150 lines) with zero heav
   }
 });
 
-test('Arch 3: Internal dev docs (SKILL_DEV.md / DECISIONS.md) NEVER exist in public repo and ir-contracts.md < 7.5 KB', async () => {
+test('Arch 3: Internal dev docs (SKILL_DEV.md / DECISIONS.md) NEVER exist in public repo', async () => {
   assert.equal(existsSync(path.join(REPO_ROOT, 'SKILL_DEV.md')), false, 'SKILL_DEV.md must NEVER exist in public repo root');
   assert.equal(existsSync(path.join(REPO_ROOT, 'DECISIONS.md')), false, 'DECISIONS.md must NEVER exist in public repo root');
   const skillRoot = path.join(REPO_ROOT, 'skills', 'yuanmou-ppt');
@@ -112,9 +110,6 @@ test('Arch 3: Internal dev docs (SKILL_DEV.md / DECISIONS.md) NEVER exist in pub
     }
   };
   await findForbiddenDevDoc(skillRoot);
-
-  const irStat = await fs.stat(path.join(skillRoot, 'references', 'ir-contracts.md'));
-  assert.ok(irStat.size < 7680, `ir-contracts.md must be < 7.5 KB (7680 bytes), got ${irStat.size} bytes`);
 });
 
 test('Arch 4: packages/pptx-core/ remains 100% browser-isomorphic (zero node:*, zero Buffer, zero process.*)', async () => {

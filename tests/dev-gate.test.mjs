@@ -48,9 +48,9 @@ test('Dev Gate (negative fault injection): catches mirror drift (G02), cross-rol
     const vecFile = path.join(tmp, 'packages', 'pptx-cli', 'src', 'pdf', 'vector-extractor.mjs');
     await fs.appendFile(vecFile, '\nexport const __regression = "--infilter=impress_pdf_import";\n', 'utf8');
 
-    // 6. Inject G13 anti-hairball violation (duplicate gradient sampler + test-case phrase leak)
+    // 6. Inject G13 host-specific prompt leak into open-source manual
     const m4Manual = path.join(tmp, 'skills', 'yuanmou-ppt', 'references', 'm4-copy-director.md');
-    await fs.appendFile(m4Manual, '\n<!-- leaked test phrase: 三大策划铁律 -->\n', 'utf8');
+    await fs.appendFile(m4Manual, '\n<!-- leaked host link: file:///tmp/demo.png -->\n', 'utf8');
 
     const report = await runDevGate({ root: tmp, full: false, pushCheck: false });
     assert.equal(report.ok, false, 'Fault-injected repo must be blocked by dev gate');

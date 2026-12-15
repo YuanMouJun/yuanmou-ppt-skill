@@ -2840,6 +2840,7 @@ export function resolveDeckToSceneGraph({ contract, slides, fontRegistry = new F
         const effPage = footerSpec.pageNumberColor && String(footerSpec.pageNumberColor).trim().toLowerCase() !== 'auto'
           ? adaptChromeColor(footerSpec.pageNumberColor, pageSample.surfaces, pageSample.overBackdropImage)
           : unifiedFooter;
+        const useStaticZeroPad = Boolean(contract?.mountedSkin?.zeroPaddedPageNum || footerSpec.zeroPaddedStatic);
         const pageLabel = slide.isAppendix ? `A${slide.slideIndex}` : String(slide.slideIndex).padStart(2, '0');
         footerNodes.push({
           id: '__chrome_page_num__',
@@ -2847,7 +2848,7 @@ export function resolveDeckToSceneGraph({ contract, slides, fontRegistry = new F
           role: 'pageNum',
           rect: pageRect,
           vAlign: 'middle',
-          paragraphs: [{ align: 'right', runs: [{ text: pageLabel, ...(!slide.isAppendix ? { fieldType: 'slidenum' } : {}), fontSize: fSize, bold: Boolean(footerSpec.boldPageNumber), color: effPage.color, ...(effPage.autoColor ? { autoColor: true } : {}) }] }],
+          paragraphs: [{ align: 'right', runs: [{ text: pageLabel, ...(!slide.isAppendix && !useStaticZeroPad ? { fieldType: 'slidenum' } : {}), fontSize: fSize, bold: Boolean(footerSpec.boldPageNumber), color: effPage.color, ...(effPage.autoColor ? { autoColor: true } : {}) }] }],
         });
       }
       for (const fn of footerNodes) {

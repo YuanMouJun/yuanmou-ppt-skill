@@ -1,6 +1,6 @@
-# Offline Commercial Layout Patterns — v2.0.0-beta.1
+# Offline Commercial Layout Patterns (`YUANMOU_OFFLINE=1` ONLY)
 
-Use this reference when running **offline** (no SQLite index DB mounted) or when composing clean Deck IR layouts directly in M3/M4.
+> **STRICT SCOPE (ADR-058)**: Use this reference **ONLY when running purely offline (`YUANMOU_OFFLINE=1`) with no template index DB available**. In online / public-trial / private-library runs, M3 MUST faithfully replicate each page's selected `YuanMouPPT/refs/<pageId>.png` blueprint (or `extract-pptx-layout` source) rather than falling back to generic cards. Even offline, **NEVER loop-clone identical `shape + text` cards across content slides** — vary structural primitives (`table`, `chart`, `macro`, `image`, `connector`) to match each slide's logic.
 
 ## 1. Structural Archetypes (1280×720 Canvas, 56px Horizontal Safe Margin)
 1. **Executive Hero Cover**: Asymmetric 60/40 split — left dark/brand anchor block with uppercase eyebrow (`12pt`), main title (`36–42pt`), subtitle (`16pt`), metadata strip; right full-bleed framed visual (`fit: "cover"`).

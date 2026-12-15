@@ -95,6 +95,10 @@ export const STYLE_SYNONYMS = Object.freeze({
   '科技': ['科技', '暗黑', '深蓝', '纯黑', '霓虹', '渐变', '发光', '立体', '深色'],
   '暗黑': ['暗黑', '纯黑', '深底', '深色', '霓虹', '荧光', '深蓝'],
   '轻奢': ['轻奢', '香槟', '金线', '米白', '质感', '高级', '留白', '画册'],
+  '粉金': ['粉金', '香槟金', '裸粉', '玫瑰金', '暖粉', '粉橙', '珊瑚粉', '浅粉', '粉色', '香槟', '金线', '美妆', '优雅'],
+  '香槟金': ['香槟金', '香槟', '粉金', '玫瑰金', '暖金', '米白', '金线', '轻奢', '柔光', '高雅'],
+  '裸粉': ['裸粉', '浅粉', '粉色', '粉金', '玫瑰金', '温柔', '通透', '干净', '留白'],
+  '美妆': ['美妆', '护肤', '彩妆', '粉金', '玫瑰金', '裸粉', '香槟', '轻奢', '通透', '画册', '水润'],
   '公司介绍': ['企业', '品牌', '发展历程', '里程碑', '架构', '商务', '极简', '专业', '简介'],
   '种草': ['小红书', '达人', '笔记', '手机', '样机', '种草', 'KFS', 'KOL', '实拍', '案例'],
   '比稿': ['策略', '漏斗', '矩阵', '框架', '闭环', '打法', '战役', '逻辑'],
@@ -709,7 +713,8 @@ export function scoreCandidateRecSys(row, ctx) {
     const fname = String(row.file_name || '').trim();
     if (fname) {
       const fnInfo = scoreScenarioAffinity(fname, activeScenario.id);
-      if (fnInfo.targetHits > 0 || fnInfo.competingScenario || fnInfo.competingHits > 0) {
+      const isAmbiguousTie = Boolean(fnInfo.ambiguousTie || (fnInfo.targetHits > 0 && fnInfo.competingHits >= fnInfo.targetHits && !fnInfo.competingScenario));
+      if (!isAmbiguousTie && (fnInfo.targetHits > 0 || fnInfo.competingScenario || fnInfo.competingHits > 0)) {
         scenInfo = fnInfo;
       } else {
         scenInfo = scoreScenarioAffinity(`${fname} ${row.business_topic || ''} ${row.raw_title || ''} ${row.visual_traits || ''}`, activeScenario.id);
@@ -727,7 +732,7 @@ export function scoreCandidateRecSys(row, ctx) {
       if (isTrueSameScenario) sStyle += 0.22 * scenInfo.affinity;
       else if (scenInfo.competingScenario) {
         const isUniv = String(row.transferability || '').toLowerCase() === 'universal';
-        sStyle -= isUniv ? 0.10 : 0.16;
+        sStyle -= isUniv ? (scenInfo.competingScenario === 'pitch' ? 0.04 : 0.10) : 0.16;
       }
     }
   }
@@ -832,10 +837,13 @@ export function scoreCandidateRecSys(row, ctx) {
         craft: baseW.craft,
         session: baseW.session,
       };
+  const isUnivLogicPitch = pageNature === 'logic'
+    && String(row.transferability || '').toLowerCase() === 'universal'
+    && scenInfo.competingScenario === 'pitch';
   const scenarioBonus = activeScenario
     ? (isTrueSameScenario
       ? (pageNature === 'atmosphere' ? 0.08 : 0.06) * scenInfo.affinity
-      : (scenInfo.competingScenario ? (pageNature === 'atmosphere' ? -0.08 : -0.05) : 0))
+      : (scenInfo.competingScenario ? (pageNature === 'atmosphere' ? -0.08 : (isUnivLogicPitch ? -0.015 : -0.05)) : 0))
     : 0;
   const weighted = Math.max(0, Math.min(1, w.struct * sStruct + w.style * sStyle + w.craft * sCraft + w.session * sSession + anchorSoftBonus + scenarioBonus));
   const finalScore = Number((100 * weighted * gate).toFixed(2));

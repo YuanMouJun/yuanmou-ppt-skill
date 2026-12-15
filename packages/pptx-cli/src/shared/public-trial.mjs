@@ -57,6 +57,10 @@ export function isPublicTrialDisabled() {
   return process.env.YUANMOU_OFFLINE === '1' || process.env.YUANMOU_PUBLIC_TRIAL === '0';
 }
 
+export function isPublicTrialForced(explicitFlag = false) {
+  return Boolean(explicitFlag || process.env.YUANMOU_PUBLIC_TRIAL === '1');
+}
+
 export function getPublicTrialBaseUrl(overrideUrl) {
   return String(overrideUrl || process.env.YUANMOU_TRIAL_URL || DEFAULT_PUBLIC_TRIAL_BASE_URL).replace(/\/+$/, '');
 }
@@ -172,7 +176,7 @@ export function resolveDefaultDbPath({ explicitDb = null, hasCustomProvider = fa
       isPublicTrial: isTrialPath,
     };
   }
-  if (forcePublicTrial) {
+  if (isPublicTrialForced(forcePublicTrial)) {
     return {
       dbPath: getDefaultTrialDbPath(),
       source: 'public-trial',

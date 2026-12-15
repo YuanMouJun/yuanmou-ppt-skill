@@ -1,6 +1,6 @@
 ---
 name: yuanmou-ppt
-version: 1.0.8
+version: 1.0.9
 description: All-in-One Editable PPTX Compiler, 1:1 Screenshot/PDF Layout Replica & 4A Agency 6-Role Deck Engine (v1.0.0) — Mother Agent (AE) + 6 Physically-Isolated Roles (M0 Intern / M1 Strategy Director / M2 Art Director / M3 Visual Designer 3A Skeleton Lock / M4 Copy Director 3B Clean-Context Copy Polish / M5 QA Director) with Cryptographic Layout Lock & Full Typography Gene Inheritance, Pure-Text >=3 Reference-Deck Borrowing, Dual-Layer True Lazy Loading, Full-Library CJK Bigram FTS5 + Within-Scenario 4-Factor RecSys, Pure-JS Vector PDF Extractor, 6 Commercial Vector Macros, Client VI Master Grafting & Unified deck.json. Pure Node.js >=22.5 ESM, 0 npm deps, 0 Python.
 ---
 
@@ -12,7 +12,7 @@ description: All-in-One Editable PPTX Compiler, 1:1 Screenshot/PDF Layout Replic
 ## 1. 运行入口与环境检查规则
 - 工具入口：`node <SKILL_DIR>/scripts/deck_cli.mjs <cmd>` 与 `node <SKILL_DIR>/scripts/provider_cli.mjs <cmd>`。
 - 任意子命令均支持零副作用 `--help`，记不清参数优先跑 `<cmd> --help`，**严禁**翻阅 `packages/` 源码查语法。
-- **版式库通道**：未挂载 `custom-providers.local.mjs` 时默认零登录直连公共体验库（`ppt-trial.resourcehub.dpdns.org`，自动缓存至 `~/.cache/yuanmou-ppt/trial/`，设 `YUANMOU_OFFLINE=1` 纯离线）；若存在 `<SKILL_DIR>/references/custom-providers-local.txt` 可按说明挂载私有通道。
+- **版式库通道**：未挂载 `custom-providers.local.mjs` 时默认零登录直连公共体验库（`ppt-trial.resourcehub.dpdns.org`，自动缓存至 `~/.cache/yuanmou-ppt/trial/`，设 `YUANMOU_OFFLINE=1` 纯离线）；若沙箱中本地私有通道不可用，直接传 **`--public-trial` 或 `YUANMOU_PUBLIC_TRIAL=1`** 无损切至公共体验库（**严禁重命名、删除或篡改插件目录内任何文件**）；若存在 `<SKILL_DIR>/references/custom-providers-local.txt` 可按说明挂载私有通道。
 - **延迟环境检查**：启动阶段不空跑 `check-env`；推迟到 Luna (M3) 首次编译渲染前按需检测。
 
 ## 2. 阿康 Nelson（AE 总控）职责边界与六子 Agent 派发规范
@@ -48,5 +48,5 @@ description: All-in-One Editable PPTX Compiler, 1:1 Screenshot/PDF Layout Replic
 5. **既有 `.pptx` 文件** -> ① 素颜重排（M0 -> 场景 1/2）；② 借客户母版（`masterTemplate`）；③ 局部/混合改稿（**懒加载 `references/mounted-edit.md`**）：Nelson 验 SHA-256 并通览 `deck_outline.md` 与原稿拼板，**禁 Luna 碰保版式页**；保版式 `apply`（同步核换旧图）、全案换字/删移页归 Nelson 串行提交；凡重做/新增（`>=1` 页）必走 **Leo 选版看板确认 -> Luna 3A -> Nora 3B -> `insert --capsule --replace`**；改 `>=3` 页或含重做进冷启动 Max 盲审。
 
 ## 4. 不可违背全局底线
-- **两段物理锁骨与权责边界**：3A 只做 1:1 视觉外框与空白槽位锁死 `layout.lock.json`（优先 `extract-pptx-layout` 源件提取）；3B `data.json` 物理禁改外框几何/底色/边框/字体族，放开框内文本排版控制（缺省自动继承模板基线），靠 `repeat` / `table.rows` 弹性增删平行模块。
-- **质量左移、终审防伪与零偷换底线**：`--strict-final` 强制校验 M5 `FIDELITY.md` 与 64 位 `Render-SHA256`、跨页口径与敏感词扫描；过程产物留在 `YuanMouPPT/`，多轮交付递增版本号保留历史；**严禁跨会话/跨目录私自拷贝历史旧稿充当本轮交付**，遇 `429` 限流或阻塞必须如实停下向客户说明并提供选项。
+- **两段物理锁骨与权责边界**：`YuanMouPPT/refs/*.png` 仅为 3A 版式结构蓝图（须用原生矢量/表格/图表/宏与客户实图 1:1 干净重绘，**严禁当作“烘焙背景”整图贴进 PPT**，亦严禁写循环脚本把多页克隆成同质卡片或丢弃可用素材）；3A 只锁 `layout.lock.json`（优先 `extract-pptx-layout` 源件提取），3B `data.json` 物理禁改外框几何/底色/边框/字体族并放开框内排版控制，靠 `repeat` / `table.rows` 弹性增删平行模块。
+- **质量左移、默认严控终审与零偷换底线**：`>=6` 页整案（或挂载改稿 `>=3` 页）执行 `pack` 默认 Fail-Closed，强制校验 M4 `copy_validation.json`、反作弊门禁、跨页口径/敏感词与 M5 冷启动 `FIDELITY.md`（64 位 `Render-SHA256`；过程草稿须显式传 `--draft` 且仅限写入 `*_draft.pptx` / `YuanMouPPT/` / `work/`）；对客导出纯净 16:9 PDF 一律用 `pack --clean-pdf <path>`（**严禁裸调 `soffice --convert-to pdf`**）；过程产物留在 `YuanMouPPT/`，多轮交付递增版本号保留历史；**严禁跨会话/跨目录私自拷贝历史旧稿充当本轮交付**，遇 `429` 限流或阻塞必须如实停下向客户说明并提供选项。

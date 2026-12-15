@@ -18,8 +18,8 @@
    - **呈交正文挑版前，你必须逐张肉眼查看所有 `board_audit_sheet_*.png`**：凡发现废版、黑块、纯照片压字、跨场景跑偏或乱码，立刻执行 `batch-search --pages P07,P12 --exclude <废ID,...>` 刷净重检，确认张张能打后再交回阿康！
 4. **默认不勾选 = 自动重选闭环（不弹选择题）**：
    - 选版看板 HTML 正文页**默认全部不勾选**（用户满意才点选，不满意直接留空），一键复制导出结构化 JSON：`{ "lockedShell": {...}, "selected": {...}, "reselect": ["P07", "P12"] }`；
-   - 用户贴回 JSON 后，先落盘至 `YuanMouPPT/selections.json`：
-     - **若 `reselect` 非空**：立刻跑 `provider_cli.mjs batch-search ... --reselect-from YuanMouPPT/selections.json`——CLI 会自动把上轮已看过的候选加入排除名单、**只重选未勾的那几页**并保留已选页勾选状态，刷新看板后快速视觉复审再交用户挑完！
+   - 用户贴回 JSON 或口头点名重刷时，先落盘 `YuanMouPPT/selections.json`：
+     - **若 `reselect` 非空或需局部换一批**：立刻跑 `provider_cli.mjs batch-search ... --reselect-from YuanMouPPT/selections.json`；**若用户要求“保留上一批某 1–2 张候选，其余换新”**，务必加 **`--keep <CP_a,CP_b>`**（多页可用 `--keep p05:CP_a,p05:CP_b`），CLI 会豁免保留卡、置顶打 `[保留候选]` 徽标并与新召回候选**同屏写入新版看板与 `board_audit_sheet_*.png`**（自动补齐预览图，绝不丢保留图）！
      - **若 `reselect` 为空**：全部定版，立即跑 `build-blueprint` 落盘 `YuanMouPPT/deck_blueprint.json` 与 `YuanMouPPT/refs/*.png`，并落盘锁定 VI 色板与全局 `chrome.footer` 的 `YuanMouPPT/deck.json`！
 
 ## 核心命令
@@ -51,10 +51,10 @@ node <SKILL_DIR>/scripts/provider_cli.mjs batch-search \
   --pages P07,P12 --exclude CP_bad1,CP_bad2 --limit 3 \
   --out YuanMouPPT/batch_candidates.json --board YuanMouPPT/正文选版看板.html
 
-# 2b. 用户贴回含非空 reselect 的 selections.json 时，自动排除上轮废卡并仅重选未勾页（保留已勾页！）
+# 2b. 用户贴回含非空 reselect 的 selections.json 时，自动排除上轮废卡并仅重选未勾页（若用户保留了某几张候选，加 --keep 同屏横比！）
 node <SKILL_DIR>/scripts/provider_cli.mjs batch-search \
   --plan YuanMouPPT/pages.json --scenario <场景> --anchor-deck <hash> --style-query "<词>" --tone <light|dark> \
-  --reselect-from YuanMouPPT/selections.json --limit 3 \
+  --reselect-from YuanMouPPT/selections.json [--keep p05:CP_keep1,p05:CP_keep2] --limit 3 \
   --out YuanMouPPT/batch_candidates.json --board YuanMouPPT/正文选版看板.html
 
 # 3. 全页定版（reselect 为空）后锁定选版蓝图并落盘参考图 YuanMouPPT/refs/<pageId>.png
@@ -100,4 +100,4 @@ node <SKILL_DIR>/scripts/provider_cli.mjs build-blueprint \
 ## 交接产物（职责止步于 `deck.json`，不越界执行 `plan-workers`）
 - **首轮套壳比选**：`YuanMouPPT/shells/主视觉三套对比.png`（英文 `Visual_Shells_Compare.png`）+ `YuanMouPPT/shells/shells.json`。
 - **正文挑版看板（不弹选择题）**：`YuanMouPPT/正文选版看板.html`（英文 `Layout_Selection_Board.html`）+ `YuanMouPPT/batch_candidates.json`。
-- **定版后交棒 M3**：落盘 `deck_blueprint.json`、`refs/*.png` 与 `deck.json` 即收工（既有 `.pptx` 重做页读 `mounted/skin_deck.json` 锁色系明暗）。
+- **定版后交棒 M3**：落盘 `deck_blueprint.json`、`refs/*.png` 与 `deck.json` 即收工（既有 `.pptx` 重做页读 `mounted/skin_deck.json` 锁色系明暗）。注意：`refs/*.png` 仅为供 M3/M4 对照还原构图与排版的视觉设计蓝图，**绝非直接贴入 PPT 的“烘焙底图”**；若沙箱无私有通道权限，加 `--public-trial` 或 `YUANMOU_PUBLIC_TRIAL=1` 无损切换，严禁改动插件文件。

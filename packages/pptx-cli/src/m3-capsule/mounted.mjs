@@ -22,10 +22,11 @@ import {
   sha256Hex,
 } from '../../../pptx-core/index.mjs';
 import { loadSystemFontRegistry, verifyHostFontRenderability } from '../font/system-fonts.mjs';
-import { checkEnvironment, renderPptxToPngsTier1 } from '../render/pipeline.mjs';
+import { checkEnvironment, exportPptxToCleanPdf, renderPptxToPngsTier1 } from '../render/pipeline.mjs';
 import { buildComparePdf, buildCompareSheetPng, buildQaOverviewSheets } from '../vision/compare.mjs';
 import { collectSlideMediaAssets, resolveBlobBytes } from '../shared/blobs.mjs';
 import { renderSlideXmlToSchematicPng } from '../shared/schematic-render.mjs';
+import { validateDraftOutputPath } from '../shared/copy-receipt.mjs';
 
 export { applyCheckedOutSlidePatch };
 
@@ -599,7 +600,9 @@ export async function runPackMountedPptx({
   outPptx = 'output/final.pptx',
   prepareAudit = false,
   strictFinal = false,
+  allowDraft = false,
   pdfOut = null,
+  cleanPdfOut = null,
   qaDir = null,
   fidelityPath = null,
   parseFidelityReportFn = null,
@@ -614,6 +617,21 @@ export async function runPackMountedPptx({
   return withMountLock(workDir, async () => {
     const absWork = path.resolve(workDir);
     const { state, mounted } = await hydrateMountedFromState(absWork);
+    const dirtyPages = (mounted.slideOrder || []).filter((s) => s.dirty).map((s) => s.pageId);
+    const defaultStrictTriggered = !prepareAudit && dirtyPages.length >= 3;
+    const effectiveStrictFinal = Boolean(strictFinal || (defaultStrictTriggered && !allowDraft));
+    if (!prepareAudit && !strictFinal && allowDraft && defaultStrictTriggered) {
+      const draftCheck = validateDraftOutputPath({ outPptx, baseDir: absWork });
+      if (!draftCheck.ok) {
+        return {
+          ok: false,
+          stage: 'draft-output-path-gate',
+          errorCode: 'DRAFT_OUT_PATH_FORBIDDEN',
+          outPath: draftCheck.absOut,
+          error: draftCheck.error,
+        };
+      }
+    }
     const packed = await packMountedPackage(mounted, {
       runGc: Boolean(dropHidden || mounted.needsGc),
       sanitize: Boolean(sanitize),
@@ -621,7 +639,7 @@ export async function runPackMountedPptx({
       stripNotes: Boolean(stripNotes),
       brandLabel: brandLabel || 'Yuanmou PPT',
       forbiddenTerms,
-      strictFinal: Boolean(strictFinal),
+      strictFinal: effectiveStrictFinal,
     });
     const absOut = path.resolve(outPptx);
     const effectiveQaDir = qaDir ? path.resolve(qaDir) : path.join(absWork, 'qa');
@@ -631,7 +649,6 @@ export async function runPackMountedPptx({
 
     const workingBytes = readFileSync(state.workingPptx);
     const workingSha = sha256Hex(new Uint8Array(workingBytes.buffer, workingBytes.byteOffset, workingBytes.byteLength));
-    const dirtyPages = (mounted.slideOrder || []).filter((s) => s.dirty).map((s) => s.pageId);
 
     let compareSheets = null;
     let qaOverviewSheets = null;
@@ -715,9 +732,9 @@ export async function runPackMountedPptx({
     }
 
     let fidelityAudit = null;
-    const requireFidelity = Boolean(fidelityPath || (strictFinal && needAudit));
+    const requireFidelity = Boolean(fidelityPath || (effectiveStrictFinal && needAudit));
     if (requireFidelity) {
-      if (strictFinal && needAudit && blindAuditHostUnsupported && !fidelityPath) {
+      if (effectiveStrictFinal && needAudit && blindAuditHostUnsupported && !fidelityPath) {
         fidelityAudit = { required: true, status: 'host-unsupported-waiver', expectedRenderSha256: renderSha256, passed: true };
       } else {
         const effFid = fidelityPath ? path.resolve(fidelityPath) : path.join(path.dirname(absWork), 'FIDELITY.md');
@@ -731,15 +748,18 @@ export async function runPackMountedPptx({
           };
         }
         const md = readFileSync(effFid, 'utf8');
-        const parsed = typeof parseFidelityReportFn === 'function' ? parseFidelityReportFn(md, renderSha256) : { passed: md.includes(renderSha256), errors: md.includes(renderSha256) ? [] : ['Render-SHA256 mismatch'] };
+        const parsed = typeof parseFidelityReportFn === 'function'
+          ? parseFidelityReportFn(md, { expectedRenderSha256: renderSha256 })
+          : { passed: md.includes(renderSha256), reasons: md.includes(renderSha256) ? [] : ['Render-SHA256 mismatch'] };
         if (!parsed.passed) {
+          const parsedErrors = parsed.reasons || parsed.errors || [];
           return {
             ok: false,
             stage: 'fidelity-gate',
             renderSha256,
             fidelityPath: effFid,
-            errors: parsed.errors || [],
-            error: `Mounted revision FIDELITY.md failed verification: ${(parsed.errors || []).join('; ')}`,
+            errors: parsedErrors,
+            error: `Mounted revision FIDELITY.md failed verification: ${parsedErrors.join('; ')}`,
           };
         }
         fidelityAudit = { required: true, fidelityPath: effFid, expectedRenderSha256: renderSha256, passed: true, score: parsed.score ?? null };
@@ -748,6 +768,16 @@ export async function runPackMountedPptx({
 
     mkdirSync(path.dirname(absOut), { recursive: true });
     writeFileSync(absOut, packed.pptxBytes);
+
+    let cleanPdfPath = null;
+    let cleanPdfExport = null;
+    if (cleanPdfOut) {
+      cleanPdfExport = exportPptxToCleanPdf(absOut, cleanPdfOut, {
+        renderedPngs: (compareSheets || []).map((s) => s?.renderedPngPath).filter(Boolean),
+      });
+      cleanPdfPath = cleanPdfExport.outPdfPath;
+    }
+
     const outSha256 = sha256Hex(packed.pptxBytes);
     const receiptPath = `${absOut}.receipt.json`;
     writeFileSync(receiptPath, JSON.stringify({
@@ -758,9 +788,12 @@ export async function runPackMountedPptx({
       sourcePptx: state.sourcePptx,
       sourceSha256: state.sourceSha256 || null,
       slideCount: packed.slideCount,
+      strictFinal: effectiveStrictFinal,
+      ...(allowDraft ? { allowDraft: true } : {}),
       dirtyPages,
       renderSha256,
       pdfPath,
+      ...(cleanPdfPath ? { cleanPdfPath, cleanPdfExport } : {}),
       fidelityAudit,
       writtenAt: new Date().toISOString(),
     }, null, 2), 'utf8');
@@ -774,6 +807,7 @@ export async function runPackMountedPptx({
       slideCount: packed.slideCount,
       dirtyPages,
       pdfPath,
+      ...(cleanPdfPath ? { cleanPdfPath, cleanPdfExport } : {}),
       renderSha256,
       qaOverviewSheets,
       fidelityAudit,

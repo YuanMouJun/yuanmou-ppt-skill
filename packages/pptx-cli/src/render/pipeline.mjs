@@ -15,10 +15,11 @@
 
 import { execFileSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { existsSync, mkdirSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { renderDeckToSvgs } from '../../../pptx-core/index.mjs';
+import { buildClean16x9Pdf } from '../vision/compare.mjs';
 
 const DEFAULT_FONTCONFIG_CANDIDATES = [
   '/opt/homebrew/etc/fonts/fonts.conf',
@@ -310,6 +311,91 @@ export function renderPptxToPngsTier1(pptxPath, outDir, opts = {}) {
   } finally {
     rmSync(isolatedProfile, { recursive: true, force: true });
   }
+}
+
+/**
+ * ADR-058 (P0-4): Export a clean client-facing 16:9 deliverable PDF directly from a compiled `.pptx`.
+ *   - Tier-1: Isolated LibreOffice profile + `resolveLibreOfficeEnv()` (`FONTCONFIG_FILE` injected so macOS CJK never drops)
+ *             emitting native selectable vector 16:9 PDF (`960 x 540 pt`).
+ *   - Tier-2: Full-bleed 16:9 PNG PDF fallback (`buildClean16x9Pdf`) when LibreOffice is unavailable.
+ *
+ * @param {string} pptxPath
+ * @param {string} outPdfPath
+ * @param {{ renderedPngs?: string[], timeoutMs?: number }} [opts]
+ */
+export function exportPptxToCleanPdf(pptxPath, outPdfPath, opts = {}) {
+  const absPptx = path.resolve(pptxPath);
+  const absOutPdf = path.resolve(outPdfPath);
+  const timeoutMs = opts.timeoutMs || 120_000;
+  const env = checkEnvironment();
+  let tier1Error = null;
+
+  if (env.tools.soffice) {
+    const stamp = `${process.pid}-${Date.now()}-${randomBytes(4).toString('hex')}`;
+    const isolatedProfile = path.join(os.tmpdir(), `yuanmou-lo-pdf-${stamp}`);
+    const tmpOutDir = path.join(os.tmpdir(), `yuanmou-clean-pdf-${stamp}`);
+    mkdirSync(isolatedProfile, { recursive: true });
+    mkdirSync(tmpOutDir, { recursive: true });
+    try {
+      const baseName = path.basename(absPptx, path.extname(absPptx));
+      const generatedPdf = path.join(tmpOutDir, `${baseName}.pdf`);
+      const profileUri = process.platform === 'win32'
+        ? `file:///${isolatedProfile.replace(/\\/g, '/')}`
+        : `file://${isolatedProfile}`;
+      const loEnv = resolveLibreOfficeEnv();
+      execFileSync(
+        env.tools.soffice,
+        [
+          `-env:UserInstallation=${profileUri}`,
+          '--headless',
+          '--norestore',
+          '--nolockcheck',
+          '--convert-to',
+          'pdf',
+          '--outdir',
+          tmpOutDir,
+          absPptx,
+        ],
+        { timeout: timeoutMs, stdio: 'pipe', env: loEnv },
+      );
+      if (!existsSync(generatedPdf)) {
+        throw new Error(`LibreOffice did not generate expected PDF at ${generatedPdf}`);
+      }
+      const head = readFileSync(generatedPdf).subarray(0, 5).toString('ascii');
+      if (head !== '%PDF-') {
+        throw new Error(`Generated clean PDF has invalid header "${head}"`);
+      }
+      mkdirSync(path.dirname(absOutPdf), { recursive: true });
+      copyFileSync(generatedPdf, absOutPdf);
+      return {
+        ok: true,
+        outPdfPath: absOutPdf,
+        tier: 'tier1-libreoffice-vector',
+        fontconfigFile: loEnv.FONTCONFIG_FILE || null,
+      };
+    } catch (err) {
+      tier1Error = err?.message || String(err);
+    } finally {
+      rmSync(isolatedProfile, { recursive: true, force: true });
+      rmSync(tmpOutDir, { recursive: true, force: true });
+    }
+  } else {
+    tier1Error = 'soffice not found';
+  }
+
+  const validPngs = (opts.renderedPngs || []).filter((p) => p && existsSync(p));
+  if (validPngs.length > 0) {
+    const built = buildClean16x9Pdf(validPngs, absOutPdf);
+    return {
+      ok: true,
+      outPdfPath: built.outPdfPath,
+      tier: 'tier2-png-16x9',
+      pageCount: built.pageCount,
+      fallbackReason: tier1Error,
+    };
+  }
+
+  throw new Error(`Clean 16:9 PDF export failed (Tier-1: ${tier1Error}; no rendered PNGs available for Tier-2 fallback).`);
 }
 
 /**

@@ -386,6 +386,34 @@ export function applyMountedDeckPatchAst(mounted, patch = {}) {
   const heightEmu = mounted.canvas?.heightEmu || 6858000;
   const slideCount = order.length;
 
+  let deckZeroPadded = typeof patch.zeroPadded === 'boolean' ? patch.zeroPadded : false;
+  if (doRenumber && typeof patch.zeroPadded !== 'boolean') {
+    for (const ent of order) {
+      const b = files.get(ent.slidePart);
+      if (!b) continue;
+      const d = parseXml(utf8Decode(b));
+      if (!d.root) continue;
+      for (const sp of findAll(d.root, 'p:sp')) {
+        if (findAll(sp, 'a:fld').some((f) => String(f.attrs.type || '').toLowerCase() === 'slidenum')) continue;
+        const xfrm = findAll(sp, 'a:xfrm')[0];
+        const off = xfrm ? findChild(xfrm, 'a:off') : null;
+        const ext = xfrm ? findChild(xfrm, 'a:ext') : null;
+        if (!off || !ext) continue;
+        const y = Number(off.attrs.y || 0);
+        const w = Number(ext.attrs.cx || 0);
+        const h = Number(ext.attrs.cy || 0);
+        if (!((y / heightEmu > 0.85) || ((y + h) / heightEmu < 0.12)) || h / heightEmu >= 0.08 || w / widthEmu >= 0.15) continue;
+        const tx = findChild(sp, 'p:txBody');
+        const txt = tx ? findAll(tx, 'a:t').map((t) => getTextContent(t)).join('').trim() : '';
+        if (/^0\d$/.test(txt)) {
+          deckZeroPadded = true;
+          break;
+        }
+      }
+      if (deckZeroPadded) break;
+    }
+  }
+
   const report = {
     slidesUpdated: 0,
     fontRunsUpdated: 0,
@@ -458,7 +486,7 @@ export function applyMountedDeckPatchAst(mounted, patch = {}) {
         if (!/^0?\d{1,2}$/.test(txt)) continue;
         const parsed = Number(txt);
         if (!Number.isInteger(parsed) || parsed < 1 || parsed > Math.max(99, slideCount + 20)) continue;
-        const nextLabel = (txt.length === 2 && txt.startsWith('0')) || (txt.length === 2 && targetNum < 10)
+        const nextLabel = (deckZeroPadded || (txt.length === 2 && txt.startsWith('0')) || (txt.length === 2 && targetNum < 10))
           ? String(targetNum).padStart(2, '0')
           : String(targetNum);
         if (nextLabel !== txt && tEls[0]) {

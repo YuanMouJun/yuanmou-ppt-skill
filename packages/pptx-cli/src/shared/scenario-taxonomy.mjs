@@ -14,7 +14,7 @@ export const SCENARIO_TAXONOMY = Object.freeze({
     midStarHeavy: true,
     keywords: [
       '线下活动', '活动策划', '年会', '联欢', '晚会', '新春', '迎新', '游园', '庆典', '盛典', '典礼',
-      '嘉年华', '沙龙', '团建', '峰会', '论坛', '开业', '快闪', '市集', '露营', '音乐节',
+      '嘉年华', '沙龙', '团建', '峰会', '论坛', '开业庆典', '开业活动', '快闪', '市集', '露营', '音乐节',
       '运动会', '趣味', '破冰', '签到', '舞美', '执行方案', '落地方案', '节庆', '元旦', '春节',
       '中秋', '端午', '周年庆', '答谢会', '派对', '活动', 'party', 'gala', 'event',
     ],
@@ -30,7 +30,8 @@ export const SCENARIO_TAXONOMY = Object.freeze({
       '大促', '内容营销', '种草方案', '达人矩阵', '投放', '笔记', '爆文', '买手', '带货',
       '快手', 'b站', '哔哩哔哩', '双11', '双十一', '618', '信息流', '聚光', '蒲公英',
       '人群包', '灵犀', '千川', '小程序', '用户运营', '社群运营', '会员运营', '京东', '天猫',
-      '代运营', '测评', '口碑', 'kol', 'koc', 'kfs', 'seeding',
+      '代运营', '测评', '口碑', '超级品牌日', '超品', '开店', '入驻', '店铺运营', '小红书营销', '全域营销',
+      'kol', 'koc', 'kfs', 'seeding',
     ],
   },
   pitch: {
@@ -41,6 +42,7 @@ export const SCENARIO_TAXONOMY = Object.freeze({
     keywords: [
       '比稿', '整合营销', '品牌全案', '战役', '策略提案', '营销方案', '品牌升级', '传播方案',
       '年度规划', '年度框架', '战略', '竞争策略', '打法', '增长策略', '招投标', '商业提案',
+      '公关', '传播全案', '营销手册', '全案营销', '全域营销',
       'imc', 'campaign', 'pitch', 'consulting',
     ],
   },
@@ -51,7 +53,7 @@ export const SCENARIO_TAXONOMY = Object.freeze({
     midStarHeavy: true,
     keywords: [
       '公司与资质', '公司介绍', '企业介绍', '企业简介', '品牌简介', '机构介绍', '公司实力',
-      '融资', '商业计划书', '招商', '公司概况', '发展历程', '核心优势', '业务布局', '团队介绍',
+      '融资', '商业计划书', '招商', '招商方案', '开店资质', '资质及授权', '公司概况', '发展历程', '核心优势', '业务布局', '团队介绍',
       'bp', 'corporate', 'profile',
     ],
   },
@@ -236,17 +238,19 @@ export function scoreScenarioAffinity(text, targetScenarioId) {
         competingHits: bestOtherHits,
       };
     }
+    const ambiguousTie = bestOtherHits >= targetHits && targetHits <= 1.5;
     const strength = Math.min(1, targetHits / 3);
     return {
       affinity: Math.round(Math.min(1, 0.55 + 0.45 * share * (0.55 + 0.45 * strength)) * 1000) / 1000,
       targetHits,
       competingScenario: null,
       competingHits: bestOtherHits,
+      ...(ambiguousTie ? { ambiguousTie: true } : {}),
     };
   }
-  if (bestOtherHits >= 2) {
+  if (bestOtherHits >= 1) {
     return {
-      affinity: Math.round(Math.max(0.18, 0.45 - Math.min(0.27, bestOtherHits * 0.06)) * 1000) / 1000,
+      affinity: Math.round(Math.max(0.18, 0.46 - Math.min(0.28, bestOtherHits * 0.08)) * 1000) / 1000,
       targetHits: 0,
       competingScenario: bestOtherId,
       competingHits: bestOtherHits,

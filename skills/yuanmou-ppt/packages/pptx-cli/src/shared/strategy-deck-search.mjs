@@ -16,16 +16,17 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { readZip, parseXml, findAll, getTextContent, utf8Decode } from '../../../pptx-core/index.mjs';
-import { hasMountedCustomProvider, isPublicTrialDisabled, resolveCustomProviderPaths, resolveDefaultDbPath, syncPublicTrialIndex } from './public-trial.mjs';
+import { hasMountedCustomProvider, isPublicTrialDisabled, isPublicTrialForced, resolveCustomProviderPaths, resolveDefaultDbPath, syncPublicTrialIndex } from './public-trial.mjs';
 import { detectScenario, scoreDeckScenarioDominance } from './scenario-taxonomy.mjs';
 
 const execFileAsync = promisify(execFile);
 
 async function resolveStrategyDbPath(explicitPath, forcePublicTrial = false) {
+  const effectiveForceTrial = isPublicTrialForced(forcePublicTrial);
   const info = resolveDefaultDbPath({
     explicitDb: explicitPath,
-    hasCustomProvider: forcePublicTrial ? false : hasMountedCustomProvider(import.meta.url),
-    forcePublicTrial,
+    hasCustomProvider: effectiveForceTrial ? false : hasMountedCustomProvider(import.meta.url),
+    forcePublicTrial: effectiveForceTrial,
   });
   if (info.isPublicTrial && !isPublicTrialDisabled()) {
     try {

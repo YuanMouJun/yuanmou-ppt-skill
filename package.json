@@ -1,7 +1,7 @@
 {
   "name": "@yuanmou/pptx-kit",
-  "version": "1.0.8",
-  "latestHighlights": "Fix duplicate <?xml declaration causing blank slides on insert --capsule, upgrade mount with single-pass whole-deck before_overview_sheet_*.png + deck_outline.md (18x faster & full cross-slide awareness), require customer layout board approval for any >=1 redone/new slide & enforce in-place photo/copy sync. | 修复 insert --capsule 双 XML 声明导致的合包白屏 Bug，升级 mount 一次整包渲染全案原稿总览拼板与 deck_outline.md（提速 18 倍并确保哪怕改 1 页也通览全案上下文与旧图），取消重做选版页数门槛（凡重做/新增 >=1 页一律先呈选版看板），并强化原位改文案同步核换冲突旧图与防标题溢框。",
+  "version": "1.0.9",
+  "latestHighlights": "Fail-Closed pack & anti-cheat gates, --clean-pdf 16:9 export, PDF smask filter & shell recall | 整案 pack 默认 Fail-Closed（含 --draft 白名单与 copy_validation.json）、修复 mounted 指纹校验、三道零启发式反作弊硬门禁（禁克隆卡片/丢图/贴 refs 蓝图）、--public-trial / YUANMOU_PUBLIC_TRIAL=1 无损切公库与 checkHealth 探针、--clean-pdf 纯净 16:9 矢量 PDF 导出、M0 PDF smask 去噪与公库套壳召回校准，并合入 ADR-057（门禁瘦身、M2 幽灵枚举重推、--keep 保留候选、补零页码闭环与三层素材契约）",
   "description": "Agency-grade Editable PPTX Compiler, 1:1 Screenshot/PDF Layout Replica & Cross-Lingual ZH↔EN Deck Engine — 100% browser-isomorphic core, zero npm deps, zero Python",
   "keywords": [
     "ppt-generator",

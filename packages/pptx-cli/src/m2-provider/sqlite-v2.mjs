@@ -1405,35 +1405,46 @@ export function searchVisualShellsV2(dbPath, opts = {}) {
       const agenda = pick(SHELL_AGENDA_SET);
       if (!cover || !section || !ending) continue;
 
+      const GENERIC_SHELL_STYLE_FILLERS = new Set(['高级', '简约', '现代', '质感', '专业', '大气']);
       const shellVisualBlob = [
         d.file_name,
+        ...(!d.file_name ? [cover.raw_layout] : []),
         cover.visual_traits, cover.background, cover.raw_visual, cover.tone_chrome,
         section.visual_traits, section.background, section.raw_visual,
         ending.visual_traits, ending.background,
       ].filter(Boolean).join(' ').toLowerCase();
 
-      // 1. Visual color/style keyword relevance (0..40 pts — strictly visual fields)
+      // 1. Visual color/style keyword relevance (0..40 pts — strictly visual fields; generic filler adjectives downweighted 0.35x)
       let styleScore = rawTerms.length > 0 ? 4 : 20;
       if (rawTerms.length > 0) {
-        let rawHits = 0;
+        let rawHitWeight = 0;
+        let rawTotalWeight = 0;
         for (const t of rawTerms) {
-          if (shellVisualBlob.includes(t.toLowerCase())) rawHits++;
+          const tl = t.toLowerCase();
+          const w = GENERIC_SHELL_STYLE_FILLERS.has(tl) ? 0.35 : 1.0;
+          rawTotalWeight += w;
+          if (shellVisualBlob.includes(tl)) rawHitWeight += w;
         }
-        let expHits = 0;
+        let expHitWeight = 0;
         for (const t of expandedTerms) {
-          if (shellVisualBlob.includes(t.toLowerCase())) expHits++;
+          const tl = t.toLowerCase();
+          const w = GENERIC_SHELL_STYLE_FILLERS.has(tl) ? 0.35 : 1.0;
+          if (shellVisualBlob.includes(tl)) expHitWeight += w;
         }
-        styleScore = (rawHits / rawTerms.length) * 30 + Math.min(1, expHits / Math.min(5, Math.max(1, expandedTerms.length))) * 10;
+        styleScore = (rawHitWeight / Math.max(0.01, rawTotalWeight)) * 30
+          + Math.min(1, expHitWeight / Math.min(5, Math.max(1, expandedTerms.length))) * 10;
       }
 
-      // 2. Deck-wide slide-proportion scenario dominance (ADR-052 — strictly business_topic + fileName, zero visual pollution)
+      // 2. Deck-wide slide-proportion scenario dominance (ADR-052 / ADR-058 — strictly business_topic + fileName, zero visual pollution)
       let scenScore = 10;
       let scenarioAffinity = 0.5;
       if (activeScenario) {
         const sc = scoreDeckScenarioDominance(d.deck_topics_all || cover.business_topic || '', d.file_name || '', activeScenario.id);
         scenarioAffinity = sc.affinity;
         if (sc.targetHits > 0 && !sc.competingScenario) scenScore = 8 + 20 * sc.affinity;
-        else if (sc.competingScenario) scenScore = -12;
+        else if (sc.competingScenario) {
+          scenScore = (activeScenario.id === 'seeding' && sc.competingScenario === 'product') ? -4 : -12;
+        }
       }
 
       // 3. Shell aesthetic craft (0..32 pts — clearly rewards genuine 4-5★ covers & shells)
@@ -1444,12 +1455,12 @@ export function searchVisualShellsV2(dbPath, opts = {}) {
         ((avgStars - 1) / 4) * 22 + (coverStar >= 5 ? 9 : coverStar >= 4 ? 7 : 0) + (shellMinStar >= 3 ? 2 : -4),
       );
 
-      // 4. Structured content body richness + 4-piece shell completeness + native .pptx extractability (ADR-043)
+      // 4. Structured content body richness + 4-piece shell completeness + native .pptx extractability (ADR-043 / ADR-058)
       const usableContentCount = Number(d.usable_content_cnt || 0);
       const fileNameStr = String(d.file_name || '');
       const isPptxSource = /\.pptx$/i.test(fileNameStr);
       const sourceFormat = isPptxSource ? 'pptx' : (/\.pdf$/i.test(fileNameStr) ? 'pdf' : 'other');
-      const bodyScore = Math.min(9, Math.sqrt(usableContentCount) * 2.2) + (agenda ? 4.5 : 0) + (isPptxSource ? 4.0 : 0) + (borrowedEndingFromTone ? -4.5 : (allowTwoPieceCluster ? 5.0 : 0));
+      const bodyScore = Math.min(9, Math.sqrt(usableContentCount) * 2.2) + (agenda ? 4.5 : 0) + (isPptxSource ? 4.0 : 0) + (borrowedEndingFromTone ? 0 : (allowTwoPieceCluster ? 2.5 : 0));
 
       const totalScore = Number((styleScore + scenScore + craftScore + bodyScore).toFixed(2));
       const visualClusterKey = `${detectTonePolarityRich(cover.tone_chrome, cover.background) || 'any'}|${String(cover.tone_chrome || '').toLowerCase()}|${String(cover.background || '').slice(0, 6)}`;

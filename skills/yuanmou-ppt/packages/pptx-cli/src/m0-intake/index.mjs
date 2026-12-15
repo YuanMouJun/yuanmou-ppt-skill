@@ -5,7 +5,7 @@
  */
 
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import {
   findAll,
@@ -371,6 +371,9 @@ export async function runCollectAssets({
   const extractedFromDocx = [];
   const extractedFromPdf = [];
   const pdfExtractionWarnings = [];
+  let pdfSmasksSkipped = 0;
+  let pdfRealImageCount = 0;
+  let pdfAutoNoiseFiltered = 0;
   const scannedSources = [];
   const pptxOutlines = [];
 
@@ -510,6 +513,22 @@ export async function runCollectAssets({
         if (uniqueInputs.length === 1) scannedDir = extractDir;
         extractedFromPdf.push(absInput);
         try {
+          // ADR-058 (P1-1 Layer 1): Query `pdfimages -list` first to build `num -> type` map so alpha `smask`/`mask`/`stencil` objects are dropped unconditionally
+          const pdfObjTypeByNum = new Map();
+          try {
+            const listOut = execFileSync(pdfimagesBin, ['-list', absInput], {
+              timeout: 30_000,
+              encoding: 'utf8',
+              stdio: ['ignore', 'pipe', 'pipe'],
+            });
+            for (const line of String(listOut || '').split(/\r?\n/)) {
+              const lm = line.match(/^\s*(\d+)\s+(\d+)\s+(image|smask|mask|stencil)\b/i);
+              if (lm) pdfObjTypeByNum.set(Number.parseInt(lm[2], 10), lm[3].toLowerCase());
+            }
+          } catch {
+            // Older poppler or malformed list output: fall back to keeping extracted files
+          }
+
           execFileSync(pdfimagesBin, ['-png', '-j', '-p', absInput, path.join(extractDir, 'img')], {
             timeout: 60_000,
             stdio: 'pipe',
@@ -521,6 +540,14 @@ export async function runCollectAssets({
             const full = path.join(extractDir, entry);
             const m = entry.match(/^img-(\d+)-(\d+)\.[^.]+$/i);
             const pageNum = m ? Number.parseInt(m[1], 10) : null;
+            const imgNum = m ? Number.parseInt(m[2], 10) : null;
+            const objType = imgNum !== null && pdfObjTypeByNum.has(imgNum) ? pdfObjTypeByNum.get(imgNum) : 'image';
+            if (objType !== 'image') {
+              pdfSmasksSkipped++;
+              try { unlinkSync(full); } catch { /* ignore */ }
+              continue;
+            }
+            pdfRealImageCount++;
             try {
               const extra = {
                 sourceType: 'pdf',
@@ -573,6 +600,30 @@ export async function runCollectAssets({
     }
   }
 
+  // ADR-058 (P1-1 Layer 2): Auto-filter tiny PDF fragments, decorative rules & repeating corner badges
+  // ONLY when a PDF yields >= 8 real images (keeps small single-image PDFs 100% untouched; recoverable via `screen-assets --keep`)
+  if (pdfRealImageCount >= 8) {
+    for (const a of assets) {
+      if (a.sourceType !== 'pdf' || a.usable === false) continue;
+      const w = Number(a.width || 0);
+      const h = Number(a.height || 0);
+      const maxDim = Math.max(w, h);
+      const minDim = Math.min(w, h);
+      const aspect = minDim > 0 ? maxDim / minDim : 999;
+      const bytes = Number(a.bytes || 0);
+      const appearances = Array.isArray(a.sourceSlideNumbers) ? a.sourceSlideNumbers.length : 1;
+      const isTinyFragment = maxDim > 0 && (maxDim < 120 || minDim < 48);
+      const isThinDecorBar = maxDim > 0 && aspect >= 6 && minDim < 100;
+      const isMicroNoise = bytes > 0 && bytes < 2048 && maxDim > 0 && maxDim < 200;
+      const isRepeatingCornerBadge = appearances >= 6 && minDim > 0 && minDim < 200;
+      if (isTinyFragment || isThinDecorBar || isMicroNoise || isRepeatingCornerBadge) {
+        a.usable = false;
+        a.dropReason = 'pdf_auto_noise';
+        pdfAutoNoiseFiltered++;
+      }
+    }
+  }
+
   let outlineWrittenPath = null;
   if (extractOutline && pptxOutlines.length > 0) {
     const targetOutlinePath = outlineOutPath
@@ -586,10 +637,13 @@ export async function runCollectAssets({
     outlineWrittenPath = targetOutlinePath;
   }
 
+  // ADR-058 (P1-1 Layer 3): Build contact sheets strictly from usable assets, upgrading to 5x5 grid when > 64 images
   let contactSheets = [];
-  if (contactSheet && assets.length > 0) {
+  const usableSheetAssets = assets.filter((a) => a.usable !== false);
+  if (contactSheet && usableSheetAssets.length > 0) {
     const csDir = outPath ? path.dirname(path.resolve(outPath)) : path.resolve('YuanMouPPT');
-    contactSheets = buildAssetContactSheets(assets, csDir);
+    const sheetOpts = usableSheetAssets.length > 64 ? { cols: 5, rows: 5, cellW: 300, cellH: 200 } : {};
+    contactSheets = buildAssetContactSheets(usableSheetAssets, csDir, sheetOpts);
   }
 
   let assetsSummaryPath = null;
@@ -622,6 +676,8 @@ export async function runCollectAssets({
         ? { extractedFromPdf }
         : {}),
     ...(pdfExtractionWarnings.length > 0 ? { pdfExtractionWarnings } : {}),
+    ...(pdfSmasksSkipped > 0 ? { pdfSmasksSkipped } : {}),
+    ...(pdfAutoNoiseFiltered > 0 ? { pdfAutoNoiseFiltered } : {}),
     totalCount: assets.length,
     usableCount: assets.filter((a) => a.usable !== false).length,
     duplicatesSkipped,
@@ -657,6 +713,7 @@ export function runScreenAssets({
   manifestPath = 'YuanMouPPT/asset_manifest.json',
   drop = [],
   keep = [],
+  demo = [],
   reason = null,
   note = null,
   notesJsonPath = null,
@@ -674,8 +731,15 @@ export function runScreenAssets({
     .filter(Boolean);
   const dropSet = new Set(parseList(drop).map((s) => s.toLowerCase()));
   const keepSet = new Set(parseList(keep).map((s) => s.toLowerCase()));
+  const demoSet = new Set(parseList(demo).map((s) => s.toLowerCase()));
 
-  // ADR-046: Batch per-asset visual `sceneNote` / `sceneCategory` annotation via `--notes-json` or `--notes "id=desc;id2=desc2"`
+  // ADR-046 / ADR-057: Batch per-asset visual `sceneNote` / `sceneCategory` / `assetRole` annotation
+  const normalizeRole = (r) => {
+    const low = String(r || '').trim().toLowerCase();
+    if (low === 'reference_demo' || low === 'demo' || low === 'case_demo') return 'reference_demo';
+    if (low === 'brand_clean' || low === 'brand' || low === 'official') return 'brand_clean';
+    return '';
+  };
   const perAssetNotes = new Map();
   const registerNoteEntry = (rawKey, rawVal) => {
     const k = String(rawKey || '').trim().toLowerCase();
@@ -686,7 +750,8 @@ export function runScreenAssets({
     } else if (rawVal && typeof rawVal === 'object') {
       const sn = String(rawVal.sceneNote ?? rawVal.note ?? '').trim();
       const sc = String(rawVal.sceneCategory ?? rawVal.category ?? '').trim();
-      if (sn || sc) perAssetNotes.set(k, { ...(sn ? { sceneNote: sn } : {}), ...(sc ? { sceneCategory: sc } : {}) });
+      const ar = normalizeRole(rawVal.assetRole ?? rawVal.role ?? '');
+      if (sn || sc || ar) perAssetNotes.set(k, { ...(sn ? { sceneNote: sn } : {}), ...(sc ? { sceneCategory: sc } : {}), ...(ar ? { assetRole: ar } : {}) });
     }
   };
   if (notesJsonPath) {
@@ -711,6 +776,7 @@ export function runScreenAssets({
 
   const dropped = [];
   const kept = [];
+  const demos = [];
   const annotated = [];
   const matchedTokens = new Set();
 
@@ -725,8 +791,17 @@ export function runScreenAssets({
       if (dropSet.has(idLow)) matchedTokens.add(idLow);
       if (dropSet.has(fnLow)) matchedTokens.add(fnLow);
     } else {
-      if (keepSet.has(idLow) || keepSet.has(fnLow)) {
+      if (demoSet.has(idLow) || demoSet.has(fnLow)) {
         a.usable = true;
+        a.assetRole = 'reference_demo';
+        delete a.dropReason;
+        if (note) a.sceneNote = String(note);
+        demos.push(a.id || a.filename);
+        if (demoSet.has(idLow)) matchedTokens.add(idLow);
+        if (demoSet.has(fnLow)) matchedTokens.add(fnLow);
+      } else if (keepSet.has(idLow) || keepSet.has(fnLow)) {
+        a.usable = true;
+        if (!a.assetRole) a.assetRole = 'brand_clean';
         delete a.dropReason;
         if (note) a.sceneNote = String(note);
         kept.push(a.id || a.filename);
@@ -736,6 +811,16 @@ export function runScreenAssets({
       if (noteSpec) {
         if (noteSpec.sceneNote) a.sceneNote = noteSpec.sceneNote;
         if (noteSpec.sceneCategory) a.sceneCategory = noteSpec.sceneCategory;
+        if (noteSpec.assetRole) {
+          a.assetRole = noteSpec.assetRole;
+          if (noteSpec.assetRole === 'reference_demo' && a.usable === false) {
+            a.usable = true;
+            delete a.dropReason;
+          }
+          if (noteSpec.assetRole === 'reference_demo' && !demos.includes(a.id || a.filename)) {
+            demos.push(a.id || a.filename);
+          }
+        }
         annotated.push(a.id || a.filename);
         if (perAssetNotes.has(idLow)) matchedTokens.add(idLow);
         if (perAssetNotes.has(fnLow)) matchedTokens.add(fnLow);
@@ -743,9 +828,10 @@ export function runScreenAssets({
     }
   }
 
-  const unmatched = [...dropSet, ...keepSet, ...perAssetNotes.keys()].filter((t) => !matchedTokens.has(t));
+  const unmatched = [...dropSet, ...keepSet, ...demoSet, ...perAssetNotes.keys()].filter((t) => !matchedTokens.has(t));
   const usableAssets = assets.filter((a) => a.usable !== false);
   manifest.usableCount = usableAssets.length;
+  manifest.referenceDemoCount = usableAssets.filter((a) => a.assetRole === 'reference_demo').length;
   manifest.countsByCategory = {
     landscape: usableAssets.filter((a) => a.category === 'landscape').length,
     portrait: usableAssets.filter((a) => a.category === 'portrait').length,
@@ -773,6 +859,7 @@ export function runScreenAssets({
     dropped,
     keptCount: kept.length,
     kept,
+    ...(demos.length > 0 ? { demoCount: demos.length, demo: demos } : {}),
     ...(annotated.length > 0 ? { annotatedCount: annotated.length, annotated } : {}),
     ...(unmatched.length > 0 ? { unmatched } : {}),
   };

@@ -11,7 +11,7 @@
      - **二级底图（AI 擦字抽纯底）**：遇到 `.pdf` 源件、用户模板截图，或 `.pptx` 拷出的复杂高质感底图上焊死了旧大字 / 他人 Logo / 前景图 / 错生肖时，将原图交宿主可用的生图/修图工具执行纯净底图提取（「严格保留原图材质、纹理、光影与构图，彻底抹除全部文字、Logo、前景图与特定主题元素，自然补全背景纹理，输出 16:9 纯净无字底图」），存至 `YuanMouPPT/shared_assets/bg_<kind>_clean.png` 并设 `isBackdrop: true`，**同套封面/章节/封底共享复用**（全案通常只需 1–3 张，零重复生图，上面正常叠可编辑框线与文字）；无生图工具环境自动降级矢量底纹；
      - 仅对返回 `SOURCE_IS_PDF`（或纯截图无源件）的剩余页面走 `pdf-extract-layout` 或 `inspect-ref` + 手绘 1:1 `layout.json`。
   3. **纯视觉 1:1 复刻铁律（零加戏、零主观文案指导）**：
-     - 严格忠实还原参考图的构图比例、阶梯错落（阶梯递进用 `repeat.staggerY` + `staggerMode`，左平右尖箭条用 `preset: "homePlate"`）、无框留白或实底色块、以及中性黑/白字体基色；**绝不凭空新增参考图没有的红横线、白圆角卡、斑马纹或白色页脚垫条**（`chrome.footer.color: "auto"` 自动反色）；
+     - 严格忠实还原参考图的构图比例、阶梯错落（阶梯递进用 `repeat.staggerY` + `staggerMode`，左平右尖箭条用 `preset: "homePlate"`）、无框留白或实底色块、以及中性黑/白字体基色；**绝不凭空新增参考图没有的红横线、白圆角卡、斑马纹或白色页脚垫条**（`chrome.footer.color: "auto"` 自动反色）；**`refs/*.png` 仅为布局参考蓝图，必须用原生矢量/表格/图表/宏 + 客户实图干净重绘，引擎会硬拦截直接将 `refs/*.png` 贴入幻灯片图片/底图，亦硬拦截写循环脚本将整案克隆成同质卡片或丢弃可用实拍图**；
      - **不要写主观中文 `slotGuide` 教文案写什么**！你的产出只有精准的图形、框线、装饰底纹、空白槽坐标与字号/颜色基线，文字语种与框内精排全部交由 M4 文案指导对照 `refs/<pageId>.png` 独立完成；
      - 平行并列/流程步骤若需弹性增删项，整理为 `type: "repeat"`（`itemTemplate` + `variantCycle`）；表格写成 `type: "table"`（仅原表有斑马纹才设 `stripeFill`）。
   4. **物理签锁 `lock-layout`**：每页骨架完成后立刻运行 `lock-layout --compare`，核对 `compare_skeleton_<pageId>.png` 确认视觉框架 1:1 达标并生成 `layout.lock.json`，**随后立刻交棒 M4 文案指导执行 Stage 3B！**
@@ -66,9 +66,9 @@
      ```bash
      node <SKILL_DIR>/scripts/deck_cli.mjs pack --deck YuanMouPPT/deck.json --out output/<项目名>_提案方案.pptx --prepare-audit --pdf output/<项目名>_成稿对照.pdf [--ref-dir YuanMouPPT/refs]
      ```
-   - **Step 5.2 凭 M5 签发 `YuanMouPPT/FIDELITY.md` 正式封包**：
+   - **Step 5.2 凭 M5 签发 `YuanMouPPT/FIDELITY.md` 正式封包**（`>=6` 页整案 `pack` 默认 Fail-Closed 严审 `copy_validation.json` + 反作弊门禁 + `FIDELITY.md`；需同时给客户发纯净 16:9 矢量 PDF 时加 **`--clean-pdf`**，**严禁自行裸调 `soffice --convert-to pdf`**；仅内部预览草稿才传 `--draft` 且输出路径须含 `draft` 或落在 `YuanMouPPT/` / `work/`）：
      ```bash
-     node <SKILL_DIR>/scripts/deck_cli.mjs pack --deck YuanMouPPT/deck.json --out output/<项目名>_提案方案.pptx --strict-final --sanitize --pdf output/<项目名>_成稿对照.pdf [--ref-dir YuanMouPPT/refs] --fidelity YuanMouPPT/FIDELITY.md
+     node <SKILL_DIR>/scripts/deck_cli.mjs pack --deck YuanMouPPT/deck.json --out output/<项目名>_提案方案.pptx --strict-final --sanitize --pdf output/<项目名>_成稿对照.pdf --clean-pdf output/<项目名>_提案方案.pdf [--ref-dir YuanMouPPT/refs] --fidelity YuanMouPPT/FIDELITY.md
      ```
 
 ## 既有 `.pptx` 重做页协作边界（ADR-055）

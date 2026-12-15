@@ -704,6 +704,59 @@ export function buildComparePdf(pages, outPdfPath) {
 }
 
 /**
+ * ADR-058 (P0-4 Tier-2 Fallback): Build a clean full-bleed 16:9 client-deliverable PDF
+ * (`960 x 540 pt`, zero compare margins) from per-slide rendered PNGs when LibreOffice is unavailable.
+ */
+export function buildClean16x9Pdf(renderedPngPaths, outPdfPath, opts = {}) {
+  const validPngs = (renderedPngPaths || []).filter((p) => p && existsSync(p));
+  if (validPngs.length === 0) {
+    throw new Error('buildClean16x9Pdf requires at least one existing rendered PNG.');
+  }
+  const objects = [];
+  const addObj = (body) => {
+    objects.push(body);
+    return objects.length;
+  };
+  const pageObjNums = [];
+  const pagesObjPlaceholderIdx = addObj('') - 1;
+  const pageW = Number(opts.pageW) || 960;
+  const pageH = Number(opts.pageH) || 540;
+  const maxWidthPx = Number(opts.maxWidthPx) || 1280;
+
+  for (const pngPath of validPngs) {
+    const img = decodePng(readFileSync(pngPath));
+    const targetW = Math.min(maxWidthPx, img.width);
+    const targetH = Math.max(1, Math.round((img.height * targetW) / img.width));
+    const rgba = resizeRgba(img, targetW, targetH);
+    const rgb = new Uint8Array(targetW * targetH * 3);
+    for (let i = 0, j = 0; i < rgba.byteLength; i += 4, j += 3) {
+      rgb[j] = rgba[i];
+      rgb[j + 1] = rgba[i + 1];
+      rgb[j + 2] = rgba[i + 2];
+    }
+    const flate = deflateSync(rgb, { level: 6 });
+    const header = `<< /Type /XObject /Subtype /Image /Width ${targetW} /Height ${targetH} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode /Length ${flate.byteLength} >>\nstream\n`;
+    const objNum = addObj({ header, stream: flate, footer: '\nendstream' });
+
+    const scale = Math.min(pageW / targetW, pageH / targetH);
+    const dw = targetW * scale;
+    const dh = targetH * scale;
+    const dx = (pageW - dw) / 2;
+    const dy = (pageH - dh) / 2;
+    const contentStr = `q ${dw.toFixed(2)} 0 0 ${dh.toFixed(2)} ${dx.toFixed(2)} ${dy.toFixed(2)} cm /Im1 Do Q`;
+    const contentNum = addObj(`<< /Length ${Buffer.byteLength(contentStr, 'ascii')} >>\nstream\n${contentStr}\nendstream`);
+    const pageNum = addObj(
+      `<< /Type /Page /Parent 1 0 R /MediaBox [0 0 ${pageW} ${pageH}] /Resources << /XObject << /Im1 ${objNum} 0 R >> >> /Contents ${contentNum} 0 R >>`,
+    );
+    pageObjNums.push(pageNum);
+  }
+
+  objects[pagesObjPlaceholderIdx] = `<< /Type /Pages /Kids [${pageObjNums.map((n) => `${n} 0 R`).join(' ')}] /Count ${pageObjNums.length} >>`;
+  const catalogNum = addObj(`<< /Type /Catalog /Pages 1 0 R >>`);
+  return writePdfObjects(objects, catalogNum, outPdfPath, validPngs.length);
+}
+
+/**
  * Fix 8: Valid pure-JS PDF 1.4 fallback when Tier-1 LibreOffice is unavailable,
  * embedding `[Tier-2 APPROXIMATE-PREVIEW]` banner & per-slide vector bounding-box schematic
  * so `verify --pdf` never crashes or returns null.

@@ -150,6 +150,7 @@ export function writeAssetsSummaryMarkdown(assets, outDir, stats = {}) {
   mkdirSync(path.dirname(assetsSummaryPath), { recursive: true });
   const rawList = Array.isArray(assets) ? assets : [];
   const usableAssets = rawList.filter((a) => a && a.usable !== false);
+  const demoCount = usableAssets.filter((a) => a.assetRole === 'reference_demo').length;
   const screenedOut = rawList.length - usableAssets.length;
   const sampleText = usableAssets.slice(0, 8).map((a) => [a.sceneNote, a.docHeading, a.sourceSlideTitle].filter(Boolean).join(' ')).join(' ');
   const locale = stats.locale || detectDeliverableLocale(assetsSummaryPath, sampleText);
@@ -158,6 +159,7 @@ export function writeAssetsSummaryMarkdown(assets, outDir, stats = {}) {
     ? [
         `Collected: ${rawList.length}`,
         `Usable: ${usableAssets.length}`,
+        ...(demoCount > 0 ? [`Ref Demos: ${demoCount}`] : []),
         ...(screenedOut > 0 ? [`Screened out: ${screenedOut}`] : []),
         ...(typeof stats.duplicatesSkipped === 'number' ? [`Deduplicated: ${stats.duplicatesSkipped}`] : []),
         ...(typeof stats.corruptCount === 'number' ? [`Corrupt: ${stats.corruptCount}`] : []),
@@ -165,7 +167,8 @@ export function writeAssetsSummaryMarkdown(assets, outDir, stats = {}) {
     : [
         `总收集：${rawList.length} 张`,
         `可用：${usableAssets.length} 张`,
-        ...(screenedOut > 0 ? [`已剔除脏图：${screenedOut} 张`] : []),
+        ...(demoCount > 0 ? [`参考Demo：${demoCount} 张`] : []),
+        ...(screenedOut > 0 ? [`已剔除：${screenedOut} 张`] : []),
         ...(typeof stats.duplicatesSkipped === 'number' ? [`去重：${stats.duplicatesSkipped} 张`] : []),
         ...(typeof stats.corruptCount === 'number' ? [`损坏：${stats.corruptCount} 张`] : []),
       ];
@@ -185,6 +188,7 @@ export function writeAssetsSummaryMarkdown(assets, outDir, stats = {}) {
         ? (slideTag ? `${originLabel} · ${slideTag}` : originLabel)
         : slideTag;
       const note = [
+        a.assetRole === 'reference_demo' ? (isEn ? '[Ref Demo · demo slots only]' : '[参考Demo·仅限示意槽]') : null,
         a.sceneCategory,
         a.sceneNote,
         a.sourceSlideTitle,

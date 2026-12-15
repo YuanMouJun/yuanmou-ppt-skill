@@ -80,7 +80,7 @@ export function buildSkeletonOnlyBrief({
     slot_v2: bp?.slot_v2 ?? null,
     ...(typeof bp?.imageSlots === 'number' ? { refImageSlots: bp.imageSlots } : {}),
     tone_chrome: bp?.tone_chrome ?? null,
-    templateFidelityNote: 'Replicate refPngPath (or extract-pptx-layout when source .pptx exists) 1:1 — zero invented cards, bars, stripes, or footer strips.',
+    templateFidelityNote: 'refPngPath is a visual layout blueprint ONLY — redraw its geometry cleanly with native Deck IR vectors/tables/charts/macros + client assets (or extract-pptx-layout when source .pptx exists); NEVER embed refs/*.png as slide images or baked backgrounds, and zero invented cookie-cutter cards/bars/stripes.',
     sharedLayoutGroup: page.sharedLayoutGroup || null,
     isSharedLayoutOwner: leadId === page.pageId,
     layoutPath,
@@ -93,7 +93,8 @@ export function buildSkeletonOnlyBrief({
 }
 
 function rankUsableAssetsForPage(assets, page, limit = 24) {
-  const usable = (assets || []).filter((a) => a && a.usable !== false);
+  const isHeroPage = ['cover', 'section', 'ending'].includes(String(page?.pageType || '').trim().toLowerCase());
+  const usable = (assets || []).filter((a) => a && a.usable !== false && (!isHeroPage || a.assetRole !== 'reference_demo'));
   if (usable.length === 0) return [];
   const desiredOri = String(page?.imageOrientation || '').toLowerCase();
   const pageContext = `${page?.title || ''} ${page?.coreMessage || ''} ${page?.section || ''}`.toLowerCase();
@@ -144,6 +145,7 @@ export function buildContentOnlyBrief({
       category: a.category || a.orientation || 'square',
       width: a.width,
       height: a.height,
+      ...(a.assetRole ? { assetRole: a.assetRole } : {}),
       ...(a.sceneCategory ? { sceneCategory: a.sceneCategory } : {}),
       ...(a.sceneNote ? { sceneNote: a.sceneNote } : {}),
       ...(a.sourceSlideTitle ? { sourceSlideTitle: a.sourceSlideTitle } : {}),
@@ -191,8 +193,9 @@ export function buildCompactPageBrief({
   deckAuthorizedGaps = [],
 }) {
   const desiredOri = String(page.imageOrientation || '').toLowerCase();
+  const isHeroPage = ['cover', 'section', 'ending'].includes(String(page?.pageType || '').trim().toLowerCase());
   const filteredAssets = (assets || [])
-    .filter((a) => a && a.usable !== false)
+    .filter((a) => a && a.usable !== false && (!isHeroPage || a.assetRole !== 'reference_demo'))
     .filter((a) => {
       const cat = String(a.category || a.orientation || '').toLowerCase();
       return !desiredOri || cat === desiredOri || cat === 'logo_cutout' || cat === 'square';
@@ -208,6 +211,7 @@ export function buildCompactPageBrief({
         orientation: cat,
         width: a.width,
         height: a.height,
+        ...(a.assetRole ? { assetRole: a.assetRole } : {}),
         ...(a.white_bg_product ? { white_bg_product: true } : {}),
         ...(a.low_res_warn ? { low_res_warn: true } : {}),
       };

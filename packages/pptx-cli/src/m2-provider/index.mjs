@@ -8,7 +8,7 @@ import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from
 import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { assignSharedLayoutGroups } from '../../../pptx-core/index.mjs';
+import { assignSharedLayoutGroups, VALID_V3_ARCHETYPES, VALID_V3_DIAGRAM_FAMILIES } from '../../../pptx-core/index.mjs';
 import {
   cleanupPreviewCache,
   downloadPreviewsWithConcurrency,
@@ -24,7 +24,7 @@ import {
   loadCustomProvider,
 } from './sqlite-v2.mjs';
 import { printProviderCliHelp } from '../shared/cli-help.mjs';
-import { createPublicTrialProvider, isPublicTrialDisabled, readTrialCacheInfo, resolveDefaultDbPath, syncPublicTrialIndex } from '../shared/public-trial.mjs';
+import { createPublicTrialProvider, isPublicTrialDisabled, isPublicTrialForced, readTrialCacheInfo, resolveDefaultDbPath, syncPublicTrialIndex } from '../shared/public-trial.mjs';
 import { detectDeliverableLocale, getBoardLocaleStrings } from '../shared/assets-summary.mjs';
 import { buildLabeledRowGridPng } from '../vision/compare.mjs';
 import {
@@ -70,10 +70,14 @@ export function normalizePageStructuralIntent(page = {}) {
   const cards = Number(topo.cardCount || topo.nodeCount || 0);
   const rows = Number(topo.rowCount || 0);
 
-  let archetype = page.archetype ? String(page.archetype).trim() : null;
-  let diagramFamily = page.diagramFamily ? String(page.diagramFamily).trim() : null;
+  const rawArchetype = page.archetype ? String(page.archetype).trim() : null;
+  const rawDiagram = page.diagramFamily ? String(page.diagramFamily).trim() : null;
+  let archetype = rawArchetype && VALID_V3_ARCHETYPES.has(rawArchetype) ? rawArchetype : null;
+  let diagramFamily = rawDiagram && VALID_V3_DIAGRAM_FAMILIES.has(rawDiagram) ? rawDiagram : null;
   let capacityTier = page.capacityTier ? String(page.capacityTier).trim() : (topo.usesTable ? 'tabular' : null);
   let minTextSlots = typeof page.minTextSlots === 'number' ? page.minTextSlots : undefined;
+
+  const inferHint = `${pat} ${rawLogic} ${rawVisualRel} ${!archetype && rawArchetype ? rawArchetype.toLowerCase() : ''} ${!diagramFamily && rawDiagram ? rawDiagram.toLowerCase() : ''}`;
 
   if (!archetype) {
     if (pType === 'cover' || pType === 'section' || pType === 'ending') {
@@ -81,31 +85,31 @@ export function normalizePageStructuralIntent(page = {}) {
     } else if (pType === 'agenda' || pType === 'toc') {
       archetype = cards >= 4 || cols >= 4 ? 'process_pipeline' : 'hero_statement';
     } else if (
-      /timeline|rundown|schedule|gantt|时序|时间轴|日程|流程总表/.test(`${pat} ${rawLogic} ${page.title || ''}`) ||
+      /timeline|rundown|schedule|gantt|时序|时间轴|日程|流程总表/.test(`${inferHint} ${page.title || ''}`) ||
       (topo.usesTable && rows >= 4)
     ) {
       archetype = 'event_rundown';
       diagramFamily = diagramFamily || 'timeline';
-      capacityTier = capacityTier || 'tabular';
-    } else if (/comparison|vs|contrast|对比|双案|平替|备选|primary_alt/.test(`${pat} ${rawLogic} ${rawVisualRel}`)) {
+      if (!capacityTier && topo.usesTable !== false) capacityTier = 'tabular';
+    } else if (/comparison|compare|vs|contrast|对比|双案|平替|备选|primary_alt/.test(inferHint)) {
       archetype = 'comparison_table';
       diagramFamily = diagramFamily || 'comparison';
-    } else if (/funnel|漏斗|转化/.test(`${pat} ${rawLogic} ${rawVisualRel}`)) {
+    } else if (/funnel|漏斗|转化/.test(inferHint)) {
       archetype = 'funnel_flow';
       diagramFamily = diagramFamily || 'funnel';
-    } else if (/cycle|loop|flywheel|循环|闭环|飞轮/.test(`${pat} ${rawLogic} ${rawVisualRel}`)) {
+    } else if (/cycle|loop|flywheel|循环|闭环|飞轮/.test(inferHint)) {
       archetype = 'ecosystem_flow';
       diagramFamily = diagramFamily || 'cycle';
-    } else if (/process|flow|step|stage|progression|流程|步骤|递进|阶段|动线/.test(`${pat} ${rawLogic} ${rawVisualRel}`)) {
+    } else if (/process|flow|step|stage|progression|流程|步骤|递进|阶段|动线/.test(inferHint)) {
       archetype = 'process_pipeline';
       diagramFamily = diagramFamily || 'flow';
-    } else if (/matrix|grid|parallel|card|column|pillar|并列|矩阵|多维|三栏|四栏/.test(`${pat} ${rawLogic} ${rawVisualRel}`)) {
+    } else if (/matrix|grid|parallel|card|column|pillar|并列|矩阵|多维|三栏|四栏/.test(inferHint)) {
       archetype = 'matrix_grid';
       diagramFamily = diagramFamily || 'matrix';
-    } else if (/hierarchy|layer|总分|层级|金字塔|架构/.test(`${pat} ${rawLogic} ${rawVisualRel}`)) {
+    } else if (/hierarchy|layer|总分|层级|金字塔|架构/.test(inferHint)) {
       archetype = 'layered_architecture';
       diagramFamily = diagramFamily || 'hierarchy';
-    } else if (role === '内容示例' || role === '案例展示' || /gallery|showcase/.test(pat)) {
+    } else if (role === '内容示例' || role === '案例展示' || /gallery|showcase/.test(inferHint)) {
       archetype = 'evidence_showcase';
     } else if (cols >= 2 || cards >= 3) {
       archetype = 'matrix_grid';
@@ -216,6 +220,7 @@ export function buildSelectionBoardHtml(batchResults, opts = {}) {
         const memAttr = dataMembers ? ` data-members="${esc(dataMembers)}"` : '';
         const bd = c.scoreBreakdown;
         const scoreTag = bd ? `<span class="sc" title="S:${bd.struct} St:${bd.style} C:${bd.craft} Se:${bd.session} G:${bd.gate}">${L.scoreLabel} ${esc(c.score)}</span>` : '';
+        const pinnedBadge = c.pinnedByUser ? `<span class="m1ref">${locale === 'en' ? '[Pinned]' : '[保留候选]'}</span>` : '';
         const anchorBadge = c.fromAnchorShell
           ? `<span class="ir">${L.anchorShellBadge(c.stars ?? '?')}</span>`
           : (c.fromAnchorDeck ? `<span class="ir">${L.anchorDeckBadge(c.stars ?? '?')}</span>` : '');
@@ -228,7 +233,7 @@ export function buildSelectionBoardHtml(batchResults, opts = {}) {
         const srcDeckHtml = cleanDeckName ? `<div class="src" title="${esc(cleanDeckName)}">${L.srcPrefix}${esc(cleanDeckName.slice(0, 34))}${cleanDeckName.length > 34 ? '…' : ''}</div>` : '';
         const subMeta = [c.archetype, c.toneChrome].filter(Boolean).join(' · ');
         const isPreChecked = Boolean(preselectedSlideId && c.slideId === preselectedSlideId);
-        return `<label class="c" onmousedown="prepRadio(this)"><input type="radio" name="${esc(radioName)}"${memAttr} value="${esc(c.slideId)}"${isPreChecked ? ' checked' : ''} onclick="clickRadio(this)">${thumbHtml}<div><b>${esc(c.slideId)}</b> ★${c.stars} ${scoreTag} ${anchorBadge} ${compBadge} ${scenBadge} ${m1Badge} ${trBadge} ${badge}</div>${srcDeckHtml}<div class="bdg">${slotBadge}</div><small>${esc(subMeta)}</small><p>${esc((c.rawLayout || '').slice(0, 72))}</p></label>`;
+        return `<label class="c" onmousedown="prepRadio(this)"><input type="radio" name="${esc(radioName)}"${memAttr} value="${esc(c.slideId)}"${isPreChecked ? ' checked' : ''} onclick="clickRadio(this)">${thumbHtml}<div><b>${esc(c.slideId)}</b> ★${c.stars} ${scoreTag} ${pinnedBadge} ${anchorBadge} ${compBadge} ${scenBadge} ${m1Badge} ${trBadge} ${badge}</div>${srcDeckHtml}<div class="bdg">${slotBadge}</div><small>${esc(subMeta)}</small><p>${esc((c.rawLayout || '').slice(0, 72))}</p></label>`;
       })
       .join('');
   };
@@ -317,7 +322,7 @@ export async function runProviderCli(argv = process.argv.slice(2)) {
     return printProviderCliHelp(cmd);
   }
   const cacheDir = String(flags['cache-dir'] || defaultCacheDir());
-  const forcePublicTrial = flags['public-trial'] === true;
+  const forcePublicTrial = isPublicTrialForced(flags['public-trial'] === true);
   const customProvider = forcePublicTrial ? null : await loadCustomProvider(flags['custom-provider'] ? String(flags['custom-provider']) : undefined);
   const dbInfo = resolveDefaultDbPath({ explicitDb: flags.db ? String(flags.db) : null, hasCustomProvider: Boolean(customProvider), forcePublicTrial });
   const dbPath = dbInfo.dbPath;
@@ -339,6 +344,20 @@ export async function runProviderCli(argv = process.argv.slice(2)) {
       const db = new DatabaseSync(dbPath, { open: true, readOnly: true });
       try { capabilities = probeIndexCapabilities(db); } finally { db.close(); }
     }
+    let providerHealthy = true;
+    let healthReason = null;
+    if (customProvider && typeof customProvider.checkHealth === 'function') {
+      try {
+        const h = await customProvider.checkHealth();
+        if (h && h.ok === false) {
+          providerHealthy = false;
+          healthReason = String(h.reason || h.error || 'Custom provider health check failed');
+        }
+      } catch (err) {
+        providerHealthy = false;
+        healthReason = String(err?.message || err);
+      }
+    }
     const cleaned = cleanupPreviewCache(cacheDir);
     const out = {
       ok: true,
@@ -346,6 +365,9 @@ export async function runProviderCli(argv = process.argv.slice(2)) {
       dbSource: dbInfo.source,
       dbExists: exists,
       providerMode: customProvider ? 'custom' : (usePublicTrial ? 'public-trial' : 'local'),
+      providerHealthy,
+      ...(healthReason ? { healthReason } : {}),
+      ...(!providerHealthy ? { fallbackHint: 'Retry with --public-trial or YUANMOU_PUBLIC_TRIAL=1 — NEVER rename or modify plugin files.' } : {}),
       customProviderLoaded: Boolean(customProvider),
       customProviderName: customProvider?.name || activeProvider?.name || null,
       ...(dbInfo.isPublicTrial ? { trialCache: readTrialCacheInfo(dbPath) } : {}),
@@ -525,7 +547,7 @@ export async function runProviderCli(argv = process.argv.slice(2)) {
         if (validShells.length === 0 && shells.length > 0) {
           previewWarning = rateLimitedCount > 0
             ? `RATE_LIMITED (HTTP 429): public trial preview quota reached (${rateLimitedCount} blocked) — pause and inform user instead of presenting blank black previews.`
-            : 'ALL_PREVIEWS_FAILED: 0 complete shell previews downloaded — verify DB/provider match or network.';
+            : 'ALL_PREVIEWS_FAILED: 0 complete shell previews downloaded — verify DB/provider match or network. Retry with "--public-trial" or YUANMOU_PUBLIC_TRIAL=1 — NEVER rename or modify plugin files.';
         }
         const letters = ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J', 'K', 'L'];
         shells = (validShells.length > 0 ? validShells : shells).slice(0, limit).map((sh, idx) => ({
@@ -652,10 +674,42 @@ export async function runProviderCli(argv = process.argv.slice(2)) {
       : [];
     const excludeSet = new Set(excludeSlideIds);
 
+    // ADR-057: Support `--keep <slideId1,slideId2>` or `--keep p05:slideId1,p05:slideId2` so user-retained candidates
+    // stay visible side-by-side with newly refreshed alternatives in both the HTML board and audit contact sheets.
+    const rawKeepFlag = flags.keep || flags['keep-candidates'] || flags['pin-candidates'] || '';
+    const keptGlobalIds = [];
+    const keptByPage = new Map();
+    const allKeptSlideIds = new Set();
+    if (rawKeepFlag) {
+      for (const tok of String(rawKeepFlag).split(',').map((s) => s.trim()).filter(Boolean)) {
+        const colonIdx = tok.indexOf(':');
+        if (colonIdx > 0 && colonIdx < tok.length - 1) {
+          const pk = tok.slice(0, colonIdx).trim();
+          const sid = tok.slice(colonIdx + 1).trim();
+          if (pk && sid) {
+            if (!keptByPage.has(pk)) keptByPage.set(pk, []);
+            if (!keptByPage.get(pk).includes(sid)) keptByPage.get(pk).push(sid);
+            allKeptSlideIds.add(sid);
+          }
+        } else {
+          if (!keptGlobalIds.includes(tok)) keptGlobalIds.push(tok);
+          allKeptSlideIds.add(tok);
+        }
+      }
+    }
+
     let reselectFromUsed = false;
     let prevBatchObj = null;
     if (existsSync(jsonOut)) {
       try { prevBatchObj = JSON.parse(readFileSync(jsonOut, 'utf8')); } catch { prevBatchObj = null; }
+    }
+    const prevCandidateById = new Map();
+    if (prevBatchObj && Array.isArray(prevBatchObj.pages)) {
+      for (const oldP of prevBatchObj.pages) {
+        for (const c of [...(oldP.candidates || []), ...(oldP._reserveCandidates || [])]) {
+          if (c?.slideId && !prevCandidateById.has(c.slideId)) prevCandidateById.set(c.slideId, c);
+        }
+      }
     }
     if (flags['reselect-from'] && existsSync(String(flags['reselect-from']))) {
       reselectFromUsed = true;
@@ -666,13 +720,13 @@ export async function runProviderCli(argv = process.argv.slice(2)) {
         }
         const reselectList = Array.isArray(selObj.reselect) ? selObj.reselect.map((x) => String(x).trim()).filter(Boolean) : [];
         for (const pid of reselectList) targetPageSet.add(pid);
-        // Auto-exclude ALL previously shown candidates on reselect pages so rejected cards never repeat
+        // Auto-exclude previously shown candidates on reselect pages EXCEPT user-pinned `--keep` IDs
         if (reselectList.length > 0 && prevBatchObj) {
           const reselectSet = new Set(reselectList);
           for (const oldP of prevBatchObj.pages || []) {
             if (reselectSet.has(String(oldP.pageId)) || reselectSet.has(String(oldP.slideIndex))) {
               for (const c of oldP.candidates || []) {
-                if (c?.slideId) {
+                if (c?.slideId && !allKeptSlideIds.has(c.slideId)) {
                   excludeSet.add(c.slideId);
                   if (!excludeSlideIds.includes(c.slideId)) excludeSlideIds.push(c.slideId);
                 }
@@ -842,12 +896,21 @@ export async function runProviderCli(argv = process.argv.slice(2)) {
         }
       }
 
+      const pageIdStr = String(p.pageId || `p${String(p.slideIndex).padStart(2, '0')}`);
+      const pageKeepIds = [
+        ...(keptByPage.get(pageIdStr) || []),
+        ...(keptByPage.get(String(p.slideIndex)) || []),
+        ...(keptGlobalIds.length > 0 ? keptGlobalIds : []),
+      ].filter((id, idx, arr) => id && arr.indexOf(id) === idx && !excludeSet.has(id));
       const groupKey = p.sharedLayoutGroup ? String(p.sharedLayoutGroup) : null;
       const groupLeadTopId = groupKey ? sharedGroupLeadTopByGroup.get(groupKey) : null;
       const useScopedPoolForPage = useCohesivePool && !isHeroOrAgenda;
-      const pageExcludeIds = (isHeroOrAgenda || useScopedPoolForPage)
+      const basePageExcludeIds = (isHeroOrAgenda || useScopedPoolForPage)
         ? excludeSlideIds
         : [...new Set([...excludeSlideIds, ...usedContentTopSlideIds].filter((id) => !groupLeadTopId || id !== groupLeadTopId))];
+      const pageExcludeIds = pageKeepIds.length > 0
+        ? [...new Set([...basePageExcludeIds, ...pageKeepIds])]
+        : basePageExcludeIds;
       const pageSoftPenalizeIds = (isHeroOrAgenda || useScopedPoolForPage)
         ? []
         : [...softSeenRunnerUpSlideIds].filter((id) => !groupLeadTopId || id !== groupLeadTopId);
@@ -964,9 +1027,30 @@ export async function runProviderCli(argv = process.argv.slice(2)) {
         }
       }
 
+      // ADR-057: Prepend user-pinned `--keep` candidates (reusing prevBatchObj or DB lookup) ahead of fresh alternatives
+      const pinnedCandidates = [];
+      for (const keepId of pageKeepIds) {
+        let keptCand = prevCandidateById.has(keepId) ? { ...prevCandidateById.get(keepId) } : null;
+        if (!keptCand && existsSync(dbPath)) {
+          keptCand = lookupSlideById(dbPath, keepId, pageSearchOpts);
+        }
+        if (keptCand) {
+          keptCand.pinnedByUser = true;
+          keptCand.keptFromPreviousRound = true;
+          const dupIdx = fullPool.findIndex((c) => c?.slideId === keptCand.slideId);
+          if (dupIdx >= 0) fullPool.splice(dupIdx, 1);
+          pinnedCandidates.push(keptCand);
+        }
+      }
+      if (pinnedCandidates.length > 0) {
+        fullPool = [...pinnedCandidates, ...fullPool];
+      }
+      const pageBoardLimit = pinnedCandidates.length > 0
+        ? (flags.limit ? Math.max(limit, pinnedCandidates.length) : Math.max(limit, pinnedCandidates.length + 2))
+        : limit;
       const widePoolCount = fullPool.length;
-      const candidates = fullPool.slice(0, limit);
-      const reserveCandidates = fullPool.slice(limit, recallPool);
+      const candidates = fullPool.slice(0, pageBoardLimit);
+      const reserveCandidates = fullPool.slice(pageBoardLimit, Math.max(recallPool, pageBoardLimit));
 
       const top = candidates[0];
       if (!isHeroOrAgenda && top?.slideId) {
@@ -1159,7 +1243,7 @@ export async function runProviderCli(argv = process.argv.slice(2)) {
         const sheetIdx = Math.floor(start / rowsPerSheet) + 1;
         const gridRows = slice.map((pg) => ({
           rowLabel: String(pg.slideIndex ?? ''),
-          items: (pg.candidates || []).slice(0, limit).map((c, cIdx) => {
+          items: (pg.candidates || []).map((c, cIdx) => {
             const imgAbs = c.boardAssetRelPath
               ? path.join(boardBaseDir, c.boardAssetRelPath)
               : (c.localPreviewPath || null);
@@ -1197,7 +1281,7 @@ export async function runProviderCli(argv = process.argv.slice(2)) {
       ...(boardRateLimitedCount > 0
         ? { previewWarning: `RATE_LIMITED (HTTP 429): ${boardRateLimitedCount} board candidate preview(s) blocked by daily trial quota — pause and inform user.` }
         : (flags['no-previews'] !== true && previewsDownloaded === 0 && finalPages.some((pg) => (pg.candidates || []).length > 0)
-          ? { previewWarning: 'ALL_PREVIEWS_FAILED: 0 board candidate previews downloaded — verify DB/provider match or network.' }
+          ? { previewWarning: 'ALL_PREVIEWS_FAILED: 0 board candidate previews downloaded — verify DB/provider match or network. Retry with "--public-trial" or YUANMOU_PUBLIC_TRIAL=1 — NEVER rename or modify plugin files.' }
           : {})),
       boardAssetsDir: previewsDownloaded > 0 ? boardAssetsDir : null,
       auditSheets,

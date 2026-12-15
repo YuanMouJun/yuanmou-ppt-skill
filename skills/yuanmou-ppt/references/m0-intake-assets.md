@@ -5,12 +5,13 @@
 ## 岗位目标与职责边界
 1. **一次性多源采集**：把客户提供的全部文件夹、`.docx`、`.pptx`、**`.pdf`（含 PDF Brief 内嵌产品图/实拍图）** 中的图片统一采集、SHA-256 去重、魔数文件头完整性校验，输出 `YuanMouPPT/asset_manifest.json`，并用 `--summary-out` 按语言生成轻量速查表（中文 `YuanMouPPT/可用素材清单.md` / 英文 `YuanMouPPT/Usable_Assets.md`，缺省 `assets_summary.md`；杜绝写临时 Python 脚本）。
 2. **旧 `.pptx` 1 秒拆大纲与视频外链检测**：输入含旧版 `.pptx` 时加 `--extract-outline`，自动生成 `YuanMouPPT/prev_deck_outline.json`（逐页标题、摘要、内嵌图及外部视频/音频断链预警），**严禁**手写临时脚本解析旧 PPT。
-3. **接触表 1 眼筛净脏图 + 批量补齐视觉 `sceneNote`（源头洁净，ADR-019 / ADR-046）**：
-   - 当输入包含外部收集的参考图文件夹（如社媒截图/网图）或旧案混杂图时，加 `--contact-sheet` 自动生成自适应高清编号接触表（`<=6` 图 `2×2`、`<=18` 图 `3×3`、`>18` 图 `4×4`）`YuanMouPPT/asset_contact_sheet_N.png`；
-   - 直接查看接触表图像（拟作主视觉或怀疑角落带小字 LOGO/旧年份/异地外文时可查看原图抽检 1 眼），用下方 `screen-assets` 一次完成两件事（**严禁**手写 `node -e` 或 Python 改 JSON）：
-     1. `--drop` 剔除带无关水印、他牌 LOGO、短视频字幕条、**大段纯文字规则截图**、**与本案主题/语境明显违和的旧案配图**（标为 `usable: false`）；
-     2. `--notes-json`（或 `--notes "asset_01=画面短描述;asset_02=..."`）**为每一张保留的可用图补写 1 句客观视觉描述（`sceneNote`：画面主体/场景/色调/是否含文字）**，并自动原子刷新同路径可用素材清单——杜绝下游 M4 按文件名或旧页号盲选错图！
-   - **客户官方实拍/主视觉/Logo 原样保留 `"usable": true`** 并同样补 `sceneNote`，不写多余的「重截清单」，不做策略拆页或风格定调。
+3. **接触表三层分级筛图 + 批量补齐视觉 `sceneNote`（ADR-019 / ADR-046 / ADR-057）**：
+   - 当输入包含外部参考图文件夹（如社媒案例/网图）或旧案混杂图时，加 `--contact-sheet` 自动生成自适应高清编号接触表（`<=6` 图 `2×2`、`<=18` 图 `3×3`、`>18` 图 `4×4`）`YuanMouPPT/asset_contact_sheet_N.png`；
+   - 直接查看接触表图像（拟作主视觉或怀疑角落带小字时抽检原图），按**人类提案三层直觉**调用 `screen-assets` 一次完成分级与标注（**严禁**手写 `node -e` 或 Python 改 JSON）：
+     1. **`brand_clean`（`--keep` / 默认 `usable: true`）**：客户官方主视觉、Logo、场馆/产品洁净实拍，全案任意页（含封面/章节/封底）可用；严审零水印、零他牌 Logo、零旧年份与零营销花字；
+     2. **`reference_demo`（`--demo <ids>` 或 `--notes-json` 写 `"assetRole": "reference_demo"`，`usable: true`）**：用户主动收集的参考案例 / 玩法示意 / 舞美氛围 Demo 图（**须具备清晰现场实拍或结构站位图示**），**仅限正文案例/玩法示意槽（封面/章节/封底硬拦截）**；允许自带社媒花字、边角标签、过往活动年份或他牌现场背景，**严禁按品牌官图标准一刀切误杀**；
+     3. **`drop`（`--drop <ids>`，`usable: false`）**：纯密字无画面长文字卡（只供策划读字提炼玩法，严禁贴进照片槽）、严重低清糊图（`low_res_warn`）、纯二维码导流广告、损坏图或与本案语境严重违和的错题图；
+     4. **`--notes-json`（或 `--notes`）**：为每张保留的 `brand_clean` / `reference_demo` 补写 1 句客观视觉描述（`sceneNote`：画面主体/场景/色调/是否含文字）并自动原子刷新同路径可用素材清单。
 
 ## 核心命令
 ```bash
@@ -24,12 +25,14 @@ node <SKILL_DIR>/scripts/deck_cli.mjs collect-assets \
   --out YuanMouPPT/asset_manifest.json \
   --summary-out YuanMouPPT/可用素材清单.md
 
-# 2. 看完接触表后原子剔除脏图 + 批量补齐每张可用图的视觉 sceneNote（零内联脚本）
+# 2. 看完接触表后原子分级（--drop 剔除不可贴图 / --demo 标参考Demo / --keep 标洁净官图）+ 批量补齐 sceneNote
 node <SKILL_DIR>/scripts/deck_cli.mjs screen-assets \
   --manifest YuanMouPPT/asset_manifest.json \
-  --drop asset_03,dirty_watermark.jpg --reason "text_overlay_or_off_theme" \
+  --drop asset_03,pure_text_card.jpg --reason "pure_text_or_low_res" \
+  --demo asset_07,asset_08 \
   --notes-json YuanMouPPT/asset_notes.json
-# 或少量图片直接行内传：--notes "asset_01=主会场全景实拍;asset_02=红金签到墙近景"
+# asset_notes.json 支持：{ "asset_01": { "sceneNote": "主会场全景实拍", "assetRole": "brand_clean" }, "asset_07": { "sceneNote": "互动玩法实拍示意", "assetRole": "reference_demo" } }
+# 少量图片也可行内传：--notes "asset_01=主会场全景实拍;asset_02=红金签到墙近景"
 ```
 
 ## 输出契约

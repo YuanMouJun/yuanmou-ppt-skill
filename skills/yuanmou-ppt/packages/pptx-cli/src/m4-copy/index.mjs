@@ -16,6 +16,7 @@ import {
 } from '../../../pptx-core/index.mjs';
 import { loadSystemFontRegistry } from '../font/system-fonts.mjs';
 import { runCrossSlideAudit } from '../shared/cross-slide-audit.mjs';
+import { writeCopyValidationReceipt } from '../shared/copy-receipt.mjs';
 
 const COPY_SLOP_RE = /不是[^。！？\n]{1,24}而是|深度赋能|生态闭环|核心抓手|打出组合拳|底层逻辑重构|开启新篇章|多维联动|\bgame-?changer\b|\bparadigm shift\b|\bdelve into\b/i;
 const INTERNAL_DRAFT_HINT_RE = /\b(?:TODO|TBD)\b|待拍板|客户点名必留/;
@@ -554,6 +555,11 @@ export function runValidateCopy({
             errors.push(`${pageId} slot "${slotLabel}": UNUSABLE_ASSET_REFERENCED — "${assetRec.filename || imgSrc}" is marked usable=false in asset_manifest.json`);
             return;
           }
+          const isHeroSlide = ['cover', 'section', 'ending'].includes(String(p.pageType || '').trim().toLowerCase());
+          if (isHeroSlide && assetRec && assetRec.assetRole === 'reference_demo') {
+            errors.push(`${pageId} slot "${slotLabel}": DEMO_ASSET_ON_HERO_PAGE — "${assetRec.filename || imgSrc}" is tagged assetRole=reference_demo and forbidden on cover/section/ending slides`);
+            return;
+          }
           const prevPages = imageUsageCounts.get(absImg) || [];
           if (!prevPages.includes(pageId)) prevPages.push(pageId);
           imageUsageCounts.set(absImg, prevPages);
@@ -680,12 +686,25 @@ export function runValidateCopy({
   mkdirSync(path.dirname(targetMdPath), { recursive: true });
   writeFileSync(targetMdPath, `${mdLines.join('\n')}\n`, 'utf8');
 
+  const { receiptPath: copyValidationPath, receipt: copyValidationReceipt } = writeCopyValidationReceipt({
+    planDir,
+    plan,
+    slidesDir: effectiveSlidesDir,
+    ok: errors.length === 0,
+    validatedSlides,
+    totalPages: pages.length,
+    errorCount: errors.length,
+    warningCount: warnings.length,
+  });
+
   return {
     ok: errors.length === 0,
     role: 'm4-copy-director',
     validatedSlides,
     totalPages: pages.length,
     copyDeckMdPath: targetMdPath,
+    copyValidationPath,
+    dataSha256: copyValidationReceipt.dataSha256,
     errors,
     warnings,
     crossSlideAudit,
