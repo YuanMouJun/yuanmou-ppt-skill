@@ -18,7 +18,7 @@ import {
   hasSevereDefect,
   isTabularCandidateRow,
 } from './recsys.mjs';
-import { detectScenario, scoreScenarioAffinity } from '../shared/scenario-taxonomy.mjs';
+import { detectScenario, scoreDeckScenarioDominance, scoreScenarioAffinity } from '../shared/scenario-taxonomy.mjs';
 
 const COMPATIBLE_DARK_HUES = new Set(['dark_neon_tech', 'cool_blue_cyan', 'neutral_mono']);
 
@@ -365,7 +365,7 @@ export function buildCohesiveCompanionPool(dbPath, {
       SELECT
         ${dhCol} AS deck_hash,
         ${caps.hasFileName ? 'MIN(file_name) AS file_name' : "'' AS file_name"},
-        ${caps.hasBusinessTopic ? 'GROUP_CONCAT(DISTINCT business_topic) AS topics_csv' : "'' AS topics_csv"},
+        ${caps.hasBusinessTopic ? "GROUP_CONCAT(business_topic, '||') AS topics_all" : "'' AS topics_all"},
         COUNT(*) AS c3_cnt,
         SUM(CASE WHEN ${caps.tierCol} >= 4 THEN 1 ELSE 0 END) AS c4_cnt,
         ROUND(AVG(${caps.tierCol}), 2) AS avg_stars,
@@ -429,9 +429,12 @@ export function buildCohesiveCompanionPool(dbPath, {
       const deckChrome = lightCnt > 0 && Number(d.bordered_cnt || 0) >= lightCnt * 0.45 ? 'bordered' : null;
       const archSet = new Set(String(d.zero_img_archs || '').split(',').map((s) => s.trim().toLowerCase()).filter(Boolean));
       const fn = String(d.file_name || '');
-      const topicsCsv = String(d.topics_csv || '');
+      const topicsAll = String(d.topics_all || '');
+      const topicsCsv = [...new Set(topicsAll.split('||').filter(Boolean))].join(',');
       const domainHay = fn || topicsCsv;
-      const scen = activeScenario && domainHay ? scoreScenarioAffinity(domainHay, activeScenario.id) : { affinity: 0.5, targetHits: 0, competingScenario: null };
+      const scen = activeScenario && (fn || topicsAll)
+        ? scoreDeckScenarioDominance(topicsAll, fn, activeScenario.id)
+        : { affinity: 0.5, targetHits: 0, competingScenario: null };
       const subHits = SUB_DOMAIN_TOKENS.reduce((acc, tok) => acc + (domainHay.includes(tok) ? 1 : 0), 0);
       const isPptx = /\.pptx$/i.test(fn);
       const univRatio = c3 > 0 ? Number(d.univ_cnt || 0) / c3 : 0;
@@ -729,26 +732,29 @@ export function runCohesivePoolSearchForPage({
 /**
  * Render a compact visual-pool summary banner for `selection_board.html`.
  */
-export function formatCohesivePoolBannerHtml(cohesivePool, escFn) {
+export function formatCohesivePoolBannerHtml(cohesivePool, escFn, locale = 'zh') {
   if (!cohesivePool || cohesivePool.mode === 'direct' || !Array.isArray(cohesivePool.poolHashes) || cohesivePool.poolHashes.length === 0) {
     return '';
   }
   const esc = escFn || ((s) => String(s ?? ''));
-  const bucketLabel = { tables: '多列表格', photoSplits: '图文玩法/案例', diagrams: '结构图谱' };
+  const isEn = locale === 'en';
+  const bucketLabel = isEn
+    ? { tables: 'Tables', photoSplits: 'Visual/Case Splits', diagrams: 'Diagrams' }
+    : { tables: '多列表格', photoSplits: '图文玩法/案例', diagrams: '结构图谱' };
   const chips = [];
   if (cohesivePool.anchorDeckHash) {
-    chips.push(`<span class="pool-chip anchor">主套壳 · ${esc(cohesivePool.anchorDeckHash.slice(0, 8))}</span>`);
+    chips.push(`<span class="pool-chip anchor">${isEn ? 'Anchor Shell' : '主套壳'} · ${esc(cohesivePool.anchorDeckHash.slice(0, 8))}</span>`);
   }
   for (const c of cohesivePool.companionDecks || []) {
     const cleanName = String(c.fileName || c.deckHash.slice(0, 8)).replace(/\.(pptx|pdf)$/i, '');
     const roles = (c.bucketsCovered || []).map((b) => bucketLabel[b] || b).join('/');
-    chips.push(`<span class="pool-chip comp">同系搭档（${esc(roles || '互补')}）· ${esc(cleanName.slice(0, 22))}${cleanName.length > 22 ? '…' : ''}</span>`);
+    chips.push(`<span class="pool-chip comp">${isEn ? 'Partner' : '同系搭档'}（${esc(roles || (isEn ? 'Complementary' : '互补'))}）· ${esc(cleanName.slice(0, 22))}${cleanName.length > 22 ? '…' : ''}</span>`);
   }
   const escCnt = Array.isArray(cohesivePool.escapePages) ? cohesivePool.escapePages.length : 0;
   if (escCnt > 0) {
-    chips.push(`<span class="pool-chip esc">稀缺图谱借调 ${escCnt} 页</span>`);
+    chips.push(`<span class="pool-chip esc">${isEn ? `Specialty Escape (${escCnt}p)` : `稀缺图谱借调 ${escCnt} 页`}</span>`);
   }
-  return `<div class="pool-bar"><b>同系选版池（${cohesivePool.poolHashes.length} 套）</b>${chips.join('')}</div>`;
+  return `<div class="pool-bar"><b>${isEn ? `Cohesive Pool (${cohesivePool.poolHashes.length} decks)` : `同系选版池（${cohesivePool.poolHashes.length} 套）`}</b>${chips.join('')}</div>`;
 }
 
 /**

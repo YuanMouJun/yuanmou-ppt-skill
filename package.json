@@ -1,7 +1,7 @@
 {
   "name": "@yuanmou/pptx-kit",
-  "version": "1.0.3",
-  "latestHighlights": "开启公开体验版式库 24 小时自动 ETag 热更新（云端更库后本地自动静默同步）",
+  "version": "1.0.4",
+  "latestHighlights": "重构案级场景占比精准选版、修复本地化素材表传递与并发热更新锁，并实现真中英双语对客产物",
   "description": "Agency-grade Editable PPTX Compiler, 1:1 Screenshot/PDF Layout Replica & Cross-Lingual ZH↔EN Deck Engine — 100% browser-isomorphic core, zero npm deps, zero Python",
   "keywords": [
     "ppt-generator",

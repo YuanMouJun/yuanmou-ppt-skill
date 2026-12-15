@@ -36,8 +36,8 @@ node <SKILL_DIR>/scripts/deck_cli.mjs screen-assets \
 
 ## 输出契约
 - `YuanMouPPT/asset_manifest.json`：含 `totalCount`、`usableCount`、`duplicatesSkipped`、`corruptAssets[]`、`unsupportedMedia[]`、`outlinePath`、`contactSheets[]`、`assetsSummaryPath` 与 `assets[]`。
-- `YuanMouPPT/assets_summary.md`：精简 Markdown 表格（每张可用图 1 行，含 ID、方向、尺寸、文件名与备注）。
+- `YuanMouPPT/可用素材清单.md`（英文 `Usable_Assets.md`，缺省 `assets_summary.md`）：精简 Markdown 表格（每张可用图 1 行，含 ID、方向、尺寸、文件名与备注）。
 - `YuanMouPPT/prev_deck_outline.json`（含 `.pptx` 输入时）：逐页标题、文本摘要、内嵌媒体清单与 `externalMediaWarnings[]`。
 
 ## 交接
-- 落盘后向阿康汇报可用总数、筛除脏图数、损坏/外链预警数，并贴出 `YuanMouPPT/asset_manifest.json`、`YuanMouPPT/assets_summary.md`（及 `YuanMouPPT/prev_deck_outline.json`）路径。
+- 落盘后向阿康汇报可用总数、筛除脏图数、损坏/外链预警数，并贴出 `YuanMouPPT/asset_manifest.json`、可用素材清单（及 `YuanMouPPT/prev_deck_outline.json`）路径。

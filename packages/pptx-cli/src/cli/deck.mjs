@@ -52,13 +52,14 @@ export async function runCli(argv = process.argv.slice(2)) {
   }
   if (cmd === 'search-ref-decks' || cmd === 'ref-deck-outline' || cmd === 'fetch-ref-source') {
     const m1 = await import('../m1-strategy/index.mjs');
-    if (cmd === 'search-ref-decks') return emit(await m1.runSearchRefDecks({ dbPath: String(flags.db || ''), query: String(flags.query || flags.keywords || ''), topic: flags.topic ? String(flags.topic) : null, scenario: flags.scenario ? String(flags.scenario) : null, minPages: flags['min-pages'] ? Number(flags['min-pages']) : 4, limit: flags.limit ? Number(flags.limit) : 8 }));
+    const forcePublicTrial = Boolean(flags['public-trial']);
+    if (cmd === 'search-ref-decks') return emit(await m1.runSearchRefDecks({ dbPath: String(flags.db || ''), query: String(flags.query || flags.keywords || ''), topic: flags.topic ? String(flags.topic) : null, scenario: flags.scenario ? String(flags.scenario) : null, minPages: flags['min-pages'] ? Number(flags['min-pages']) : 4, limit: flags.limit ? Number(flags.limit) : 8, forcePublicTrial }));
     if (cmd === 'ref-deck-outline') {
-      const fullRes = await m1.runRefDeckOutline({ dbPath: String(flags.db || ''), deckHash: String(flags.deck || flags['deck-hash'] || ''), compact: !flags.full });
+      const fullRes = await m1.runRefDeckOutline({ dbPath: String(flags.db || ''), deckHash: String(flags.deck || flags['deck-hash'] || ''), compact: !flags.full, forcePublicTrial });
       console.log(JSON.stringify(flags.full ? fullRes : { ok: fullRes.ok, mode: fullRes.mode, compact: true, deckHash: fullRes.deckHash, fileName: fullRes.fileName, ...(fullRes.sourceFileId ? { sourceFileId: fullRes.sourceFileId } : {}), slideCount: fullRes.slideCount, outlineLines: fullRes.outlineLines }, null, 2));
       return fullRes;
     }
-    return emit(await m1.runFetchRefSource({ dbPath: String(flags.db || ''), deckHash: String(flags.deck || flags['deck-hash'] || ''), outDir: flags.out ? String(flags.out) : 'YuanMouPPT/refs_source', localFilePath: flags.file ? String(flags.file) : null, maxPages: flags['max-pages'] ? Number(flags['max-pages']) : 40 }), true);
+    return emit(await m1.runFetchRefSource({ dbPath: String(flags.db || ''), deckHash: String(flags.deck || flags['deck-hash'] || ''), outDir: flags.out ? String(flags.out) : 'YuanMouPPT/refs_source', localFilePath: flags.file ? String(flags.file) : null, maxPages: flags['max-pages'] ? Number(flags['max-pages']) : 40, forcePublicTrial }), true);
   }
   if (cmd === 'validate-plan') {
     const { runValidatePlan } = await import('../m1-strategy/index.mjs');
@@ -116,7 +117,7 @@ export async function runCli(argv = process.argv.slice(2)) {
   }
   if (cmd === 'extract-pptx-layout') {
     const { runExtractPptxLayout } = await import('../m3-capsule/extract-pptx.mjs');
-    return emit(await runExtractPptxLayout({ pptxPath: flags.pptx || flags.in ? String(flags.pptx || flags.in) : null, templateId: flags['template-id'] ? String(flags['template-id']) : null, workerPlanPath: flags['from-worker-plan'] ? String(flags['from-worker-plan']) : null, dbPath: flags.db ? String(flags.db) : null, page: flags.page ? Number(flags.page) : 1, outLayoutPath: flags.out ? String(flags.out) : null, deckPath: flags.deck ? String(flags.deck) : null, pageId: flags['page-id'] ? String(flags['page-id']) : null, pageType: flags['page-type'] ? String(flags['page-type']) : 'content', recolorAccent: Boolean(flags['recolor-accent']), concurrency: flags.concurrency ? Number(flags.concurrency) : 4 }), true);
+    return emit(await runExtractPptxLayout({ pptxPath: flags.pptx || flags.in ? String(flags.pptx || flags.in) : null, templateId: flags['template-id'] ? String(flags['template-id']) : null, workerPlanPath: flags['from-worker-plan'] ? String(flags['from-worker-plan']) : null, dbPath: flags.db ? String(flags.db) : null, page: flags.page ? Number(flags.page) : 1, outLayoutPath: flags.out ? String(flags.out) : null, deckPath: flags.deck ? String(flags.deck) : null, pageId: flags['page-id'] ? String(flags['page-id']) : null, pageType: flags['page-type'] ? String(flags['page-type']) : 'content', recolorAccent: Boolean(flags['recolor-accent']), concurrency: flags.concurrency ? Number(flags.concurrency) : 4, forcePublicTrial: Boolean(flags['public-trial']) }), true);
   }
   if (cmd === 'mount' || cmd === 'checkout' || cmd === 'apply' || cmd === 'insert' || cmd === 'remove' || cmd === 'move') {
     return emit(await (await import('../m3-capsule/mounted.mjs')).runMountedCli(cmd, flags));

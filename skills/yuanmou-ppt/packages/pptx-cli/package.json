@@ -1,6 +1,6 @@
 {
   "name": "@yuanmou/pptx-cli",
-  "version": "1.0.3",
+  "version": "1.0.4",
   "description": "Node.js >= 22.5 host adapter with physically separated 4-stage lazy-loaded modules (m0-intake / m1-strategy / m2-provider / m3-capsule), zero-Python Tier-1 LibreOffice/Poppler render & vision pipeline, and million-scale node:sqlite provider for @yuanmou/pptx-kit v2.3.",
   "type": "module",
   "license": "Apache-2.0",

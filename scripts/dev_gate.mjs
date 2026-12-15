@@ -698,8 +698,8 @@ async function gate13AntiHairballGuard(root) {
     }
   }
 
-  // 13c/d/e for role manuals & SKILL.md: byte caps, zero real test-case leaks & host-neutral prompts (ADR-050)
-  const HOST_PRIVATE_PROMPT_RE = /\b(?:ask_question|read_file|send_message|define_subagent|invoke_subagent|image-generator)\b|file:\/\//;
+  // 13c/d/e for role manuals & SKILL.md: byte caps, zero real test-case leaks & cross-host neutrality (ADR-050 / ADR-052)
+  const HOST_PRIVATE_PROMPT_RE = /\b(?:ask_question|read_file|send_message|define_subagent|invoke_subagent|image-generator|AskUserQuestion|SendMessage|TeamCreate|present_files|view_file|write_to_file|get_skill_resources)\b|file:\/\//;
   const skillMdPath = path.join(root, 'skills', 'yuanmou-ppt', 'SKILL.md');
   if (existsSync(skillMdPath)) {
     const skillTxt = await fs.readFile(skillMdPath, 'utf8');

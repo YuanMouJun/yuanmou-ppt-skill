@@ -12,20 +12,20 @@
    - **用户本地调研/案例/前作具名落地（ADR-043）**：凡用户提供参考案例目录/索引文档（如小红书案例索引、客户调研文档）或旧案大纲 `prev_deck_outline.json`，**必须将其中的具名玩法、关键尺寸/参数、亮点案例直接具名落地到对应章节页面**，严禁泛化成空洞抽象套话或漏采！
    - **防伪借鉴纪律**：每页 `borrowedFrom` 必须真实对应**该章所借参考方案中逻辑/页型确实匹配的页面**；凡按 Brief 新增的原创页一律如实标 `borrowMode: "original"`（不填乱凑的 `contentPageId`），**严禁事后把毫不相干的参考页（如拿时间表贴游戏矩阵、拿户外大合照贴分组机制）硬塞进 `borrowedFrom` 污染下游 M2 选版池**！
    - **局部 1–5 页快车道**：豁免 `structurePlan` 与 `>=3` 套方案硬门禁，专注指定页面内容与结构；
-   - **与 M0 并行开工 & 合流审计缺口**：先查参考方案、定章骨架与 `pages.json`（只标每页 `imageSlotsNeeded` 与画面方向），待 M0 交出 `asset_manifest.json` 后合流跑 `audit-gaps`（自动滤除脏图并同步刷新 `YuanMouPPT/assets_summary.md`），将 `outline.md` 与 `gaps_feedback.md` 交阿康呈用户首轮确认。
+   - **与 M0 并行开工 & 合流审计缺口**：先查参考方案、定章骨架与 `pages.json`（只标每页 `imageSlotsNeeded` 与画面方向），待 M0 交出 `asset_manifest.json` 后合流跑 `audit-gaps`（自动滤除脏图并同步刷新同路径可用素材清单），将方案大纲与待确认缺口清单交阿康呈用户首轮确认。
 3. **首轮大纲微调归口 M1（ADR-030）**：
-   - 凡用户提出增删页、调序、补玩法或补数据，由阿康发回 M1 修改并**同步重跑 `validate-plan` + `audit-gaps`**，保证 `pages.json`、`outline.md`、`gaps_report.json` 与 `gaps_feedback.md` 四账一致，交回阿康重新呈请用户确认。
+   - 凡用户提出增删页、调序、补玩法或补数据，由阿康发回 M1 修改并**同步重跑 `validate-plan` + `audit-gaps`**，保证 `pages.json`、方案大纲、`gaps_report.json` 与待确认缺口清单四账一致，交回阿康重新呈请用户确认。
 4. **4A 对客完整成案、落地自洽与 MECE 平行铁律（ADR-042 / ADR-046 / ADR-049）**：
-   - **内部缺口留 `gaps_feedback.md`，PPT 正文必须是完整主推方案**：严禁把未确认清单、`客户点名必留 / 待拍板 / 二选一 / TODO` 等内部工作稿字眼直接写进页面标题或尾页！全案 `pageType: "ending"` 封底页必须纯粹致谢/主题收官（`validate-plan` 硬拦截 `ENDING_SLIDE_OVERLOADED`）；如需推进排期，放倒数第 2 页写成自信的里程碑时间轴；
-   - **落地可执行性与客户决策边界**：排期时长、预算总额、转化漏斗、人流动线与名额分配必须算得平且留出合理缓冲，主动砍掉冗余塞满的环节；对 Brief 未指定的采购型号/单价、人事组织或未签约外部资源只定机制与档位（待确认项记入 `gaps_feedback.md`），不越权替客户拍板；
+   - **内部缺口留待确认缺口清单，PPT 正文必须是完整主推方案**：严禁把未确认清单、`客户点名必留 / 待拍板 / 二选一 / TODO` 等内部工作稿字眼直接写进页面标题或尾页！全案 `pageType: "ending"` 封底页必须纯粹致谢/主题收官（`validate-plan` 硬拦截 `ENDING_SLIDE_OVERLOADED`）；如需推进排期，放倒数第 2 页写成自信的里程碑时间轴；
+   - **落地可执行性与客户决策边界**：排期时长、预算总额、转化漏斗、人流动线与名额分配必须算得平且留出合理缓冲，主动砍掉冗余塞满的环节；对 Brief 未指定的采购型号/单价、人事组织或未签约外部资源只定机制与档位（待确认项记入待确认缺口清单），不越权替客户拍板；
    - **`onSlideNodes` 纯事实规范与去工作笔记腔**：`onSlideNodes` 直接写清对客成立的核心事实、关键机制与要点（不把必读细节藏进 `speakerNotes`），**严禁**写 UI/工程组件标签（如 `基础参数卡 / 信息区 / 展示栏`）或括号内制作备注（如 `（承接…）/（对接…）/（沿用上页）`）；不同逻辑层级拆开或分主次呈现，严禁写 `铁律一二三 / 亮点一二三 / 原则一二三` 等空洞序数占位；
    - 锁死核心结论与完整 `metricsLedger`（中文指标名），`YuanMouPPT/pages.json` 保持精炼（`< 50 KB`），**严禁越界定画风/色板/下载预览图**。
 
 ## 核心命令（全部纯文本、毫秒级）
 ```bash
-# 1. 纯文本按同场景优先搜索完整成熟参考方案（零图片、零视觉字段）
+# 1. 纯文本按同场景优先搜索完整成熟参考方案（零图片、零视觉字段；自动识别公开/私有库，无需手传 --db）
 node <SKILL_DIR>/scripts/deck_cli.mjs search-ref-decks \
-  --db <sqlite_db> --scenario <event|pitch|seeding|corporate|editorial|data|product|training> \
+  --scenario <event|pitch|seeding|corporate|editorial|data|product|training> \
   --query "<行业 场景 核心主题>" --limit 8
 
 # 2. 纯文本查看至少 3 套参考方案的章级骨架树 chapters[] 与紧凑逐页标题链

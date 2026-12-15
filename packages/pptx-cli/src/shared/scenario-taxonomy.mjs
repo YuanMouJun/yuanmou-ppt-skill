@@ -1,7 +1,8 @@
 /**
- * Universal Multi-Scenario Taxonomy & Page-Nature Classifier (`shared/scenario-taxonomy.mjs`, ADR-020/021).
+ * Universal Multi-Scenario Taxonomy, Deck-Level Dominance Scoring & Page-Nature Classifier
+ * (`shared/scenario-taxonomy.mjs`, ADR-020 / ADR-021 / ADR-050 / ADR-052).
  * Shared cleanly by M1 Strategy Director (same-scenario deck search) and M2 Art Director
- * (within-scenario star calibration & atmosphere-vs-logic weighting) with zero cross-role coupling.
+ * (within-scenario star calibration, shell/companion dominance & atmosphere-vs-logic weighting).
  */
 
 export const SCENARIO_TAXONOMY = Object.freeze({
@@ -12,10 +13,10 @@ export const SCENARIO_TAXONOMY = Object.freeze({
     // Real-world libraries skew 1-3★ on event/gala/execution decks vs marketing decks
     midStarHeavy: true,
     keywords: [
-      '活动', '年会', '联欢', '晚会', '新春', '迎新', '游园', '庆典', '盛典', '典礼',
+      '线下活动', '活动策划', '年会', '联欢', '晚会', '新春', '迎新', '游园', '庆典', '盛典', '典礼',
       '嘉年华', '沙龙', '团建', '峰会', '论坛', '开业', '快闪', '市集', '露营', '音乐节',
       '运动会', '趣味', '破冰', '签到', '舞美', '执行方案', '落地方案', '节庆', '元旦', '春节',
-      '中秋', '端午', '周年庆', '答谢会', '派对', 'party', 'gala', 'event',
+      '中秋', '端午', '周年庆', '答谢会', '派对', '活动', 'party', 'gala', 'event',
     ],
   },
   seeding: {
@@ -23,12 +24,13 @@ export const SCENARIO_TAXONOMY = Object.freeze({
     label: '社媒种草与内容营销',
     styleProfile: 'seeding',
     midStarHeavy: false,
+    // Ordered highest-signal public+private domain terms first (pure marketing/channel discipline — zero industry/product nouns)
     keywords: [
-      '种草', '小红书', '抖音', '快手', 'b站', '哔哩哔哩', '达人', 'kol', 'koc', 'kfs',
-      '笔记', '爆文', '买手', '直播', '带货', '电商', '大促', '双11', '双十一', '618', '投放',
-      '投流', '媒介', '内容选题', '种草方案', '达人矩阵', '美妆', '护肤', '彩妆', '成分党', '测评', '口碑',
-      '信息流', '聚光', '蒲公英', '人群包', '灵犀', '千川', '内容营销', '私域', '小程序',
-      '用户运营', '社群运营', '会员运营', '京东', '天猫', '代运营', 'seeding',
+      '种草', '小红书', '抖音', '达人', '内容选题', '投流', '媒介', '电商', '直播', '私域',
+      '大促', '内容营销', '种草方案', '达人矩阵', '投放', '笔记', '爆文', '买手', '带货',
+      '快手', 'b站', '哔哩哔哩', '双11', '双十一', '618', '信息流', '聚光', '蒲公英',
+      '人群包', '灵犀', '千川', '小程序', '用户运营', '社群运营', '会员运营', '京东', '天猫',
+      '代运营', '测评', '口碑', 'kol', 'koc', 'kfs', 'seeding',
     ],
   },
   pitch: {
@@ -48,7 +50,7 @@ export const SCENARIO_TAXONOMY = Object.freeze({
     styleProfile: 'corporate',
     midStarHeavy: true,
     keywords: [
-      '公司介绍', '企业介绍', '企业简介', '品牌简介', '机构介绍', '公司与资质', '资质', '公司实力',
+      '公司与资质', '公司介绍', '企业介绍', '企业简介', '品牌简介', '机构介绍', '公司实力',
       '融资', '商业计划书', '招商', '公司概况', '发展历程', '核心优势', '业务布局', '团队介绍',
       'bp', 'corporate', 'profile',
     ],
@@ -60,7 +62,7 @@ export const SCENARIO_TAXONOMY = Object.freeze({
     midStarHeavy: true,
     keywords: [
       '画册', '杂志', '国潮', '国风', '文旅', '景区', '非遗', '艺术', '策展', '大片',
-      '摄影', '轻奢', '美学', '宋式', '青绿', '视觉', 'lookbook', 'editorial', 'album',
+      '摄影', '轻奢', '美学', '宋式', '青绿', 'lookbook', 'editorial', 'album',
     ],
   },
   data: {
@@ -70,8 +72,8 @@ export const SCENARIO_TAXONOMY = Object.freeze({
     midStarHeavy: false,
     keywords: [
       '复盘', '结案', '数据分析', '行业洞察', '趋势洞察', '市场调研', '白皮书', '行业报告',
-      '经营分析', '财报', '业绩', '看板', 'kpi', 'roi', '复盘报告', '月报', '周报', '季报',
-      '年报', '专项报告', 'data', 'report', 'insight',
+      '经营分析', '财报', '业绩', '看板', '复盘报告', '月报', '周报', '季报',
+      '年报', '专项报告', 'kpi', 'roi', 'data', 'report', 'insight',
     ],
   },
   product: {
@@ -80,9 +82,9 @@ export const SCENARIO_TAXONOMY = Object.freeze({
     styleProfile: 'product',
     midStarHeavy: false,
     keywords: [
-      '发布会', '新品', '产品介绍', '产品发布', '解决方案', '架构', '硬件', '汽车', '车型',
-      '科技', 'ai', '大模型', 'saas', '系统方案', '技术方案', '上市', '售卖', '单品',
-      'launch', 'product', 'tech',
+      '产品卖点', '发布会', '新品', '产品介绍', '产品发布', '解决方案', '技术与b2b', '架构',
+      '硬件', '汽车', '车型', '科技', '大模型', '系统方案', '技术方案', '上市', '售卖', '单品',
+      'gtm', 'saas', 'ai', 'launch', 'product', 'tech',
     ],
   },
   training: {
@@ -123,6 +125,24 @@ const SCENARIO_ALIASES = Object.freeze({
   '工作汇报': 'training',
 });
 
+/** Precompiled word-boundary regexes for short pure-ASCII keywords (`<=4` chars like `ai`, `bp`, `kol`) so `ai` never hits `detail`/`campaign`. */
+const SHORT_ASCII_RE_CACHE = new Map();
+function matchesKeyword(hay, kw) {
+  if (/^[a-z0-9]{1,4}$/.test(kw)) {
+    let re = SHORT_ASCII_RE_CACHE.get(kw);
+    if (!re) {
+      re = new RegExp(`(?:^|[^a-z0-9])${kw}(?:$|[^a-z0-9])`);
+      SHORT_ASCII_RE_CACHE.set(kw, re);
+    }
+    return re.test(hay);
+  }
+  return hay.includes(kw);
+}
+
+function isCompatibleScenarioPair(a, b) {
+  return (a === 'event' && b === 'training') || (a === 'training' && b === 'event');
+}
+
 /**
  * Detect primary business scenario from explicit flag, deckScenario, query, or filename text.
  * @param {string} hintText
@@ -151,9 +171,8 @@ export function detectScenario(hintText = '', explicitScenario = null) {
     const hits = [];
     let score = 0;
     for (const kw of spec.keywords) {
-      if (hay.includes(kw)) {
+      if (matchesKeyword(hay, kw)) {
         hits.push(kw);
-        // Longer specific Chinese phrases carry stronger signal than 2-char words
         score += kw.length >= 3 ? 2.0 : 1.2;
       }
     }
@@ -167,8 +186,7 @@ export function detectScenario(hintText = '', explicitScenario = null) {
       bestSpecific = cand;
     }
   }
-  // ADR-050: Concrete domain scenarios (seeding/event/product/data/training/editorial) outrank generic
-  // wrapper "pitch" ("竞标/比稿/提案") unless pitch overwhelmingly dominates (>2x, e.g. pure IMC pitch).
+  // ADR-050: Concrete domain scenarios outrank generic wrapper "pitch" unless pitch dominates >2x
   if (best?.id === 'pitch' && bestSpecific && bestSpecificScore >= 2.0 && bestScore <= bestSpecificScore * 2.0) {
     return bestSpecific;
   }
@@ -176,8 +194,8 @@ export function detectScenario(hintText = '', explicitScenario = null) {
 }
 
 /**
- * Compute how strongly a candidate deck/slide text aligns with `targetScenarioId` (`0..1`).
- * Also flags whether the text belongs heavily to a different competing scenario.
+ * Compute how strongly a single-slide or short text aligns with `targetScenarioId` (`0..1`).
+ * Removes artificial 0.72 floor when a competing scenario dominates (ADR-052).
  * @param {string} text
  * @param {string | null | undefined} targetScenarioId
  */
@@ -191,20 +209,16 @@ export function scoreScenarioAffinity(text, targetScenarioId) {
   const targetSpec = SCENARIO_TAXONOMY[targetScenarioId];
   let targetHits = 0;
   for (const kw of targetSpec.keywords) {
-    if (hay.includes(kw)) targetHits += kw.length >= 3 ? 1.5 : 1;
+    if (matchesKeyword(hay, kw)) targetHits += kw.length >= 5 ? 2.0 : (kw.length >= 3 ? 1.5 : 1);
   }
 
   let bestOtherId = null;
   let bestOtherHits = 0;
   for (const [id, spec] of Object.entries(SCENARIO_TAXONOMY)) {
-    if (id === targetScenarioId) continue;
-    // Allow natural overlap between campus/training and event (e.g. university annual gala)
-    if ((targetScenarioId === 'event' && id === 'training') || (targetScenarioId === 'training' && id === 'event')) {
-      continue;
-    }
+    if (id === targetScenarioId || isCompatibleScenarioPair(targetScenarioId, id)) continue;
     let h = 0;
     for (const kw of spec.keywords) {
-      if (hay.includes(kw)) h += kw.length >= 3 ? 1.5 : 1;
+      if (matchesKeyword(hay, kw)) h += kw.length >= 5 ? 2.0 : (kw.length >= 3 ? 1.5 : 1);
     }
     if (h > bestOtherHits) {
       bestOtherHits = h;
@@ -213,11 +227,20 @@ export function scoreScenarioAffinity(text, targetScenarioId) {
   }
 
   if (targetHits > 0) {
-    const ratio = targetHits / Math.max(1, targetHits + bestOtherHits * 0.5);
+    const share = targetHits / Math.max(1, targetHits + bestOtherHits);
+    if (bestOtherHits > targetHits * 1.35) {
+      return {
+        affinity: Math.round(Math.max(0.18, Math.min(0.48, share)) * 1000) / 1000,
+        targetHits,
+        competingScenario: bestOtherId,
+        competingHits: bestOtherHits,
+      };
+    }
+    const strength = Math.min(1, targetHits / 3);
     return {
-      affinity: Math.round(Math.min(1, 0.72 + Math.min(0.28, targetHits * 0.09) * ratio) * 1000) / 1000,
+      affinity: Math.round(Math.min(1, 0.55 + 0.45 * share * (0.55 + 0.45 * strength)) * 1000) / 1000,
       targetHits,
-      competingScenario: bestOtherHits > targetHits * 1.5 ? bestOtherId : null,
+      competingScenario: null,
       competingHits: bestOtherHits,
     };
   }
@@ -230,6 +253,147 @@ export function scoreScenarioAffinity(text, targetScenarioId) {
     };
   }
   return { affinity: 0.5, targetHits: 0, competingScenario: null, competingHits: bestOtherHits };
+}
+
+/**
+ * Deck-level slide-proportion scenario dominance scorer (ADR-052).
+ * Evaluates non-DISTINCT `GROUP_CONCAT(business_topic, '||')` slide topics + optional `fileName`
+ * so a 118-slide mixed mega-deck or 56%-corporate deck with 3 stray seeding pages can NEVER masquerade
+ * as a dedicated seeding/event/product/corporate deck. Strictly excludes visual traits/descriptions.
+ *
+ * @param {string} deckTopicsAll Pipe-delimited (`||`) per-slide `business_topic` values (non-DISTINCT)
+ * @param {string} fileName Optional deck filename (empty on anonymized public trial clusters)
+ * @param {string | null | undefined} targetScenarioId
+ */
+export function scoreDeckScenarioDominance(deckTopicsAll, fileName, targetScenarioId) {
+  if (!targetScenarioId || !SCENARIO_TAXONOMY[targetScenarioId]) {
+    return { affinity: 0.5, targetHits: 0, targetShare: 0, competingScenario: null, competingHits: 0 };
+  }
+  const fn = String(fileName || '').trim();
+  const rawSlides = String(deckTopicsAll || '')
+    .split('||')
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean);
+
+  if (rawSlides.length === 0) {
+    return fn
+      ? { ...scoreScenarioAffinity(fn, targetScenarioId), targetShare: 0 }
+      : { affinity: 0.4, targetHits: 0, targetShare: 0, competingScenario: null, competingHits: 0 };
+  }
+
+  // Classify each slide's business_topic by its strongest scenario signal (ignoring generic neutral topics)
+  const countsByScenario = new Map();
+  let taggedSlides = 0;
+  for (const slideTopic of rawSlides) {
+    let slideBestId = null;
+    let slideBestPts = 0;
+    const matchedIds = [];
+    for (const [id, spec] of Object.entries(SCENARIO_TAXONOMY)) {
+      let pts = 0;
+      for (const kw of spec.keywords) {
+        if (matchesKeyword(slideTopic, kw)) pts += kw.length >= 3 ? 1.5 : 1;
+      }
+      if (pts > 0) {
+        matchedIds.push({ id, pts });
+        if (pts > slideBestPts) {
+          slideBestPts = pts;
+          slideBestId = id;
+        }
+      }
+    }
+    if (matchedIds.length === 0) continue;
+    taggedSlides++;
+    // Credit full slide to top scenario, and 0.45 partial credit to strong co-occurring secondary topic
+    for (const m of matchedIds) {
+      const w = m.id === slideBestId ? 1.0 : (m.pts >= slideBestPts * 0.7 ? 0.45 : 0);
+      if (w > 0) countsByScenario.set(m.id, (countsByScenario.get(m.id) || 0) + w);
+    }
+  }
+
+  const fnRes = fn ? scoreScenarioAffinity(fn, targetScenarioId) : null;
+  if (taggedSlides === 0) {
+    return fnRes
+      ? { ...fnRes, targetShare: 0 }
+      : { affinity: 0.5, targetHits: 0, targetShare: 0, competingScenario: null, competingHits: 0 };
+  }
+
+  const targetPages = countsByScenario.get(targetScenarioId) || 0;
+  let bestOtherId = null;
+  let bestOtherPages = 0;
+  for (const [id, cnt] of countsByScenario.entries()) {
+    if (id === targetScenarioId || isCompatibleScenarioPair(targetScenarioId, id)) continue;
+    if (cnt > bestOtherPages) {
+      bestOtherPages = cnt;
+      bestOtherId = id;
+    }
+  }
+
+  const totalSignal = Math.max(1, [...countsByScenario.values()].reduce((a, b) => a + b, 0));
+  const targetShare = targetPages / totalSignal;
+  const otherShare = bestOtherPages / totalSignal;
+
+  // Blend filename signal when available (private 127K DB), otherwise rely 100% on real slide topic distribution
+  const fnSupportsTarget = Boolean(fnRes && fnRes.targetHits > 0 && !fnRes.competingScenario);
+  const fnCompetes = Boolean(fnRes && fnRes.competingScenario && fnRes.targetHits === 0);
+
+  // Special case: `pitch` (IMC / brand strategy) naturally spans multiple marketing channels; penalize only pure corporate/training/event-only decks
+  if (targetScenarioId === 'pitch' && !fnCompetes && targetPages === 0 && bestOtherId && ['seeding', 'product', 'data'].includes(bestOtherId) && otherShare < 0.75) {
+    return {
+      affinity: Math.round((0.55 + Math.min(0.25, taggedSlides / 40)) * 1000) / 1000,
+      targetHits: Math.max(1, Math.round(taggedSlides * 0.3)),
+      targetShare: 0.4,
+      competingScenario: null,
+      competingHits: bestOtherPages,
+    };
+  }
+
+  if (fnSupportsTarget && otherShare < 0.65) {
+    const aff = Math.min(1, 0.70 + 0.30 * Math.max(targetShare, 0.4));
+    return {
+      affinity: Math.round(aff * 1000) / 1000,
+      targetHits: Math.max(targetPages, fnRes.targetHits),
+      targetShare: Number(targetShare.toFixed(3)),
+      competingScenario: null,
+      competingHits: bestOtherPages,
+    };
+  }
+
+  // Competing scenario clearly dominates the deck's slides -> penalize even if 1-3 stray slides mention target!
+  const otherDominates =
+    bestOtherId &&
+    bestOtherPages >= 1.5 &&
+    (targetPages === 0 || (bestOtherPages > targetPages * 1.25 && targetShare < 0.38) || (fnCompetes && targetShare < 0.5));
+  if (otherDominates) {
+    const aff = Math.max(0.12, Math.min(0.42, targetShare));
+    return {
+      affinity: Math.round(aff * 1000) / 1000,
+      targetHits: targetPages,
+      targetShare: Number(targetShare.toFixed(3)),
+      competingScenario: bestOtherId,
+      competingHits: bestOtherPages,
+    };
+  }
+
+  if (targetPages > 0) {
+    // True proportion-weighted score: a pure 85% seeding deck (~0.96) cleanly beats a diluted 25% mega-deck (~0.56)!
+    const purityBoost = Math.pow(targetShare, 0.75);
+    const aff = Math.max(0.35, Math.min(1, 0.30 + 0.70 * purityBoost));
+    return {
+      affinity: Math.round(aff * 1000) / 1000,
+      targetHits: targetPages,
+      targetShare: Number(targetShare.toFixed(3)),
+      competingScenario: null,
+      competingHits: bestOtherPages,
+    };
+  }
+
+  return {
+    affinity: 0.48,
+    targetHits: 0,
+    targetShare: 0,
+    competingScenario: fnCompetes ? fnRes.competingScenario : null,
+    competingHits: bestOtherPages,
+  };
 }
 
 const ATMOSPHERE_PAGE_TYPES = new Set(['cover', 'section', 'ending', 'agenda', '封面', '过渡页', '章节页', '封底', '尾页', '目录']);

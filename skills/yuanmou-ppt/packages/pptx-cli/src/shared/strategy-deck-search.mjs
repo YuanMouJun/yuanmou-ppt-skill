@@ -16,15 +16,16 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { readZip, parseXml, findAll, getTextContent, utf8Decode } from '../../../pptx-core/index.mjs';
-import { hasMountedCustomProvider, isPublicTrialDisabled, resolveDefaultDbPath, syncPublicTrialIndex } from './public-trial.mjs';
-import { detectScenario, scoreScenarioAffinity } from './scenario-taxonomy.mjs';
+import { hasMountedCustomProvider, isPublicTrialDisabled, resolveCustomProviderPaths, resolveDefaultDbPath, syncPublicTrialIndex } from './public-trial.mjs';
+import { detectScenario, scoreDeckScenarioDominance } from './scenario-taxonomy.mjs';
 
 const execFileAsync = promisify(execFile);
 
-async function resolveStrategyDbPath(explicitPath) {
+async function resolveStrategyDbPath(explicitPath, forcePublicTrial = false) {
   const info = resolveDefaultDbPath({
     explicitDb: explicitPath,
-    hasCustomProvider: hasMountedCustomProvider(import.meta.url),
+    hasCustomProvider: forcePublicTrial ? false : hasMountedCustomProvider(import.meta.url),
+    forcePublicTrial,
   });
   if (info.isPublicTrial && !isPublicTrialDisabled()) {
     try {
@@ -123,8 +124,9 @@ export async function searchReferenceDecksPureText(dbPath, {
   scenario = null,
   minPages = 4,
   limit = 8,
+  forcePublicTrial = false,
 } = {}) {
-  const effectiveDbPath = await resolveStrategyDbPath(dbPath);
+  const effectiveDbPath = await resolveStrategyDbPath(dbPath, forcePublicTrial);
   if (!effectiveDbPath || !existsSync(effectiveDbPath)) {
     throw new Error(`SQLite database not found: ${effectiveDbPath}`);
   }
@@ -168,7 +170,7 @@ export async function searchReferenceDecksPureText(dbPath, {
       `${dh} AS deck_hash`,
       schema.hasFileName ? 'MAX(file_name) AS file_name' : "'' AS file_name",
       'COUNT(*) AS total_pages',
-      schema.hasBusinessTopic ? 'GROUP_CONCAT(DISTINCT business_topic) AS topics_csv' : "'' AS topics_csv",
+      schema.hasBusinessTopic ? "GROUP_CONCAT(business_topic, '||') AS topics_all" : "'' AS topics_all",
     ].join(', ');
     const allDecks = db
       .prepare(`SELECT ${deckAggCols} FROM ${tbl} WHERE ${dh} IS NOT NULL AND ${dh} != '' AND ${statusClause} GROUP BY ${dh} HAVING COUNT(*) >= ?`)
@@ -179,7 +181,8 @@ export async function searchReferenceDecksPureText(dbPath, {
     for (const row of allDecks) {
       const hash = String(row.deck_hash);
       const fileName = row.file_name ? String(row.file_name) : '';
-      const topicsStr = row.topics_csv ? String(row.topics_csv) : '';
+      const topicsAll = row.topics_all ? String(row.topics_all) : '';
+      const topicsStr = [...new Set(topicsAll.split('||').filter(Boolean))].join(',');
       const totalPages = Number(row.total_pages) || 0;
       const fnameLower = fileName.toLowerCase();
       const topicsLower = topicsStr.toLowerCase();
@@ -194,15 +197,15 @@ export async function searchReferenceDecksPureText(dbPath, {
         continue;
       }
       const scen = detectedScenario
-        ? scoreScenarioAffinity(`${fileName} ${topicsStr}`, detectedScenario.id)
+        ? scoreDeckScenarioDominance(topicsAll, fileName, detectedScenario.id)
         : { affinity: 0.5, targetHits: 0, competingScenario: null, competingHits: 0 };
       const preScore =
         fileTermMatches * 22 +
         topicTermMatches * 10 +
-        (detectedScenario ? (scen.targetHits > 0 ? 28 * scen.affinity : (scen.competingScenario ? -18 : 0)) : 0);
-      const meta = { deckHash: hash, fileName, topicsStr, totalPages, fileTermMatches, topicTermMatches, preScore };
+        (detectedScenario ? (scen.targetHits > 0 && !scen.competingScenario ? 28 * scen.affinity : (scen.competingScenario ? -18 : 0)) : 0);
+      const meta = { deckHash: hash, fileName, topicsStr, topicsAll, totalPages, fileTermMatches, topicTermMatches, preScore };
       deckMetaByHash.set(hash, meta);
-      if (terms.length === 0 || fileTermMatches > 0 || topicTermMatches > 0 || (detectedScenario && scen.targetHits > 0)) {
+      if (terms.length === 0 || fileTermMatches > 0 || topicTermMatches > 0 || (detectedScenario && scen.targetHits > 0 && !scen.competingScenario)) {
         pass1Ranked.push(meta);
       }
     }
@@ -335,12 +338,12 @@ export async function searchReferenceDecksPureText(dbPath, {
       const distinctPageTerms = [...d.distinctTermsHit].filter((x) => x.startsWith('p:')).length;
       const coverage = Math.min(1, d.matchedPages.length / Math.max(1, totalPages));
       const sampleSource = d.matchedPages.length > 0 ? d.matchedPages : d.allPagesSample;
-      const deckScenarioHay = `${d.fileName} ${[...d.topics].join(' ')} ${sampleSource.slice(0, 6).map((p) => p.rawTitle || '').join(' ')}`;
+      const metaAllTopics = deckMetaByHash.get(d.deckHash)?.topicsAll || [...d.topics].join('||');
       const scenScore = detectedScenario
-        ? scoreScenarioAffinity(deckScenarioHay, detectedScenario.id)
+        ? scoreDeckScenarioDominance(metaAllTopics, `${d.fileName} ${sampleSource.slice(0, 6).map((p) => p.rawTitle || '').join(' ')}`, detectedScenario.id)
         : { affinity: 0.5, targetHits: 0, competingScenario: null, competingHits: 0 };
       const scenarioBonus = detectedScenario
-        ? (scenScore.targetHits > 0 ? 32 * scenScore.affinity : (scenScore.competingScenario ? -22 : 0))
+        ? (scenScore.targetHits > 0 && !scenScore.competingScenario ? 32 * scenScore.affinity : (scenScore.competingScenario ? -22 : 0))
         : 0;
       const matchScore = Math.round(
         (fileTermMatches * 22 + distinctPageTerms * 12 + Math.min(d.matchedPages.length, 20) * 1.6 + coverage * 15 + scenarioBonus) * 100,
@@ -391,7 +394,7 @@ export async function searchReferenceDecksPureText(dbPath, {
  * Zero visual fields, zero preview paths, zero Drive I/O.
  */
 export async function getReferenceDeckOutlinePureText(dbPath, deckHashOrPrefix, opts = {}) {
-  const effectiveDbPath = await resolveStrategyDbPath(dbPath);
+  const effectiveDbPath = await resolveStrategyDbPath(dbPath, Boolean(opts.forcePublicTrial));
   if (!effectiveDbPath || !existsSync(effectiveDbPath)) {
     throw new Error(`SQLite database not found: ${effectiveDbPath}`);
   }
@@ -624,12 +627,7 @@ export async function extractReferenceDeckPureText({ filePath, maxPages = 40 }) 
 }
 
 export async function loadOptionalLocalSourceFetcher() {
-  const here = path.dirname(fileURLToPath(import.meta.url));
-  const candidates = [
-    process.env.YUANMOU_LOCAL_PROVIDER_PATH || null,
-    path.resolve(here, '..', 'm2-provider', 'custom-providers.local.mjs'),
-  ].filter(Boolean);
-  for (const p of candidates) {
+  for (const p of resolveCustomProviderPaths(import.meta.url)) {
     if (!existsSync(p)) continue;
     try {
       const mod = await import(pathToFileURL(p).href);
@@ -647,10 +645,10 @@ export async function loadOptionalLocalSourceFetcher() {
  * for a single slide template ID (`CP_...` or raw `content_page_id`) from SQLite.
  * Dynamically imports `node:sqlite` ONLY when called (zero overhead for non-DB runs).
  */
-export async function resolveSlideSourceMeta(dbPath, slideId) {
+export async function resolveSlideSourceMeta(dbPath, slideId, { forcePublicTrial = false } = {}) {
   const raw = String(slideId || '').trim();
   if (!raw) throw new Error('resolveSlideSourceMeta requires a non-empty slideId');
-  const effectiveDbPath = await resolveStrategyDbPath(dbPath);
+  const effectiveDbPath = await resolveStrategyDbPath(dbPath, forcePublicTrial);
   if (!effectiveDbPath || !existsSync(effectiveDbPath)) {
     throw new Error(`SQLite index DB not found at ${effectiveDbPath}`);
   }
@@ -706,6 +704,7 @@ export async function fetchAndExtractReferenceDeckPureText({
   outDir = 'YuanMouPPT/refs_source',
   localFilePath = null,
   maxPages = 40,
+  forcePublicTrial = false,
 }) {
   const absOutDir = path.resolve(outDir || 'YuanMouPPT/refs_source');
   mkdirSync(absOutDir, { recursive: true });
@@ -715,7 +714,7 @@ export async function fetchAndExtractReferenceDeckPureText({
   let sourceFileId = null;
 
   if (resolvedHash) {
-    const outline = await getReferenceDeckOutlinePureText(dbPath, resolvedHash);
+    const outline = await getReferenceDeckOutlinePureText(dbPath, resolvedHash, { forcePublicTrial });
     resolvedHash = outline.deckHash || resolvedHash;
     fileName = outline.fileName || fileName;
     sourceFileId = outline.sourceFileId || null;

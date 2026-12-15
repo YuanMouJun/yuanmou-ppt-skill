@@ -57,6 +57,7 @@ export async function runExtractPptxLayout({
   recolorAccent = false,
   refsSourceDir = 'YuanMouPPT/refs_source',
   concurrency = 4,
+  forcePublicTrial = false,
   _inFlightFetches = null,
 }) {
   if (workerPlanPath) {
@@ -67,6 +68,7 @@ export async function runExtractPptxLayout({
       recolorAccent,
       refsSourceDir,
       concurrency,
+      forcePublicTrial,
     });
   }
   let effectivePptxPath = pptxPath ? path.resolve(pptxPath) : null;
@@ -76,7 +78,7 @@ export async function runExtractPptxLayout({
 
   if (!effectivePptxPath && resolvedTemplateId) {
     const { resolveSlideSourceMeta, loadOptionalLocalSourceFetcher } = await import('../shared/strategy-deck-search.mjs');
-    sourceMeta = await resolveSlideSourceMeta(dbPath || '', resolvedTemplateId);
+    sourceMeta = await resolveSlideSourceMeta(dbPath || '', resolvedTemplateId, { forcePublicTrial });
     if (!sourceMeta) {
       return {
         ok: false,
@@ -257,6 +259,7 @@ export async function runExtractPptxBatchFromWorkerPlan({
   recolorAccent = false,
   refsSourceDir = null,
   concurrency = 4,
+  forcePublicTrial = false,
 }) {
   const absWp = path.resolve(workerPlanPath);
   if (!existsSync(absWp)) {
@@ -319,6 +322,7 @@ export async function runExtractPptxBatchFromWorkerPlan({
           pageType: t.pageType,
           recolorAccent,
           refsSourceDir: effectiveRefsDir,
+          forcePublicTrial,
           _inFlightFetches: inFlightFetches,
         });
       } catch (err) {

@@ -49,7 +49,7 @@
    node <SKILL_DIR>/scripts/deck_cli.mjs qa-audit \
      --fidelity YuanMouPPT/FIDELITY.md \
      --render-sha <64位renderSha256> \
-     [--pptx output/final.pptx --source-terms "旧方案品牌A,旧方案品牌B"]
+     [--pptx output/<项目名>_提案方案.pptx --source-terms "旧方案品牌A,旧方案品牌B"]
    ```
    - `ok: true`：回报阿康，由 M3 执行 `pack --strict-final --fidelity YuanMouPPT/FIDELITY.md` 封包交付。
    - `ok: false`：按上游责任岗拆清返工工单交回阿康，定点返工后重跑 `pack --prepare-audit` 再审。

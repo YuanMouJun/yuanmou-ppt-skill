@@ -8,7 +8,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { validatePagesPlan, isAppendixPage } from '../../../pptx-core/index.mjs';
 import { runCrossSlideAudit } from '../shared/cross-slide-audit.mjs';
-import { writeAssetsSummaryMarkdown } from '../shared/assets-summary.mjs';
+import { detectDeliverableLocale, writeAssetsSummaryMarkdown } from '../shared/assets-summary.mjs';
 
 export { runCrossSlideAudit };
 
@@ -25,35 +25,36 @@ const STRUCTURE_MODE_LABELS = {
  * Pure-text read-only search across complete historical decks in SQLite (zero visual fields/images).
  * Lazily loads `shared/strategy-deck-search.mjs` ONLY when invoked.
  */
-export async function runSearchRefDecks({ dbPath, query, topic = null, scenario = null, minPages = 4, limit = 8 }) {
+export async function runSearchRefDecks({ dbPath, query, topic = null, scenario = null, minPages = 4, limit = 8, forcePublicTrial = false }) {
   const { searchReferenceDecksPureText } = await import('../shared/strategy-deck-search.mjs');
-  return searchReferenceDecksPureText(dbPath, { query, topic, scenario, minPages, limit });
+  return searchReferenceDecksPureText(dbPath, { query, topic, scenario, minPages, limit, forcePublicTrial });
 }
 
 /**
  * Pure-text page-by-page strategy outline & title chain for one reference deck (zero visual fields/images).
  */
-export async function runRefDeckOutline({ dbPath, deckHash, compact = true }) {
+export async function runRefDeckOutline({ dbPath, deckHash, compact = true, forcePublicTrial = false }) {
   const { getReferenceDeckOutlinePureText } = await import('../shared/strategy-deck-search.mjs');
-  return getReferenceDeckOutlinePureText(dbPath, deckHash, { compact });
+  return getReferenceDeckOutlinePureText(dbPath, deckHash, { compact, forcePublicTrial });
 }
 
 /**
  * ADR-025: On-demand pure-text extraction of a reference deck source file (`.pptx`/`.pdf`) for thin-brief deep study.
  */
-export async function runFetchRefSource({ dbPath, deckHash, outDir = 'YuanMouPPT/refs_source', localFilePath = null, maxPages = 40 }) {
+export async function runFetchRefSource({ dbPath, deckHash, outDir = 'YuanMouPPT/refs_source', localFilePath = null, maxPages = 40, forcePublicTrial = false }) {
   const { fetchAndExtractReferenceDeckPureText } = await import('../shared/strategy-deck-search.mjs');
-  return fetchAndExtractReferenceDeckPureText({ dbPath, deckHash, outDir, localFilePath, maxPages });
+  return fetchAndExtractReferenceDeckPureText({ dbPath, deckHash, outDir, localFilePath, maxPages, forcePublicTrial });
 }
 
 /**
- * ADR-030 + ADR-043: Render a crisp, human-readable per-slide Markdown outline (`YuanMouPPT/outline.md`)
- * directly from `pages.json` (including a compact chapter-skeleton table when `structurePlan` is present,
- * eliminating separate `ref_decks_summary.md` clutter).
+ * ADR-030 + ADR-043 + ADR-052: Render a crisp, human-readable per-slide Markdown outline (auto zh/en)
+ * directly from `pages.json` (including a compact chapter-skeleton table when `structurePlan` is present).
  */
-export function buildHumanOutlineMarkdown(plan) {
+export function buildHumanOutlineMarkdown(plan, { outlineOutPath = '', locale = null } = {}) {
   const pages = Array.isArray(plan?.pages) ? plan.pages : [];
   const decks = Array.isArray(plan?.borrowedDecks) ? plan.borrowedDecks : [];
+  const sampleText = pages.slice(0, 8).map((p) => `${p.title || ''} ${p.coreMessage || ''}`).join(' ');
+  const isEn = (locale || detectDeliverableLocale(outlineOutPath, sampleText)) === 'en';
   const deckNameByHash = new Map();
   for (const d of decks) {
     const h = String(d?.deckHash || '').trim().toLowerCase();
@@ -64,19 +65,25 @@ export function buildHumanOutlineMarkdown(plan) {
     }
   }
   const sp = plan?.structurePlan && typeof plan.structurePlan === 'object' ? plan.structurePlan : null;
-  const spModeLabel = sp?.mode ? (STRUCTURE_MODE_LABELS[sp.mode] || sp.mode) : null;
-  const lines = [
-    `# 全案策略大纲（共 ${pages.length} 页）`,
-    '',
-    `- 适用场景：${plan?.deckScenario || '未标注'}｜参考方案：${decks.length} 套${spModeLabel ? `｜结构模式：${spModeLabel}` : ''}｜文案策略：${plan?.copyPolicy || 'distill'}`,
-  ];
+  const spModeLabel = sp?.mode ? (isEn ? sp.mode : (STRUCTURE_MODE_LABELS[sp.mode] || sp.mode)) : null;
+  const lines = isEn
+    ? [
+        `# Proposal Outline (${pages.length} Slides)`,
+        '',
+        `- Scenario: ${plan?.deckScenario || 'unspecified'} | Reference Decks: ${decks.length}${spModeLabel ? ` | Structure Mode: ${spModeLabel}` : ''} | Copy Policy: ${plan?.copyPolicy || 'distill'}`,
+      ]
+    : [
+        `# 全案策略大纲（共 ${pages.length} 页）`,
+        '',
+        `- 适用场景：${plan?.deckScenario || '未标注'}｜参考方案：${decks.length} 套${spModeLabel ? `｜结构模式：${spModeLabel}` : ''}｜文案策略：${plan?.copyPolicy || 'distill'}`,
+      ];
 
   if (sp && Array.isArray(sp.chapters) && sp.chapters.length > 0) {
     lines.push(
       '',
-      '## 方案章节骨架',
+      isEn ? '## Chapter Skeleton' : '## 方案章节骨架',
       '',
-      '| 本案章节 | 借鉴来源方案与原章节 | 结合 Brief 的取舍与适配 |',
+      isEn ? '| Section | Reference Deck & Source Chapter | Brief Adaptation |' : '| 本案章节 | 借鉴来源方案与原章节 | 结合 Brief 的取舍与适配 |',
       '|---|---|---|',
     );
     for (const ch of sp.chapters) {
@@ -84,7 +91,7 @@ export function buildHumanOutlineMarkdown(plan) {
       const rawH = String(ch?.sourceDeckHash || '').trim().toLowerCase();
       const deckLabel = deckNameByHash.get(rawH) || deckNameByHash.get(rawH.slice(0, 12)) || (rawH ? rawH.slice(0, 12) : '');
       const srcChap = String(ch?.sourceChapter || '').trim();
-      const srcCell = [deckLabel ? deckLabel.slice(0, 24) : null, srcChap || null].filter(Boolean).join(' · ').replace(/\|/g, '/') || '按 Brief 原创章节';
+      const srcCell = [deckLabel ? deckLabel.slice(0, 24) : null, srcChap || null].filter(Boolean).join(' · ').replace(/\|/g, '/') || (isEn ? 'Original section from Brief' : '按 Brief 原创章节');
       const adapt = String(ch?.adaptation || ch?.notes || '-').replace(/\|/g, '/').replace(/\n/g, ' ');
       lines.push(`| ${sec} | ${srcCell} | ${adapt} |`);
     }
@@ -92,9 +99,9 @@ export function buildHumanOutlineMarkdown(plan) {
 
   lines.push(
     '',
-    '## 逐页大纲明细',
+    isEn ? '## Slide-by-Slide Breakdown' : '## 逐页大纲明细',
     '',
-    '| 页码 | 页型 / 结构 | 标题 | 核心要点与硬实体 | 待补缺口 |',
+    isEn ? '| Slide | Type / Archetype | Title | Key Message & Facts | Open Gaps |' : '| 页码 | 页型 / 结构 | 标题 | 核心要点与硬实体 | 待补缺口 |',
     '|---|---|---|---|---|',
   );
   for (const p of pages) {
@@ -103,14 +110,14 @@ export function buildHumanOutlineMarkdown(plan) {
     const title = String(p.title || '').replace(/\|/g, '/').replace(/\n/g, ' ');
     const core = String(p.coreMessage || p.keyMessage || '').replace(/\|/g, '/').replace(/\n/g, ' ');
     const ents = Array.isArray(p.hardEntities) && p.hardEntities.length > 0
-      ? `硬实体：${p.hardEntities.slice(0, 6).join(' / ')}`
+      ? `${isEn ? 'Key facts: ' : '硬实体：'}${p.hardEntities.slice(0, 6).join(' / ')}`
       : '';
-    const detail = [core, ents].filter(Boolean).join('；').slice(0, 140) || '-';
+    const detail = [core, ents].filter(Boolean).join(isEn ? '; ' : '；').slice(0, 140) || '-';
     const missData = Array.isArray(p.missingData) && p.missingData.length > 0
-      ? `缺数据(${p.missingData.length})`
+      ? (isEn ? `Data(${p.missingData.length})` : `缺数据(${p.missingData.length})`)
       : '';
     const missImg = Array.isArray(p.missingImages) && p.missingImages.length > 0
-      ? `缺图(${p.missingImages.length})`
+      ? (isEn ? `Images(${p.missingImages.length})` : `缺图(${p.missingImages.length})`)
       : '';
     const meta = [missData, missImg].filter(Boolean).join(' · ').replace(/\|/g, '/') || '-';
     lines.push(`| ${pid} | ${kind} | ${title} | ${detail} | ${meta} |`);
@@ -227,12 +234,12 @@ export function runValidatePlan({ planPath, minRefDecks = 3, allowFewRefs = fals
     }
   }
 
-  // ADR-030 + ADR-043 + ADR-050: Auto-render human-readable outline (supports localized `--outline-out`)
+  // ADR-030 + ADR-043 + ADR-050 + ADR-052: Auto-render human-readable outline (auto zh/en)
   const outlineMdPath = outlineOutPath
     ? path.resolve(String(outlineOutPath))
     : path.join(path.dirname(path.resolve(planPath)), 'outline.md');
   mkdirSync(path.dirname(outlineMdPath), { recursive: true });
-  writeFileSync(outlineMdPath, buildHumanOutlineMarkdown(plan), 'utf8');
+  writeFileSync(outlineMdPath, buildHumanOutlineMarkdown(plan, { outlineOutPath: outlineMdPath }), 'utf8');
 
   return {
     ...res,
@@ -244,7 +251,37 @@ export function runValidatePlan({ planPath, minRefDecks = 3, allowFewRefs = fals
   };
 }
 
-function buildGapFeedbackMarkdown({ dataGaps, imageGaps, availableAssetsCount, screenedOutAssetsCount = 0, totalPages }) {
+function buildGapFeedbackMarkdown({ dataGaps, imageGaps, availableAssetsCount, screenedOutAssetsCount = 0, totalPages, locale = 'zh' }) {
+  if (locale === 'en') {
+    const assetSummary = screenedOutAssetsCount > 0
+      ? `${availableAssetsCount} usable (${screenedOutAssetsCount} watermarked/low-res screened out)`
+      : `${availableAssetsCount} usable`;
+    const lines = [
+      '## Open Questions & Asset Gaps Checklist',
+      '',
+      `- Total Slides: ${totalPages} | Usable Image Assets: ${assetSummary}`,
+    ];
+    if (dataGaps.length === 0 && imageGaps.length === 0) {
+      lines.push('- No blocking data or image gaps detected. Ready to proceed once the outline is approved.');
+      return lines.join('\n');
+    }
+    if (dataGaps.length > 0) {
+      lines.push('', '### 1. Recommended Data / Facts to Confirm');
+      for (const g of dataGaps) lines.push(`- **P${g.slideIndex} (${g.pageId})**: Missing "${g.field}"`);
+    }
+    if (imageGaps.length > 0) {
+      lines.push('', '### 2. Recommended Photos / Visuals / Logos to Supply');
+      for (const g of imageGaps) lines.push(`- **P${g.slideIndex} (${g.pageId})**: ${g.description} (missing ${g.missingCount}, suggested orientation: ${g.orientation})`);
+    }
+    lines.push(
+      '',
+      '### How to Proceed (reply with any option)',
+      '1. Share missing numbers/facts or drop new images into your assets folder;',
+      '2. Proceed as-is: missing data uses authorized placeholders and missing photos auto-switch to vector layouts or editable image placeholders;',
+      '3. Request any slide additions, removals, or strategic adjustments along with your reply.',
+    );
+    return lines.join('\n');
+  }
   const assetSummary = screenedOutAssetsCount > 0
     ? `${availableAssetsCount} 张（已剔除 ${screenedOutAssetsCount} 张带水印/低清脏图）`
     : `${availableAssetsCount} 张`;
@@ -370,12 +407,15 @@ export function runAuditGaps({ planPath, assetsPath, outPath, mdOutPath = null, 
     metricsLedger: plan.metricsLedger || null,
   });
 
+  const gapSampleText = (plan.pages || []).slice(0, 8).map((p) => `${p.title || ''} ${p.coreMessage || ''}`).join(' ');
+  const gapLocale = detectDeliverableLocale(mdOutPath || '', gapSampleText);
   const gapFeedbackMarkdown = buildGapFeedbackMarkdown({
     dataGaps,
     imageGaps,
     availableAssetsCount: availableAssets.length,
     screenedOutAssetsCount,
     totalPages: (plan.pages || []).length,
+    locale: gapLocale,
   });
 
   // ADR-030 / ADR-042 / ADR-050: Keep sibling asset summary synced (preserving localized `manifest.assetsSummaryPath`)

@@ -24,7 +24,8 @@ import {
   loadCustomProvider,
 } from './sqlite-v2.mjs';
 import { printProviderCliHelp } from '../shared/cli-help.mjs';
-import { createPublicTrialProvider, isPublicTrialDisabled, resolveDefaultDbPath, syncPublicTrialIndex } from '../shared/public-trial.mjs';
+import { createPublicTrialProvider, isPublicTrialDisabled, readTrialCacheInfo, resolveDefaultDbPath, syncPublicTrialIndex } from '../shared/public-trial.mjs';
+import { detectDeliverableLocale, getBoardLocaleStrings } from '../shared/assets-summary.mjs';
 import { buildLabeledRowGridPng } from '../vision/compare.mjs';
 import {
   buildCjkBigramFtsIndex,
@@ -187,22 +188,19 @@ export function buildSelectionBoardHtml(batchResults, opts = {}) {
   const boardDir = opts.boardOut ? path.dirname(path.resolve(opts.boardOut)) : null;
   const preselectedMap = opts.preselectedMap && typeof opts.preselectedMap === 'object' ? opts.preselectedMap : {};
   const esc = htmlEsc;
+  const sampleTitles = (batchResults || []).slice(0, 8).map((p) => p?.title || '').join(' ');
+  const locale = opts.locale || detectDeliverableLocale(opts.boardOut || '', sampleTitles);
+  const L = getBoardLocaleStrings(locale);
 
   const resolveThumbHtml = (c) => {
-    if (!c) return '<div class="noimg">暂无缩略图</div>';
-    if (c.boardAssetRelPath) {
-      return `<img class="th" src="${esc(c.boardAssetRelPath)}" loading="lazy" alt="${esc(c.slideId)}">`;
-    }
+    if (!c) return `<div class="noimg">${L.noImg}</div>`;
+    if (c.boardAssetRelPath) return `<img class="th" src="${esc(c.boardAssetRelPath)}" loading="lazy" alt="${esc(c.slideId)}">`;
     if (c.localPreviewPath) {
-      const imgSrc = boardDir
-        ? path.relative(boardDir, c.localPreviewPath).replace(/\\/g, '/')
-        : c.localPreviewPath;
+      const imgSrc = boardDir ? path.relative(boardDir, c.localPreviewPath).replace(/\\/g, '/') : c.localPreviewPath;
       return `<img class="th" src="${esc(imgSrc)}" loading="lazy" alt="${esc(c.slideId)}">`;
     }
-    if (c.previewLocator && /^https?:\/\//i.test(c.previewLocator)) {
-      return `<img class="th" src="${esc(c.previewLocator)}" loading="lazy" alt="${esc(c.slideId)}">`;
-    }
-    return '<div class="noimg">暂无缩略图（离线模式）</div>';
+    if (c.previewLocator && /^https?:\/\//i.test(c.previewLocator)) return `<img class="th" src="${esc(c.previewLocator)}" loading="lazy" alt="${esc(c.slideId)}">`;
+    return `<div class="noimg">${L.noImgOffline}</div>`;
   };
 
   const renderCandidateCards = (candidates, radioName, dataMembers = '', preselectedSlideId = null) => {
@@ -211,35 +209,23 @@ export function buildSelectionBoardHtml(batchResults, opts = {}) {
       .map((c) => {
         const badge = c.precompiledIr ? '<span class="ir">IR</span>' : '';
         const imgSlots = typeof c.imageSlots === 'number' ? c.imageSlots : 0;
-        const slotBadge = imgSlots === 0
-          ? '<span class="vec">[纯矢量 0 图]</span>'
-          : `<span class="pic">[含 ${imgSlots} 个配图槽 · 缺图自动留可替换占位框]</span>`;
+        const slotBadge = imgSlots === 0 ? `<span class="vec">${L.vecBadge}</span>` : `<span class="pic">${L.picBadge(imgSlots)}</span>`;
         const trText = c.transferabilityLabel ? `${c.transferability}/5 (${c.transferabilityLabel})` : `${c.transferability}/5`;
-        const trBadge = c.transferability ? `<span class="tr">可迁移性 ${esc(trText)}</span>` : '';
+        const trBadge = c.transferability ? `<span class="tr">${L.trLabel} ${esc(trText)}</span>` : '';
         const thumbHtml = resolveThumbHtml(c);
         const memAttr = dataMembers ? ` data-members="${esc(dataMembers)}"` : '';
         const bd = c.scoreBreakdown;
-        const scoreTag = bd
-          ? `<span class="sc" title="结构${bd.struct} 风格${bd.style} 工艺${bd.craft} 连贯${bd.session} 门控×${bd.gate}">推荐分 ${esc(c.score)}</span>`
-          : '';
+        const scoreTag = bd ? `<span class="sc" title="S:${bd.struct} St:${bd.style} C:${bd.craft} Se:${bd.session} G:${bd.gate}">${L.scoreLabel} ${esc(c.score)}</span>` : '';
         const anchorBadge = c.fromAnchorShell
-          ? `<span class="ir">[主视觉套壳 · 同源 ★${c.stars ?? '?'}]</span>`
-          : (c.fromAnchorDeck ? `<span class="ir">[同方案 · ★${c.stars ?? '?'}]</span>` : '');
+          ? `<span class="ir">${L.anchorShellBadge(c.stars ?? '?')}</span>`
+          : (c.fromAnchorDeck ? `<span class="ir">${L.anchorDeckBadge(c.stars ?? '?')}</span>` : '');
         const compBadge = !c.fromAnchorShell && !c.fromAnchorDeck && c.fromCompanionDeck
-          ? '<span class="comp">[同系搭档]</span>'
-          : (!c.fromAnchorShell && !c.fromAnchorDeck && c.fromEscapeHatch ? '<span class="esc">[稀缺图谱]</span>' : '');
-        const scenBadge = !c.fromAnchorShell && !c.fromAnchorDeck && !c.fromCompanionDeck && !c.fromEscapeHatch && c.sameScenarioMatch
-          ? '<span class="scen">[同场景]</span>'
-          : '';
-        const m1Badge = c.fromM1Reference
-          ? (c.m1DemotedReference
-            ? `<span class="tr">[M1策略原页 · 仅参考 ★${c.stars ?? '?'}]</span>`
-            : `<span class="m1ref">[M1参考原页 · ★${c.stars ?? '?'}]</span>`)
-          : '';
+          ? `<span class="comp">${L.compBadge}</span>`
+          : (!c.fromAnchorShell && !c.fromAnchorDeck && c.fromEscapeHatch ? `<span class="esc">${L.escBadge}</span>` : '');
+        const scenBadge = !c.fromAnchorShell && !c.fromAnchorDeck && !c.fromCompanionDeck && !c.fromEscapeHatch && c.sameScenarioMatch ? `<span class="scen">${L.scenBadge}</span>` : '';
+        const m1Badge = c.fromM1Reference ? (c.m1DemotedReference ? `<span class="tr">${L.m1Demoted(c.stars ?? '?')}</span>` : `<span class="m1ref">${L.m1Badge(c.stars ?? '?')}</span>`) : '';
         const cleanDeckName = String(c.fileName || '').replace(/\.(pptx|pdf)$/i, '');
-        const srcDeckHtml = cleanDeckName
-          ? `<div class="src" title="${esc(cleanDeckName)}">来源：${esc(cleanDeckName.slice(0, 34))}${cleanDeckName.length > 34 ? '…' : ''}</div>`
-          : '';
+        const srcDeckHtml = cleanDeckName ? `<div class="src" title="${esc(cleanDeckName)}">${L.srcPrefix}${esc(cleanDeckName.slice(0, 34))}${cleanDeckName.length > 34 ? '…' : ''}</div>` : '';
         const subMeta = [c.archetype, c.toneChrome].filter(Boolean).join(' · ');
         const isPreChecked = Boolean(preselectedSlideId && c.slideId === preselectedSlideId);
         return `<label class="c" onmousedown="prepRadio(this)"><input type="radio" name="${esc(radioName)}"${memAttr} value="${esc(c.slideId)}"${isPreChecked ? ' checked' : ''} onclick="clickRadio(this)">${thumbHtml}<div><b>${esc(c.slideId)}</b> ★${c.stars} ${scoreTag} ${anchorBadge} ${compBadge} ${scenBadge} ${m1Badge} ${trBadge} ${badge}</div>${srcDeckHtml}<div class="bdg">${slotBadge}</div><small>${esc(subMeta)}</small><p>${esc((c.rawLayout || '').slice(0, 72))}</p></label>`;
@@ -276,7 +262,7 @@ export function buildSelectionBoardHtml(batchResults, opts = {}) {
       const pageTag = [page.pageType || 'section', page.pageRole].filter(Boolean).join(' · ');
       const cleanDeckName = String(locked.fileName || '').replace(/\.(pptx|pdf)$/i, '');
       sections.push(
-        `<section class="shell-locked" data-shell-locked="1" data-page-id="${esc(pid)}" data-slide-id="${esc(locked.slideId)}" data-page-count="1"><div class="locked-row"><div class="locked-info"><div class="row-head"><span class="tag">${esc(pageTag)}</span><span class="st-pill locked">已锁定主视觉套壳 · 无需重选</span></div><b>${esc(pageLabel)} ${esc(page.title)}</b><small>已原位固定为所选套壳：<b>${esc(locked.slideId)}</b> ★${locked.stars ?? '?'}${cleanDeckName ? ` ｜ ${esc(cleanDeckName.slice(0, 42))}` : ''}</small></div><div class="locked-thumb">${resolveThumbHtml(locked)}</div></div></section>`,
+        `<section class="shell-locked" data-shell-locked="1" data-page-id="${esc(pid)}" data-slide-id="${esc(locked.slideId)}" data-page-count="1"><div class="locked-row"><div class="locked-info"><div class="row-head"><span class="tag">${esc(pageTag)}</span><span class="st-pill locked">${L.lockedPill}</span></div><b>${esc(pageLabel)} ${esc(page.title)}</b><small><b>${esc(locked.slideId)}</b> ★${locked.stars ?? '?'}${L.lockedMeta}${cleanDeckName ? ` ｜ ${esc(cleanDeckName.slice(0, 42))}` : ''}</small></div><div class="locked-thumb">${resolveThumbHtml(locked)}</div></div></section>`,
       );
       continue;
     }
@@ -288,25 +274,23 @@ export function buildSelectionBoardHtml(batchResults, opts = {}) {
       renderedGroups.add(page.sharedLayoutGroup);
       const groupPages = batchResults.filter((x) => !x.shellLocked && x.sharedLayoutGroup === page.sharedLayoutGroup);
       const rangeLabel = formatGroupRangeLabel(groupPages);
-      const grpBadge = `[${page.sharedGroupLabel || '共享版式'} · 共 ${groupPages.length} 页]`;
+      const grpBadge = `[${page.sharedGroupLabel || L.sharedGroup} · ${L.groupCount(groupPages.length)}]`;
       const memberIds = groupPages.map((x) => x.pageId || String(x.slideIndex)).join(',');
       const titlesList = groupPages.map((x) => `P${x.slideIndex} ${x.title}`).join(' / ');
       const preId = preselectedMap[String(groupPages[0]?.pageId || '')] || null;
       const allGroupPreSame = preId && groupPages.every((gp) => preselectedMap[String(gp.pageId || '')] === preId);
       const pillClass = allGroupPreSame ? 'st-pill picked' : 'st-pill reselect';
-      const pillText = allGroupPreSame ? '已挑定 ✓' : '未勾（将重选）';
-      const summaryCard = `<div class="orig grp-card"><div class="row-head"><span class="tag">${esc(grpBadge)}</span><span class="${pillClass}">${pillText}</span></div><b>${esc(rangeLabel)} 共版选型</b><small>${esc(titlesList)}</small><button type="button" class="split-btn" onclick="toggleSplit('${esc(page.sharedLayoutGroup)}')">[拆开单独选]</button></div>`;
+      const pillText = allGroupPreSame ? L.pickedPill : L.reselectPill;
+      const summaryCard = `<div class="orig grp-card"><div class="row-head"><span class="tag">${esc(grpBadge)}</span><span class="${pillClass}">${pillText}</span></div><b>${esc(rangeLabel)} ${L.sharedGroupHeading}</b><small>${esc(titlesList)}</small><button type="button" class="split-btn" onclick="toggleSplit('${esc(page.sharedLayoutGroup)}')">[${L.splitBtn}]</button></div>`;
       const mergedRow = `<section class="grp-merged" data-grp="${esc(page.sharedLayoutGroup)}" data-members="${esc(memberIds)}" data-page-count="${groupPages.length}"${allGroupPreSame ? ' data-picked="1"' : ''}><div class="g">${summaryCard}${renderCandidateCards(page.candidates, `grp:${page.sharedLayoutGroup}`, memberIds, allGroupPreSame ? preId : null)}</div></section>`;
       const splitRows = groupPages.map((gp) => {
         const gpid = String(gp.pageId || `p${String(gp.slideIndex).padStart(2, '0')}`);
         const gpPre = preselectedMap[gpid] || null;
-        const entities = Array.isArray(gp.hardEntities) && gp.hardEntities.length
-          ? `<div class="ent">硬实体(${gp.hardEntities.length}): ${esc(gp.hardEntities.join(' / '))}</div>`
-          : '';
+        const entities = Array.isArray(gp.hardEntities) && gp.hardEntities.length ? `<div class="ent">${L.entPrefix}(${gp.hardEntities.length}): ${esc(gp.hardEntities.join(' / '))}</div>` : '';
         const pageLabel = gp.pageId ? `${gp.pageId} · P${gp.slideIndex}` : `P${gp.slideIndex}`;
         const gpTag = [gp.pageType || 'content', gp.pageRole].filter(Boolean).join(' · ');
-        const gpMeta = [gp.archetype, gp.diagramFamily || '无图示'].filter(Boolean).join(' · ');
-        const sc = `<div class="orig"><div class="row-head"><span class="tag">${esc(gpTag)}</span><span class="${gpPre ? 'st-pill picked' : 'st-pill reselect'}">${gpPre ? '已挑定 ✓' : '未勾（将重选）'}</span></div><b>${esc(pageLabel)} ${esc(gp.title)}</b><small>${esc(gpMeta)}</small>${entities}</div>`;
+        const gpMeta = [gp.archetype, gp.diagramFamily].filter(Boolean).join(' · ');
+        const sc = `<div class="orig"><div class="row-head"><span class="tag">${esc(gpTag)}</span><span class="${gpPre ? 'st-pill picked' : 'st-pill reselect'}">${gpPre ? L.pickedPill : L.reselectPill}</span></div><b>${esc(pageLabel)} ${esc(gp.title)}</b><small>${esc(gpMeta)}</small>${entities}</div>`;
         return `<section class="grp-split" data-grp="${esc(page.sharedLayoutGroup)}" data-page-id="${esc(gpid)}" data-page-count="1"${gpPre ? ' data-picked="1"' : ''} style="display:none"><div class="g">${sc}${renderCandidateCards(gp.candidates, `p:${gpid}`, '', gpPre)}</div></section>`;
       }).join('');
       sections.push(mergedRow + splitRows);
@@ -314,21 +298,17 @@ export function buildSelectionBoardHtml(batchResults, opts = {}) {
     }
 
     const preId = preselectedMap[pid] || null;
-    const entities = Array.isArray(page.hardEntities) && page.hardEntities.length
-      ? `<div class="ent">硬实体(${page.hardEntities.length}): ${esc(page.hardEntities.join(' / '))}</div>`
-      : '';
+    const entities = Array.isArray(page.hardEntities) && page.hardEntities.length ? `<div class="ent">${L.entPrefix}(${page.hardEntities.length}): ${esc(page.hardEntities.join(' / '))}</div>` : '';
     const pageLabel = page.pageId ? `${page.pageId} · P${page.slideIndex}` : `P${page.slideIndex}`;
     const pageTag = [page.pageType || 'content', page.pageRole].filter(Boolean).join(' · ');
-    const pageMeta = [page.archetype, page.diagramFamily || '无图示'].filter(Boolean).join(' · ');
-    const borrowInfo = page.borrowedFrom?.fileName
-      ? `<div class="brw">M1 参考：${esc(page.borrowedFrom.fileName)}${page.borrowedFrom.physicalPage ? ` P${page.borrowedFrom.physicalPage}` : ''}</div>`
-      : '';
-    const summaryCard = `<div class="orig"><div class="row-head"><span class="tag">${esc(pageTag)}</span><span class="${preId ? 'st-pill picked' : 'st-pill reselect'}">${preId ? '已挑定 ✓' : '未勾（将重选）'}</span></div><b>${esc(pageLabel)} ${esc(page.title)}</b><small>${esc(pageMeta)}</small>${borrowInfo}${entities}</div>`;
+    const pageMeta = [page.archetype, page.diagramFamily].filter(Boolean).join(' · ');
+    const borrowInfo = page.borrowedFrom?.fileName ? `<div class="brw">${L.m1RefPrefix}${esc(page.borrowedFrom.fileName)}${page.borrowedFrom.physicalPage ? ` P${page.borrowedFrom.physicalPage}` : ''}</div>` : '';
+    const summaryCard = `<div class="orig"><div class="row-head"><span class="tag">${esc(pageTag)}</span><span class="${preId ? 'st-pill picked' : 'st-pill reselect'}">${preId ? L.pickedPill : L.reselectPill}</span></div><b>${esc(pageLabel)} ${esc(page.title)}</b><small>${esc(pageMeta)}</small>${borrowInfo}${entities}</div>`;
     sections.push(`<section data-page-id="${esc(pid)}" data-page-count="1"${preId ? ' data-picked="1"' : ''}><div class="g">${summaryCard}${renderCandidateCards(page.candidates, `p:${pid}`, '', preId)}</div></section>`);
   }
 
-  const poolBannerHtml = formatCohesivePoolBannerHtml(opts.cohesivePool, esc);
-  return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>Yuanmou v1.0.0 Selection Board</title><style>body{font-family:system-ui,-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;background:#0f172a;color:#e2e8f0;margin:0;padding:0 16px 32px}.topbar{position:sticky;top:0;z-index:50;display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;background:rgba(15,23,42,.96);backdrop-filter:blur(8px);border-bottom:1px solid #1e293b;padding:12px 4px;margin-bottom:12px}.topbar h2{margin:0;font-size:15px}.topbar .hint{font-size:12px;color:#94a3b8;margin-top:3px}.pool-bar{display:flex;align-items:center;flex-wrap:wrap;gap:8px;background:#111c33;border:1px solid #1e3a5f;border-radius:8px;padding:8px 12px;margin-bottom:14px;font-size:12px;color:#cbd5e1}.pool-chip{padding:2px 8px;border-radius:999px;font-size:11px;font-weight:600}.pool-chip.anchor{background:#065f46;color:#a7f3d0}.pool-chip.comp{background:#7c2d12;color:#fed7aa}.pool-chip.esc{background:#4c1d95;color:#e9d5ff}.comp{background:#c2410c;color:#ffedd5;font-size:10px;padding:1px 5px;border-radius:3px;margin-left:4px;font-weight:600}.esc{background:#6d28d9;color:#ede9fe;font-size:10px;padding:1px 5px;border-radius:3px;margin-left:4px;font-weight:600}.bar-actions{display:flex;align-items:center;gap:10px;flex-wrap:wrap}.prog{font-size:13px;background:#1e293b;border:1px solid #334155;padding:6px 10px;border-radius:6px;color:#cbd5e1}.prog b{color:#38bdf8}.prog b.ok{color:#34d399}.prog b.warn{color:#fbbf24}section{margin-bottom:14px}.shell-locked{margin-bottom:10px}.locked-row{display:flex;align-items:center;justify-content:space-between;gap:14px;background:#0b192c;border:1px dashed #10b981;border-radius:8px;padding:8px 12px}.locked-info{flex:1;min-width:0}.locked-thumb{width:176px;flex-shrink:0}.locked-thumb .th{margin:0}.g{display:grid;grid-template-columns:240px repeat(auto-fill,minmax(230px,1fr));gap:10px}.orig{background:#172554;border:1px solid #1d4ed8;border-radius:8px;padding:10px}.grp-card{background:#1e1b4b;border-color:#6366f1}.row-head{display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:4px}.st-pill{font-size:10px;padding:2px 6px;border-radius:999px;background:#1e293b;color:#94a3b8;border:1px solid #334155;white-space:nowrap}.st-pill.picked{background:#065f46;color:#6ee7b7;border-color:#10b981}.st-pill.locked{background:#064e3b;color:#a7f3d0;border-color:#10b981}.st-pill.reselect{background:#451a03;color:#fde68a;border-color:#d97706}.split-btn{margin-top:8px;padding:4px 8px;font-size:11px;background:#312e81;color:#c7d2fe;border:1px solid #6366f1;border-radius:4px;cursor:pointer}.tag{font-size:11px;color:#93c5fd}.brw{font-size:11px;color:#a7f3d0;margin-top:4px}.ent{font-size:11px;color:#fde68a;margin-top:6px}.c{display:block;background:#1e293b;border:1px solid #334155;border-radius:8px;padding:10px;cursor:pointer;transition:border-color .15s,background .15s}.c:has(input:checked){border-color:#38bdf8;background:#0c4a6e;box-shadow:0 0 0 1px #38bdf8}.th{width:100%;aspect-ratio:16/9;object-fit:cover;border-radius:4px;margin:6px 0;background:#020617;display:block}.noimg{width:100%;aspect-ratio:16/9;display:flex;align-items:center;justify-content:center;font-size:11px;color:#64748b;background:#0f172a;border-radius:4px;margin:6px 0}.ir{background:#10b981;color:#022c22;font-size:10px;padding:1px 4px;border-radius:3px;margin-left:4px;font-weight:600}.scen{background:#065f46;color:#6ee7b7;font-size:10px;padding:1px 5px;border-radius:3px;margin-left:4px;font-weight:600}.m1ref{background:#f59e0b;color:#451a03;font-size:10px;padding:1px 5px;border-radius:3px;margin-left:4px;font-weight:600}.tr{background:#334155;color:#e2e8f0;font-size:10px;padding:1px 4px;border-radius:3px;margin-left:4px}.sc{background:#1e3a8a;color:#bfdbfe;font-size:10px;padding:1px 5px;border-radius:3px;margin-left:4px}.src{font-size:11px;color:#93c5fd;margin-top:4px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.bdg{margin-top:4px}.vec{background:#064e3b;color:#6ee7b7;font-size:10px;padding:1px 5px;border-radius:3px}.pic{background:#1e3a8a;color:#93c5fd;font-size:10px;padding:1px 5px;border-radius:3px}small{color:#94a3b8;display:block;margin-top:4px;font-size:11px}p{font-size:11px;color:#cbd5e1;margin:6px 0 0}.btn{padding:8px 14px;background:#2563eb;color:#fff;border:0;border-radius:6px;cursor:pointer;font-size:13px;font-weight:600;transition:background .15s}.btn.ok{background:#059669}.btn-sec{background:#334155;color:#e2e8f0}.toast{position:fixed;right:20px;bottom:20px;z-index:99;background:#065f46;color:#ecfdf5;border:1px solid #10b981;padding:10px 16px;border-radius:8px;font-size:13px;box-shadow:0 10px 25px rgba(0,0,0,.4);opacity:0;transform:translateY(8px);pointer-events:none;transition:opacity .2s,transform .2s}.toast.show{opacity:1;transform:translateY(0)}</style></head><body><div class="topbar"><div><h2>美术指导选版看板（默认不勾选 · 满意点选，留空即要求重选该页）</h2><div class="hint">封面/章节/封底已原位固定无需重选；点击已选卡片可取消勾选</div></div><div class="bar-actions"><span class="prog" id="prog">已锁定套壳 <b class="ok">${lockedShellCount}</b> 页 ｜ 已选正文 <b>0</b> / ${selectablePageCount} 页 ｜ 未勾待重选 <b class="warn">${selectablePageCount}</b> 页</span><button type="button" class="btn" id="copyBtn" onclick="copySel()">复制选版结果</button><button type="button" class="btn btn-sec" onclick="downloadSel()">下载 selections.json</button></div></div>${poolBannerHtml}${sections.join('')}<pre id="o"></pre><div class="toast" id="toast"></div><script>const splitGroups=new Set();let toastTimer=null;function showToast(msg){const t=document.getElementById('toast');t.textContent=msg;t.classList.add('show');clearTimeout(toastTimer);toastTimer=setTimeout(()=>t.classList.remove('show'),3600);}function prepRadio(lbl){const inp=lbl.querySelector('input[type="radio"]');if(inp)inp.dataset.prev=inp.checked?'1':'0';}function clickRadio(inp){if(inp.dataset.prev==='1'){inp.checked=false;inp.dataset.prev='0';}syncSectionState(inp.closest('section'));}function syncSectionState(sec){if(!sec||sec.dataset.shellLocked==='1')return;const checked=sec.querySelector('input[type="radio"]:checked');const pill=sec.querySelector('.st-pill');if(checked){sec.dataset.picked='1';if(pill){pill.textContent='已挑定 ✓';pill.className='st-pill picked';}}else{delete sec.dataset.picked;if(pill){pill.textContent='未勾（将重选）';pill.className='st-pill reselect';}}updateProgress();}function updateProgress(){let locked=0,picked=0,selectable=0;document.querySelectorAll('section').forEach(sec=>{if(sec.style.display==='none')return;const cnt=Number(sec.dataset.pageCount||1);if(sec.dataset.shellLocked==='1'){locked+=cnt;return;}selectable+=cnt;if(sec.querySelector('input[type="radio"]:checked'))picked+=cnt;});const unsel=Math.max(0,selectable-picked);document.getElementById('prog').innerHTML='已锁定套壳 <b class="ok">'+locked+'</b> 页 ｜ 已选正文 <b>'+picked+'</b> / '+selectable+' 页 ｜ 未勾待重选 <b class="warn">'+unsel+'</b> 页';}function toggleSplit(g){const on=!splitGroups.has(g);if(on)splitGroups.add(g);else splitGroups.delete(g);document.querySelectorAll('.grp-merged[data-grp="'+g+'"]').forEach(e=>e.style.display=on?'none':'');document.querySelectorAll('.grp-split[data-grp="'+g+'"]').forEach(e=>e.style.display=on?'':'none');updateProgress();}function collectSel(){const lockedShell={},selected={},reselect=[];document.querySelectorAll('section').forEach(sec=>{if(sec.style.display==='none')return;if(sec.dataset.shellLocked==='1'){lockedShell[sec.dataset.pageId]=sec.dataset.slideId;return;}const checked=sec.querySelector('input[type="radio"]:checked');if(checked){if(checked.dataset.members){checked.dataset.members.split(',').forEach(m=>selected[m]=checked.value);}else{selected[sec.dataset.pageId||checked.name.replace(/^p:/,'')]=checked.value;}}else{if(sec.dataset.members){sec.dataset.members.split(',').forEach(m=>reselect.push(m));}else if(sec.dataset.pageId){reselect.push(sec.dataset.pageId);}}});return {lockedShell,selected,reselect};}function fallbackCopy(text){const ta=document.createElement('textarea');ta.value=text;ta.style.position='fixed';ta.style.opacity='0';document.body.appendChild(ta);ta.select();let ok=false;try{ok=document.execCommand('copy');}catch{}document.body.removeChild(ta);return ok;}async function copySel(){const r=collectSel();const s=JSON.stringify(r,null,2);document.getElementById('o').textContent=s;let copied=false;if(navigator.clipboard&&navigator.clipboard.writeText){try{await navigator.clipboard.writeText(s);copied=true;}catch{copied=fallbackCopy(s);}}else{copied=fallbackCopy(s);}const btn=document.getElementById('copyBtn');btn.textContent=copied?'已复制 ✓':'已生成（请全选下方 JSON）';btn.classList.add('ok');setTimeout(()=>{btn.textContent='复制选版结果';btn.classList.remove('ok');},2400);const doneCnt=Object.keys(r.lockedShell).length+Object.keys(r.selected).length;const msg=r.reselect.length>0?('已复制！已定 '+doneCnt+' 页，另有 '+r.reselect.length+' 页（'+r.reselect.join(', ')+'）未勾选 → 贴回对话将自动只重选这 '+r.reselect.length+' 页'):('已复制全部 '+doneCnt+' 页定版结果！直接粘贴回对话即可进入正式制作');showToast(copied?msg:'已生成选版 JSON，可点击右侧「下载 selections.json」');}function downloadSel(){const r=collectSel();const s=JSON.stringify(r,null,2);const blob=new Blob([s],{type:'application/json'});const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download='selections.json';a.click();URL.revokeObjectURL(a.href);showToast('已下载 selections.json（已定 '+(Object.keys(r.lockedShell).length+Object.keys(r.selected).length)+' 页，待重选 '+r.reselect.length+' 页）');}updateProgress();</script></body></html>`;
+  const poolBannerHtml = formatCohesivePoolBannerHtml(opts.cohesivePool, esc, locale);
+  return `<!doctype html><html lang="${L.lang}"><head><meta charset="utf-8"><title>${esc(L.title)}</title><style>body{font-family:system-ui,-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;background:#0f172a;color:#e2e8f0;margin:0;padding:0 16px 32px}.topbar{position:sticky;top:0;z-index:50;display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;background:rgba(15,23,42,.96);backdrop-filter:blur(8px);border-bottom:1px solid #1e293b;padding:12px 4px;margin-bottom:12px}.topbar h2{margin:0;font-size:15px}.topbar .hint{font-size:12px;color:#94a3b8;margin-top:3px}.pool-bar{display:flex;align-items:center;flex-wrap:wrap;gap:8px;background:#111c33;border:1px solid #1e3a5f;border-radius:8px;padding:8px 12px;margin-bottom:14px;font-size:12px;color:#cbd5e1}.pool-chip{padding:2px 8px;border-radius:999px;font-size:11px;font-weight:600}.pool-chip.anchor{background:#065f46;color:#a7f3d0}.pool-chip.comp{background:#7c2d12;color:#fed7aa}.pool-chip.esc{background:#4c1d95;color:#e9d5ff}.comp{background:#c2410c;color:#ffedd5;font-size:10px;padding:1px 5px;border-radius:3px;margin-left:4px;font-weight:600}.esc{background:#6d28d9;color:#ede9fe;font-size:10px;padding:1px 5px;border-radius:3px;margin-left:4px;font-weight:600}.bar-actions{display:flex;align-items:center;gap:10px;flex-wrap:wrap}.prog{font-size:13px;background:#1e293b;border:1px solid #334155;padding:6px 10px;border-radius:6px;color:#cbd5e1}.prog b{color:#38bdf8}.prog b.ok{color:#34d399}.prog b.warn{color:#fbbf24}section{margin-bottom:14px}.shell-locked{margin-bottom:10px}.locked-row{display:flex;align-items:center;justify-content:space-between;gap:14px;background:#0b192c;border:1px dashed #10b981;border-radius:8px;padding:8px 12px}.locked-info{flex:1;min-width:0}.locked-thumb{width:176px;flex-shrink:0}.locked-thumb .th{margin:0}.g{display:grid;grid-template-columns:240px repeat(auto-fill,minmax(230px,1fr));gap:10px}.orig{background:#172554;border:1px solid #1d4ed8;border-radius:8px;padding:10px}.grp-card{background:#1e1b4b;border-color:#6366f1}.row-head{display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:4px}.st-pill{font-size:10px;padding:2px 6px;border-radius:999px;background:#1e293b;color:#94a3b8;border:1px solid #334155;white-space:nowrap}.st-pill.picked{background:#065f46;color:#6ee7b7;border-color:#10b981}.st-pill.locked{background:#064e3b;color:#a7f3d0;border-color:#10b981}.st-pill.reselect{background:#451a03;color:#fde68a;border-color:#d97706}.split-btn{margin-top:8px;padding:4px 8px;font-size:11px;background:#312e81;color:#c7d2fe;border:1px solid #6366f1;border-radius:4px;cursor:pointer}.tag{font-size:11px;color:#93c5fd}.brw{font-size:11px;color:#a7f3d0;margin-top:4px}.ent{font-size:11px;color:#fde68a;margin-top:6px}.c{display:block;background:#1e293b;border:1px solid #334155;border-radius:8px;padding:10px;cursor:pointer;transition:border-color .15s,background .15s}.c:has(input:checked){border-color:#38bdf8;background:#0c4a6e;box-shadow:0 0 0 1px #38bdf8}.th{width:100%;aspect-ratio:16/9;object-fit:cover;border-radius:4px;margin:6px 0;background:#020617;display:block}.noimg{width:100%;aspect-ratio:16/9;display:flex;align-items:center;justify-content:center;font-size:11px;color:#64748b;background:#0f172a;border-radius:4px;margin:6px 0}.ir{background:#10b981;color:#022c22;font-size:10px;padding:1px 4px;border-radius:3px;margin-left:4px;font-weight:600}.scen{background:#065f46;color:#6ee7b7;font-size:10px;padding:1px 5px;border-radius:3px;margin-left:4px;font-weight:600}.m1ref{background:#f59e0b;color:#451a03;font-size:10px;padding:1px 5px;border-radius:3px;margin-left:4px;font-weight:600}.tr{background:#334155;color:#e2e8f0;font-size:10px;padding:1px 4px;border-radius:3px;margin-left:4px}.sc{background:#1e3a8a;color:#bfdbfe;font-size:10px;padding:1px 5px;border-radius:3px;margin-left:4px}.src{font-size:11px;color:#93c5fd;margin-top:4px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.bdg{margin-top:4px}.vec{background:#064e3b;color:#6ee7b7;font-size:10px;padding:1px 5px;border-radius:3px}.pic{background:#1e3a8a;color:#93c5fd;font-size:10px;padding:1px 5px;border-radius:3px}small{color:#94a3b8;display:block;margin-top:4px;font-size:11px}p{font-size:11px;color:#cbd5e1;margin:6px 0 0}.btn{padding:8px 14px;background:#2563eb;color:#fff;border:0;border-radius:6px;cursor:pointer;font-size:13px;font-weight:600;transition:background .15s}.btn.ok{background:#059669}.btn-sec{background:#334155;color:#e2e8f0}.toast{position:fixed;right:20px;bottom:20px;z-index:99;background:#065f46;color:#ecfdf5;border:1px solid #10b981;padding:10px 16px;border-radius:8px;font-size:13px;box-shadow:0 10px 25px rgba(0,0,0,.4);opacity:0;transform:translateY(8px);pointer-events:none;transition:opacity .2s,transform .2s}.toast.show{opacity:1;transform:translateY(0)}</style></head><body><div class="topbar"><div><h2>${esc(L.heading)}</h2><div class="hint">${esc(L.hint)}</div></div><div class="bar-actions"><span class="prog" id="prog">${L.progHtml(lockedShellCount, 0, selectablePageCount, selectablePageCount)}</span><button type="button" class="btn" id="copyBtn" onclick="copySel()">${esc(L.copyBtn)}</button><button type="button" class="btn btn-sec" onclick="downloadSel()">${esc(L.downloadBtn)}</button></div></div>${poolBannerHtml}${sections.join('')}<pre id="o"></pre><div class="toast" id="toast"></div><script>const splitGroups=new Set();let toastTimer=null;function showToast(msg){const t=document.getElementById('toast');t.textContent=msg;t.classList.add('show');clearTimeout(toastTimer);toastTimer=setTimeout(()=>t.classList.remove('show'),3600);}function prepRadio(lbl){const inp=lbl.querySelector('input[type="radio"]');if(inp)inp.dataset.prev=inp.checked?'1':'0';}function clickRadio(inp){if(inp.dataset.prev==='1'){inp.checked=false;inp.dataset.prev='0';}syncSectionState(inp.closest('section'));}function syncSectionState(sec){if(!sec||sec.dataset.shellLocked==='1')return;const checked=sec.querySelector('input[type="radio"]:checked');const pill=sec.querySelector('.st-pill');if(checked){sec.dataset.picked='1';if(pill){pill.textContent=${JSON.stringify(L.pickedPill)};pill.className='st-pill picked';}}else{delete sec.dataset.picked;if(pill){pill.textContent=${JSON.stringify(L.reselectPill)};pill.className='st-pill reselect';}}updateProgress();}function updateProgress(){let locked=0,picked=0,selectable=0;document.querySelectorAll('section').forEach(sec=>{if(sec.style.display==='none')return;const cnt=Number(sec.dataset.pageCount||1);if(sec.dataset.shellLocked==='1'){locked+=cnt;return;}selectable+=cnt;if(sec.querySelector('input[type="radio"]:checked'))picked+=cnt;});const unsel=Math.max(0,selectable-picked);document.getElementById('prog').innerHTML=${L.progJs};}function toggleSplit(g){const on=!splitGroups.has(g);if(on)splitGroups.add(g);else splitGroups.delete(g);document.querySelectorAll('.grp-merged[data-grp="'+g+'"]').forEach(e=>e.style.display=on?'none':'');document.querySelectorAll('.grp-split[data-grp="'+g+'"]').forEach(e=>e.style.display=on?'':'none');updateProgress();}function collectSel(){const lockedShell={},selected={},reselect=[];document.querySelectorAll('section').forEach(sec=>{if(sec.style.display==='none')return;if(sec.dataset.shellLocked==='1'){lockedShell[sec.dataset.pageId]=sec.dataset.slideId;return;}const checked=sec.querySelector('input[type="radio"]:checked');if(checked){if(checked.dataset.members){checked.dataset.members.split(',').forEach(m=>selected[m]=checked.value);}else{selected[sec.dataset.pageId||checked.name.replace(/^p:/,'')]=checked.value;}}else{if(sec.dataset.members){sec.dataset.members.split(',').forEach(m=>reselect.push(m));}else if(sec.dataset.pageId){reselect.push(sec.dataset.pageId);}}});return {lockedShell,selected,reselect};}function fallbackCopy(text){const ta=document.createElement('textarea');ta.value=text;ta.style.position='fixed';ta.style.opacity='0';document.body.appendChild(ta);ta.select();let ok=false;try{ok=document.execCommand('copy');}catch{}document.body.removeChild(ta);return ok;}async function copySel(){const r=collectSel();const s=JSON.stringify(r,null,2);document.getElementById('o').textContent=s;let copied=false;if(navigator.clipboard&&navigator.clipboard.writeText){try{await navigator.clipboard.writeText(s);copied=true;}catch{copied=fallbackCopy(s);}}else{copied=fallbackCopy(s);}const btn=document.getElementById('copyBtn');btn.textContent=copied?${JSON.stringify(L.copiedBtn)}:${JSON.stringify(L.fallbackBtn)};btn.classList.add('ok');setTimeout(()=>{btn.textContent=${JSON.stringify(L.copyBtn)};btn.classList.remove('ok');},2400);const doneCnt=Object.keys(r.lockedShell).length+Object.keys(r.selected).length;const msg=r.reselect.length>0?(${L.toastReselect}):(${L.toastDone});showToast(copied?msg:${L.toastFallback});}function downloadSel(){const r=collectSel();const s=JSON.stringify(r,null,2);const blob=new Blob([s],{type:'application/json'});const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download='selections.json';a.click();URL.revokeObjectURL(a.href);showToast(${L.toastDownload});}updateProgress();</script></body></html>`;
 }
 
 export async function runProviderCli(argv = process.argv.slice(2)) {
@@ -368,6 +348,7 @@ export async function runProviderCli(argv = process.argv.slice(2)) {
       providerMode: customProvider ? 'custom' : (usePublicTrial ? 'public-trial' : 'local'),
       customProviderLoaded: Boolean(customProvider),
       customProviderName: customProvider?.name || activeProvider?.name || null,
+      ...(dbInfo.isPublicTrial ? { trialCache: readTrialCacheInfo(dbPath) } : {}),
       capabilities,
       cacheCleaned: cleaned.removed,
     };
@@ -378,12 +359,12 @@ export async function runProviderCli(argv = process.argv.slice(2)) {
   if (cmd === 'sync-index') {
     const metaUrl = flags['meta-url'] ? String(flags['meta-url']) : customProvider?.metaUrl;
     if (!metaUrl && typeof customProvider?.fetchMeta !== 'function') {
-      if (usePublicTrial || (!customProvider && !isPublicTrialDisabled())) {
+      if (dbInfo.isPublicTrial && !isPublicTrialDisabled()) {
         const res = await syncPublicTrialIndex({ localDbPath: dbPath, force: flags.force === true });
         console.log(JSON.stringify(res, null, 2));
         return res;
       }
-      throw new Error('sync-index requires --meta-url <url>, a mounted custom-providers.local.mjs, or online public-trial access (unset YUANMOU_OFFLINE)');
+      throw new Error('sync-index refuses to overwrite non-trial --db without --meta-url or a mounted custom-providers.local.mjs (pass --public-trial or omit --db to sync the public trial cache).');
     }
     const res = await syncIndexStreaming({
       metaUrl,
@@ -570,6 +551,9 @@ export async function runProviderCli(argv = process.argv.slice(2)) {
         const strip = buildLabeledRowGridPng({ rows: [{ rowLabel: String(i + 1), items: rowItems }], outPath: stripPath, cellW: 360, cellH: 202 });
         if (strip) sh.stripPngPath = strip.outPath;
         trioRows.push({ rowLabel: String(i + 1), items: rowItems });
+      }
+      if (!previewWarning && missingPreviewSlides > 0) {
+        previewWarning = `MISSING_PREVIEWS: ${missingPreviewSlides} shell slide preview(s) failed to download — verify DB/provider match or network.`;
       }
     } else if (explicitDecks.length === 0) {
       shells = shells.slice(0, limit);
@@ -1200,6 +1184,9 @@ export async function runProviderCli(argv = process.argv.slice(2)) {
       updatedPagesCount: batchResults.length,
       previewsReady: previewsDownloaded,
       previewBackfills,
+      ...(flags['no-previews'] !== true && previewsDownloaded === 0 && finalPages.some((pg) => (pg.candidates || []).length > 0)
+        ? { previewWarning: 'ALL_PREVIEWS_FAILED: 0 board candidate previews downloaded — verify DB/provider match or network.' }
+        : {}),
       boardAssetsDir: previewsDownloaded > 0 ? boardAssetsDir : null,
       auditSheets,
       candidatesJson: path.resolve(jsonOut),

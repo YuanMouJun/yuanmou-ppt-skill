@@ -8,6 +8,7 @@ import path from 'node:path';
 import { assignSharedLayoutGroups, computeDeckSlotBudgets, isAppendixPage, resolveDeckToSceneGraph, sha256Hex } from '../../../pptx-core/index.mjs';
 import { loadSystemFontRegistry } from '../font/system-fonts.mjs';
 import { resolveDeckConfigPath } from '../shared/config-loader.mjs';
+import { resolveAssetsSummaryPath } from '../shared/assets-summary.mjs';
 import { loadIrFromLocalCache } from '../shared/ir-cache.mjs';
 import { extractLayoutSlotMetadata } from './build-and-pack.mjs';
 
@@ -484,7 +485,7 @@ export function runPlanWorkers({
     });
     writeFileSync(path.join(absSlideDir, 'skeleton_brief.json'), skeletonJson, 'utf8');
 
-    const assetsSummaryAbs = path.join(planDir, 'assets_summary.md');
+    const assetsSummaryAbs = resolveAssetsSummaryPath(planDir, assetManifest);
     const contentJson = buildContentOnlyBrief({
       page: p,
       bp: p._bp,
@@ -494,7 +495,7 @@ export function runPlanWorkers({
       metricsLedger: plan.metricsLedger || null,
       planAuthorizedGaps: plan.authorizedGaps || [],
       deckAuthorizedGaps: deckContract?.authorizedGaps || [],
-      assetsSummaryPath: existsSync(assetsSummaryAbs) ? `${relWorkDir}/assets_summary.md` : null,
+      assetsSummaryPath: assetsSummaryAbs ? `${relWorkDir}/${path.basename(assetsSummaryAbs)}` : null,
     });
     writeFileSync(path.join(absSlideDir, 'content_brief.json'), contentJson, 'utf8');
 

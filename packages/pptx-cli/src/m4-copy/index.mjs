@@ -5,6 +5,7 @@
 
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
+import { resolveAssetsSummaryPath } from '../shared/assets-summary.mjs';
 import {
   computeLibreOfficeEffectiveOverflowPx,
   isAppendixPage,
@@ -144,8 +145,12 @@ export function runPlanCopyBatches({
       if (dk?.palette && typeof dk.palette === 'object') deckPalette = dk.palette;
     } catch { /* ignore */ }
   }
-  const siblingAssetsSummary = path.join(planDir, 'assets_summary.md');
-  const assetsSummaryPath = existsSync(siblingAssetsSummary) ? siblingAssetsSummary : null;
+  let assetManifest = null;
+  const siblingAssetsPath = path.join(planDir, 'asset_manifest.json');
+  if (existsSync(siblingAssetsPath)) {
+    try { assetManifest = JSON.parse(readFileSync(siblingAssetsPath, 'utf8')); } catch { /* ignore */ }
+  }
+  const assetsSummaryPath = resolveAssetsSummaryPath(planDir, assetManifest);
   const siblingBriefPath = path.join(planDir, 'brief.md');
   const briefPath = existsSync(siblingBriefPath) ? siblingBriefPath : null;
 

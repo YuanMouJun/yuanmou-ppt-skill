@@ -111,14 +111,13 @@ async function main() {
     // 1) Write full-workflow SKILL.md with WorkBuddy plain-language bilingual frontmatter
     await fs.writeFile(path.join(bundleDir, "SKILL.md"), buildWorkbuddySkillMd(rawSkillMd, pkg.version), "utf8");
 
-    // 2) Copy flat `references/*.md` (strictly depth 2; exclude any private files)
+    // 2) Copy flat `references/*.md` (strictly depth 2; exclude private files & rewrite packages/ -> scripts/)
     for (const ent of await fs.readdir(path.join(REPO_ROOT, "skills", "yuanmou-ppt", "references"), { withFileTypes: true })) {
       if (!ent.isFile() || !ent.name.endsWith(".md")) continue;
-      if (ent.name === "SKILL_DEV.md") continue;
-      await fs.copyFile(
-        path.join(REPO_ROOT, "skills", "yuanmou-ppt", "references", ent.name),
-        path.join(refsDir, ent.name)
-      );
+      if (ent.name === "SKILL_DEV.md" || ent.name.includes("local")) continue;
+      const rawRef = await fs.readFile(path.join(REPO_ROOT, "skills", "yuanmou-ppt", "references", ent.name), "utf8");
+      const patchedRef = rawRef.replace(/`packages\/([^`]*)`/g, "`scripts/$1`");
+      await fs.writeFile(path.join(refsDir, ent.name), patchedRef, "utf8");
     }
 
     // 3) Collect & flatten all pure-ESM modules from `packages/pptx-core` + `packages/pptx-cli` into `scripts/`

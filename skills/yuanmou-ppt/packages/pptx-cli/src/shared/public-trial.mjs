@@ -7,7 +7,7 @@
  * `shared/strategy-deck-search.mjs`.
  */
 
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import {
   createWriteStream,
   existsSync,
@@ -33,6 +33,11 @@ export const TRIAL_CLIENT_HEADER_NAME = 'X-Yuanmou-Client';
 export const TRIAL_CLIENT_HEADER_VALUE = 'yuanmou-ppt-skill';
 export const DEFAULT_TRIAL_INDEX_TTL_MS = 24 * 60 * 60 * 1000;
 export const DEFAULT_TRIAL_HEAD_TIMEOUT_MS = 2500;
+export const DEFAULT_TRIAL_GET_TIMEOUT_MS = 30_000;
+export const DEFAULT_TRIAL_OFFLINE_BACKOFF_MS = 10 * 60 * 1000;
+const LOCK_STALE_MS = 60_000;
+/** @type {Map<string, Promise<any>>} */
+const inFlightSyncs = new Map();
 
 const LOCAL_COLOCATED_DB_NAMES = [
   'ppt-index-v2.db',
@@ -73,19 +78,27 @@ export function findColocatedLocalDb(localDir = process.env.YUANMOU_LOCAL_DIR) {
 }
 
 /**
- * Pure filesystem check (zero `node:sqlite`) for whether a local private provider
- * (`custom-providers.local.mjs`) is mounted next to this runtime.
+ * Single-source candidate paths for a mounted local private provider (`custom-providers.local.mjs`),
+ * unifying `YUANMOU_CUSTOM_PROVIDER` and `YUANMOU_LOCAL_PROVIDER_PATH` across M1/M2/M3 (ADR-052).
  */
-export function hasMountedCustomProvider(fromMetaUrl = import.meta.url) {
-  if (process.env.YUANMOU_LOCAL_PROVIDER_PATH && existsSync(process.env.YUANMOU_LOCAL_PROVIDER_PATH)) {
-    return true;
-  }
+export function resolveCustomProviderPaths(fromMetaUrl = import.meta.url, overridePath = null) {
   const here = path.dirname(fileURLToPath(fromMetaUrl));
-  return [
+  return [...new Set([
+    overridePath,
+    process.env.YUANMOU_CUSTOM_PROVIDER,
+    process.env.YUANMOU_LOCAL_PROVIDER_PATH,
     path.resolve(here, '..', 'm2-provider', 'custom-providers.local.mjs'),
     path.resolve(here, '..', 'providers', 'custom-providers.local.mjs'),
     path.resolve(here, 'custom-providers.local.mjs'),
-  ].some((p) => existsSync(p));
+  ].filter(Boolean).map((p) => path.resolve(String(p))))];
+}
+
+/**
+ * Pure filesystem check (zero `node:sqlite`) for whether a local private provider
+ * (`custom-providers.local.mjs`) is mounted next to this runtime.
+ */
+export function hasMountedCustomProvider(fromMetaUrl = import.meta.url, overridePath = null) {
+  return resolveCustomProviderPaths(fromMetaUrl, overridePath).some((p) => existsSync(p));
 }
 
 /**
@@ -191,7 +204,7 @@ function readTrialMeta(metaPath) {
 function writeTrialMeta(metaPath, meta) {
   try {
     mkdirSync(path.dirname(metaPath), { recursive: true });
-    const tmp = `${metaPath}.tmp.${process.pid}`;
+    const tmp = `${metaPath}.tmp.${process.pid}.${randomBytes(4).toString('hex')}`;
     writeFileSync(tmp, `${JSON.stringify(meta, null, 2)}\n`, 'utf8');
     renameSync(tmp, metaPath);
   } catch {
@@ -200,18 +213,76 @@ function writeTrialMeta(metaPath, meta) {
 }
 
 /**
- * Sync `ppt-index-trial.db.gz` from public CDN with 24h TTL, 2.5s HEAD ETag revalidation,
- * atomic gunzip + SQLite header validation, and graceful offline fallback.
+ * Read-only freshness inspection for `provider_cli status` (zero network).
  */
-export async function syncPublicTrialIndex({
-  localDbPath = getDefaultTrialDbPath(),
+export function readTrialCacheInfo(localDbPath = getDefaultTrialDbPath(), ttlMs = DEFAULT_TRIAL_INDEX_TTL_MS) {
+  const absDb = path.resolve(localDbPath);
+  if (!existsSync(absDb)) return null;
+  const meta = readTrialMeta(`${absDb}.meta.json`);
+  const st = statSync(absDb);
+  const lastCheckedAt = Number(meta?.lastCheckedAt || st.mtimeMs || 0);
+  const ageMs = Math.max(0, Date.now() - lastCheckedAt);
+  return {
+    syncedAt: meta?.syncedAt || new Date(st.mtimeMs).toISOString(),
+    lastCheckedAt: lastCheckedAt ? new Date(lastCheckedAt).toISOString() : null,
+    etag: meta?.etag || null,
+    stale: ttlMs > 0 && ageMs >= ttlMs,
+    nextCheckAfter: meta?.nextCheckAfter ? new Date(meta.nextCheckAfter).toISOString() : null,
+  };
+}
+
+async function acquireSyncLock(lockPath, maxWaitMs = 4000) {
+  const start = Date.now();
+  mkdirSync(path.dirname(lockPath), { recursive: true });
+  while (Date.now() - start < maxWaitMs) {
+    try {
+      const fd = openSync(lockPath, 'wx');
+      closeSync(fd);
+      return true;
+    } catch (err) {
+      if (err?.code !== 'EEXIST') return false;
+      try {
+        const st = statSync(lockPath);
+        if (Date.now() - st.mtimeMs > LOCK_STALE_MS) {
+          rmSync(lockPath, { force: true });
+          continue;
+        }
+      } catch {
+        continue;
+      }
+      await new Promise((r) => setTimeout(r, 80));
+    }
+  }
+  return false;
+}
+
+/**
+ * Sync `ppt-index-trial.db.gz` from public CDN with:
+ * - In-process single-flight deduplication (`inFlightSyncs`) + cross-process `.sync.lock`
+ * - 24h TTL zero-HTTP fast path + 2.5s `HEAD` ETag revalidation + 10m offline backoff
+ * - 30s `GET` abort timeout + random-suffix atomic gunzip + SQLite header validation
+ * - Graceful offline / Windows `EPERM/EBUSY` cache fallback (ADR-048 / ADR-051 / ADR-052).
+ */
+export async function syncPublicTrialIndex(opts = {}) {
+  const absDb = path.resolve(opts.localDbPath || getDefaultTrialDbPath());
+  const key = `${absDb}::${opts.force ? 'force' : 'auto'}::${opts.trialBaseUrl || ''}`;
+  if (inFlightSyncs.has(key)) return inFlightSyncs.get(key);
+  const promise = syncPublicTrialIndexImpl(opts, absDb).finally(() => {
+    inFlightSyncs.delete(key);
+  });
+  inFlightSyncs.set(key, promise);
+  return promise;
+}
+
+async function syncPublicTrialIndexImpl({
   trialBaseUrl = getPublicTrialBaseUrl(),
   force = false,
   fetchImpl = globalThis.fetch,
   ttlMs = DEFAULT_TRIAL_INDEX_TTL_MS,
   timeoutMs = DEFAULT_TRIAL_HEAD_TIMEOUT_MS,
-} = {}) {
-  const absDb = path.resolve(localDbPath);
+  getTimeoutMs = DEFAULT_TRIAL_GET_TIMEOUT_MS,
+  offlineBackoffMs = DEFAULT_TRIAL_OFFLINE_BACKOFF_MS,
+} = {}, absDb) {
   const metaPath = `${absDb}.meta.json`;
   const hasCache = existsSync(absDb) && isValidSqliteFile(absDb);
 
@@ -243,7 +314,7 @@ export async function syncPublicTrialIndex({
     const meta = readTrialMeta(metaPath);
     const now = Date.now();
     const lastCheckedAt = Number(meta?.lastCheckedAt || st.mtimeMs || 0);
-    if (ttlMs > 0 && now - lastCheckedAt < ttlMs) {
+    if ((ttlMs > 0 && now - lastCheckedAt < ttlMs) || (meta?.nextCheckAfter && now < Number(meta.nextCheckAfter))) {
       return {
         ok: true,
         status: 'up-to-date',
@@ -254,28 +325,62 @@ export async function syncPublicTrialIndex({
         bytesDownloaded: 0,
       };
     }
-    try {
-      const headRes = await fetchImpl(baseIndexUrl, {
-        method: 'HEAD',
-        headers,
-        signal: typeof AbortSignal?.timeout === 'function' ? AbortSignal.timeout(timeoutMs) : undefined,
-      });
-      if (headRes.ok) {
-        const remoteEtag = headRes.headers?.get?.('etag') || null;
-        if (remoteEtag && meta?.etag && remoteEtag === meta.etag) {
-          writeTrialMeta(metaPath, { ...meta, etag: remoteEtag, lastCheckedAt: now });
+  }
+
+  const lockPath = `${absDb}.sync.lock`;
+  const lockAcquired = await acquireSyncLock(lockPath);
+  try {
+    const hasCacheNow = existsSync(absDb) && isValidSqliteFile(absDb);
+    if (!force && hasCacheNow) {
+      const st = statSync(absDb);
+      const meta = readTrialMeta(metaPath);
+      const now = Date.now();
+      const lastCheckedAt = Number(meta?.lastCheckedAt || st.mtimeMs || 0);
+      if ((ttlMs > 0 && now - lastCheckedAt < ttlMs) || (meta?.nextCheckAfter && now < Number(meta.nextCheckAfter))) {
+        return {
+          ok: true,
+          status: 'up-to-date',
+          source: 'public-trial-cache',
+          dbPath: absDb,
+          dbBytes: st.size,
+          etag: meta?.etag || null,
+          bytesDownloaded: 0,
+        };
+      }
+      try {
+        const headRes = await fetchImpl(baseIndexUrl, {
+          method: 'HEAD',
+          headers,
+          signal: typeof AbortSignal?.timeout === 'function' ? AbortSignal.timeout(timeoutMs) : undefined,
+        });
+        if (headRes.ok) {
+          const remoteEtag = headRes.headers?.get?.('etag') || null;
+          if (remoteEtag && meta?.etag && remoteEtag === meta.etag) {
+            writeTrialMeta(metaPath, { ...meta, etag: remoteEtag, lastCheckedAt: now, nextCheckAfter: null });
+            return {
+              ok: true,
+              status: 'up-to-date',
+              revalidated: true,
+              source: 'public-trial-cache-etag',
+              dbPath: absDb,
+              dbBytes: st.size,
+              etag: remoteEtag,
+              bytesDownloaded: 0,
+            };
+          }
+        } else {
+          if (offlineBackoffMs > 0) writeTrialMeta(metaPath, { ...(meta || {}), nextCheckAfter: now + offlineBackoffMs });
           return {
             ok: true,
-            status: 'up-to-date',
-            revalidated: true,
-            source: 'public-trial-cache-etag',
+            status: 'offline-fallback',
+            source: 'public-trial-cache-offline-fallback',
             dbPath: absDb,
             dbBytes: st.size,
-            etag: remoteEtag,
-            bytesDownloaded: 0,
+            etag: meta?.etag || null,
           };
         }
-      } else {
+      } catch {
+        if (offlineBackoffMs > 0) writeTrialMeta(metaPath, { ...(meta || {}), nextCheckAfter: now + offlineBackoffMs });
         return {
           ok: true,
           status: 'offline-fallback',
@@ -285,101 +390,112 @@ export async function syncPublicTrialIndex({
           etag: meta?.etag || null,
         };
       }
-    } catch {
-      return {
-        ok: true,
-        status: 'offline-fallback',
-        source: 'public-trial-cache-offline-fallback',
-        dbPath: absDb,
-        dbBytes: st.size,
-        etag: meta?.etag || null,
-      };
     }
-  }
 
-  const getUrl = force ? `${baseIndexUrl}?t=${Date.now()}` : baseIndexUrl;
-  let res;
-  try {
-    res = await fetchImpl(getUrl, {
-      headers: { ...headers, ...(force ? { 'Cache-Control': 'no-cache' } : {}) },
-    });
-  } catch (err) {
-    if (!force && hasCache) {
-      return {
-        ok: true,
-        status: 'offline-fallback',
-        source: 'public-trial-cache-offline-fallback',
-        dbPath: absDb,
-        dbBytes: statSync(absDb).size,
-      };
+    const getUrl = force ? `${baseIndexUrl}?t=${Date.now()}` : baseIndexUrl;
+    let res;
+    try {
+      res = await fetchImpl(getUrl, {
+        headers: { ...headers, ...(force ? { 'Cache-Control': 'no-cache' } : {}) },
+        signal: typeof AbortSignal?.timeout === 'function' ? AbortSignal.timeout(getTimeoutMs) : undefined,
+      });
+    } catch (err) {
+      if (!force && hasCacheNow) {
+        return {
+          ok: true,
+          status: 'offline-fallback',
+          source: 'public-trial-cache-offline-fallback',
+          dbPath: absDb,
+          dbBytes: statSync(absDb).size,
+        };
+      }
+      throw new Error(`Failed to reach public trial library (${baseUrl}): ${err?.message || err}`);
     }
-    throw new Error(`Failed to reach public trial library (${baseUrl}): ${err?.message || err}`);
-  }
 
-  if (res.status === 429) {
-    if (!force && hasCache) {
-      return {
-        ok: true,
-        status: 'offline-fallback',
-        source: 'public-trial-cache-offline-fallback',
-        dbPath: absDb,
-        dbBytes: statSync(absDb).size,
-      };
+    if (res.status === 429) {
+      if (!force && hasCacheNow) {
+        return {
+          ok: true,
+          status: 'offline-fallback',
+          source: 'public-trial-cache-offline-fallback',
+          dbPath: absDb,
+          dbBytes: statSync(absDb).size,
+        };
+      }
+      throw buildRateLimitError('Index sync returned HTTP 429.');
     }
-    throw buildRateLimitError('Index sync returned HTTP 429.');
-  }
-  if (!res.ok) {
-    if (!force && hasCache) {
-      return {
-        ok: true,
-        status: 'offline-fallback',
-        source: 'public-trial-cache-offline-fallback',
-        dbPath: absDb,
-        dbBytes: statSync(absDb).size,
-      };
+    if (!res.ok) {
+      if (!force && hasCacheNow) {
+        return {
+          ok: true,
+          status: 'offline-fallback',
+          source: 'public-trial-cache-offline-fallback',
+          dbPath: absDb,
+          dbBytes: statSync(absDb).size,
+        };
+      }
+      throw new Error(`Failed to fetch public trial index (${res.status}) from ${baseIndexUrl}`);
     }
-    throw new Error(`Failed to fetch public trial index (${res.status}) from ${baseIndexUrl}`);
-  }
 
-  mkdirSync(path.dirname(absDb), { recursive: true });
-  const tmpPath = `${absDb}.tmp.${process.pid}`;
-  try {
-    const rawBuf = Buffer.from(await res.arrayBuffer());
-    const isGzip = rawBuf.length >= 2 && rawBuf[0] === 0x1f && rawBuf[1] === 0x8b;
-    if (isGzip) {
-      await pipeline(Readable.from([rawBuf]), createGunzip(), createWriteStream(tmpPath));
-    } else {
-      writeFileSync(tmpPath, rawBuf);
+    mkdirSync(path.dirname(absDb), { recursive: true });
+    const tmpPath = `${absDb}.tmp.${process.pid}.${randomBytes(4).toString('hex')}`;
+    try {
+      const rawBuf = Buffer.from(await res.arrayBuffer());
+      const isGzip = rawBuf.length >= 2 && rawBuf[0] === 0x1f && rawBuf[1] === 0x8b;
+      if (isGzip) {
+        await pipeline(Readable.from([rawBuf]), createGunzip(), createWriteStream(tmpPath));
+      } else {
+        writeFileSync(tmpPath, rawBuf);
+      }
+      if (!isValidSqliteFile(tmpPath)) {
+        throw new Error('Downloaded public trial index is not a valid SQLite database (possible proxy/WAF HTML response).');
+      }
+      try {
+        renameSync(tmpPath, absDb);
+      } catch (renErr) {
+        if (!force && hasCacheNow && (renErr?.code === 'EPERM' || renErr?.code === 'EBUSY')) {
+          rmSync(tmpPath, { force: true });
+          return {
+            ok: true,
+            status: 'cache-busy-fallback',
+            source: 'public-trial-cache-busy',
+            dbPath: absDb,
+            dbBytes: statSync(absDb).size,
+          };
+        }
+        throw renErr;
+      }
+      const dbBytes = statSync(absDb).size;
+      const sha256 = createHash('sha256').update(readFileSync(absDb)).digest('hex');
+      const etag = res.headers?.get?.('etag') || null;
+      const now = Date.now();
+      writeTrialMeta(metaPath, {
+        etag,
+        sha256,
+        dbBytes,
+        lastCheckedAt: now,
+        nextCheckAfter: null,
+        syncedAt: new Date(now).toISOString(),
+        source: 'public-trial-r2',
+        url: baseIndexUrl,
+      });
+      return {
+        ok: true,
+        status: 'updated',
+        source: 'public-trial-r2',
+        dbPath: absDb,
+        dbBytes,
+        etag,
+        sha256,
+      };
+    } catch (err) {
+      rmSync(tmpPath, { force: true });
+      throw err;
     }
-    if (!isValidSqliteFile(tmpPath)) {
-      throw new Error('Downloaded public trial index is not a valid SQLite database (possible proxy/WAF HTML response).');
+  } finally {
+    if (lockAcquired) {
+      try { rmSync(lockPath, { force: true }); } catch { /* ignore */ }
     }
-    renameSync(tmpPath, absDb);
-    const dbBytes = statSync(absDb).size;
-    const sha256 = createHash('sha256').update(readFileSync(absDb)).digest('hex');
-    const etag = res.headers?.get?.('etag') || null;
-    const now = Date.now();
-    writeTrialMeta(metaPath, {
-      etag,
-      sha256,
-      dbBytes,
-      lastCheckedAt: now,
-      syncedAt: new Date(now).toISOString(),
-      source: 'public-trial-r2',
-      url: baseIndexUrl,
-    });
-    return {
-      ok: true,
-      status: 'updated',
-      source: 'public-trial-r2',
-      dbPath: absDb,
-      dbBytes,
-      etag,
-      sha256,
-    };
-  } catch (err) {
-    rmSync(tmpPath, { force: true });
-    throw err;
   }
 }
 

@@ -32,7 +32,8 @@ import {
   resolveStyleProfile,
   scoreCandidateRecSys,
 } from './recsys.mjs';
-import { classifyPageNature, detectScenario, scoreScenarioAffinity } from '../shared/scenario-taxonomy.mjs';
+import { classifyPageNature, detectScenario, scoreDeckScenarioDominance, scoreScenarioAffinity } from '../shared/scenario-taxonomy.mjs';
+import { resolveCustomProviderPaths } from '../shared/public-trial.mjs';
 import { lookupSyntheticToneClusterShell, synthesizeToneClusteredShells } from './companion-pool.mjs';
 
 const PREVIEW_TTL_MS = 2 * 60 * 60 * 1000;
@@ -57,14 +58,7 @@ const PAGE_TYPE_TO_CN = {
 };
 
 export async function loadCustomProvider(overridePath) {
-  const candidates = [
-    overridePath,
-    process.env.YUANMOU_CUSTOM_PROVIDER,
-    path.join(__dirname, 'custom-providers.local.mjs'),
-    path.resolve(__dirname, '..', 'providers', 'custom-providers.local.mjs'),
-  ].filter(Boolean);
-
-  for (const p of candidates) {
+  for (const p of resolveCustomProviderPaths(import.meta.url, overridePath)) {
     if (existsSync(p)) {
       const mod = await import(pathToFileURL(path.resolve(p)).href);
       return mod.default || mod;
@@ -782,9 +776,9 @@ export function searchSlidesV2(dbPath, query = {}) {
     let scenarioRecallCount = 0;
     if (activeScenario && deckScopeList.length === 0 && (caps.hasFileName || caps.hasBusinessTopic)) {
       const nonAsciiMatched = (activeScenario.matchedTerms || []).filter((t) => /[^\x00-\x7f]/.test(String(t)));
-      const zhCoreKws = (activeScenario.keywords || []).filter((t) => /[^\x00-\x7f]/.test(String(t))).slice(0, 12);
-      const asciiKws = (activeScenario.keywords || []).filter((t) => !/[^\x00-\x7f]/.test(String(t))).slice(0, 2);
-      const scenKws = [...new Set([...nonAsciiMatched, ...zhCoreKws, ...asciiKws])].slice(0, 14);
+      const zhCoreKws = (activeScenario.keywords || []).filter((t) => /[^\x00-\x7f]/.test(String(t))).slice(0, 18);
+      const asciiKws = (activeScenario.keywords || []).filter((t) => !/[^\x00-\x7f]/.test(String(t))).slice(0, 3);
+      const scenKws = [...new Set([...nonAsciiMatched, ...zhCoreKws, ...asciiKws])].slice(0, 20);
       if (scenKws.length > 0) {
         const matchFields = [caps.hasFileName ? 's.file_name' : null, caps.hasBusinessTopic ? 's.business_topic' : null].filter(Boolean);
         const runScenarioQuery = (strictArchetype, maxRows) => {
@@ -1342,7 +1336,7 @@ export function searchVisualShellsV2(dbPath, opts = {}) {
     const deckAggSql = `
       SELECT ${dhCol} AS deck_hash,
              ${caps.hasFileName ? 'MAX(file_name) AS file_name' : "'' AS file_name"},
-             ${caps.hasBusinessTopic ? 'GROUP_CONCAT(DISTINCT business_topic) AS deck_topics' : "'' AS deck_topics"},
+             ${caps.hasBusinessTopic ? "GROUP_CONCAT(business_topic, '||') AS deck_topics_all" : "'' AS deck_topics_all"},
              COUNT(*) AS total_pages,
              SUM(CASE WHEN page_type IN ('封面','cover') THEN 1 ELSE 0 END) AS cov_cnt,
              SUM(CASE WHEN page_type IN ('章节页','过渡页','section') THEN 1 ELSE 0 END) AS sec_cnt,
@@ -1406,13 +1400,13 @@ export function searchVisualShellsV2(dbPath, opts = {}) {
       if (!cover || !section || !ending) continue;
 
       const shellVisualBlob = [
-        d.file_name, d.deck_topics,
-        cover.visual_traits, cover.background, cover.raw_visual, cover.tone_chrome, cover.business_topic,
+        d.file_name,
+        cover.visual_traits, cover.background, cover.raw_visual, cover.tone_chrome,
         section.visual_traits, section.background, section.raw_visual,
         ending.visual_traits, ending.background,
       ].filter(Boolean).join(' ').toLowerCase();
 
-      // 1. Visual color/style keyword relevance (0..40 pts)
+      // 1. Visual color/style keyword relevance (0..40 pts — strictly visual fields)
       let styleScore = rawTerms.length > 0 ? 4 : 20;
       if (rawTerms.length > 0) {
         let rawHits = 0;
@@ -1426,14 +1420,14 @@ export function searchVisualShellsV2(dbPath, opts = {}) {
         styleScore = (rawHits / rawTerms.length) * 30 + Math.min(1, expHits / Math.min(5, Math.max(1, expandedTerms.length))) * 10;
       }
 
-      // 2. Scenario affinity (0..24 pts; penalize competing scenario)
+      // 2. Deck-wide slide-proportion scenario dominance (ADR-052 — strictly business_topic + fileName, zero visual pollution)
       let scenScore = 10;
       let scenarioAffinity = 0.5;
       if (activeScenario) {
-        const sc = scoreScenarioAffinity(shellVisualBlob, activeScenario.id);
+        const sc = scoreDeckScenarioDominance(d.deck_topics_all || cover.business_topic || '', d.file_name || '', activeScenario.id);
         scenarioAffinity = sc.affinity;
-        if (sc.targetHits > 0) scenScore = 12 + 14 * sc.affinity;
-        else if (sc.competingScenario) scenScore = -8;
+        if (sc.targetHits > 0 && !sc.competingScenario) scenScore = 8 + 20 * sc.affinity;
+        else if (sc.competingScenario) scenScore = -12;
       }
 
       // 3. Shell aesthetic craft (0..32 pts — clearly rewards genuine 4-5★ covers & shells)

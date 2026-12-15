@@ -61,14 +61,14 @@
      --data YuanMouPPT/slides/<pageId>/data.json --page <pageId> --require-lock --compare [--replica]
    ```
    - 若某页在填词时暴露骨架确实选错或需调大框架，由 M3 显式修改 `layout.json` 并重跑 `lock-layout`（严禁私自绕锁）。
-5. **两步打包交接 M5 质检总监（按项目语言命名最终 `.pptx` / `.pdf`：中文 `<项目名>_提案方案.pptx` + `<项目名>_成稿对照.pdf`，英文 `<Project>_Deck.pptx` + `<Project>_Compare.pdf`）**：
-   - **Step 5.1 备审封包**（产出 `output/compare.pdf`、`compare_sheet_*.png`、高清 `renderedPngPath` 与 64 位 `renderSha256`）：
+5. **两步打包交接 M5 质检总监（按项目语言命名最终 `.pptx` / `.pdf`：中文 `output/<项目名>_提案方案.pptx` + `output/<项目名>_成稿对照.pdf`，英文 `output/<Project>_Deck.pptx` + `output/<Project>_Compare.pdf`）**：
+   - **Step 5.1 备审封包**（产出对照 PDF、`compare_sheet_*.png`、高清 `renderedPngPath` 与 64 位 `renderSha256`）：
      ```bash
-     node <SKILL_DIR>/scripts/deck_cli.mjs pack --deck YuanMouPPT/deck.json --out output/final.pptx --prepare-audit --pdf output/compare.pdf [--ref-dir YuanMouPPT/refs]
+     node <SKILL_DIR>/scripts/deck_cli.mjs pack --deck YuanMouPPT/deck.json --out output/<项目名>_提案方案.pptx --prepare-audit --pdf output/<项目名>_成稿对照.pdf [--ref-dir YuanMouPPT/refs]
      ```
    - **Step 5.2 凭 M5 签发 `YuanMouPPT/FIDELITY.md` 正式封包**：
      ```bash
-     node <SKILL_DIR>/scripts/deck_cli.mjs pack --deck YuanMouPPT/deck.json --out output/final.pptx --strict-final --sanitize --pdf output/compare.pdf [--ref-dir YuanMouPPT/refs] --fidelity YuanMouPPT/FIDELITY.md
+     node <SKILL_DIR>/scripts/deck_cli.mjs pack --deck YuanMouPPT/deck.json --out output/<项目名>_提案方案.pptx --strict-final --sanitize --pdf output/<项目名>_成稿对照.pdf [--ref-dir YuanMouPPT/refs] --fidelity YuanMouPPT/FIDELITY.md
      ```
 
 ## 路线 B：既有 `.pptx` 冻结挂载精修 / 补页（未改页 100% 原样透传）
