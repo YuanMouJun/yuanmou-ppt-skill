@@ -3,7 +3,7 @@
 > **岗位自包含手册**：执行 M0 仅需本手册，无需加载其他 `references/*.md`，也无需翻阅源码。保持与主会话同等模型能力，干脆交活。所有过程产物统一落盘在 **`YuanMouPPT/`** 目录。
 
 ## 岗位目标与职责边界
-1. **一次性多源采集**：把客户提供的全部文件夹、`.docx`、`.pptx` 中的图片统一采集、SHA-256 去重、魔数文件头完整性校验，输出 `YuanMouPPT/asset_manifest.json`，并用 `--summary-out` 按语言生成轻量速查表（中文 `YuanMouPPT/可用素材清单.md` / 英文 `YuanMouPPT/Usable_Assets.md`，缺省 `assets_summary.md`；杜绝写临时 Python 脚本）。
+1. **一次性多源采集**：把客户提供的全部文件夹、`.docx`、`.pptx`、**`.pdf`（含 PDF Brief 内嵌产品图/实拍图）** 中的图片统一采集、SHA-256 去重、魔数文件头完整性校验，输出 `YuanMouPPT/asset_manifest.json`，并用 `--summary-out` 按语言生成轻量速查表（中文 `YuanMouPPT/可用素材清单.md` / 英文 `YuanMouPPT/Usable_Assets.md`，缺省 `assets_summary.md`；杜绝写临时 Python 脚本）。
 2. **旧 `.pptx` 1 秒拆大纲与视频外链检测**：输入含旧版 `.pptx` 时加 `--extract-outline`，自动生成 `YuanMouPPT/prev_deck_outline.json`（逐页标题、摘要、内嵌图及外部视频/音频断链预警），**严禁**手写临时脚本解析旧 PPT。
 3. **接触表 1 眼筛净脏图 + 批量补齐视觉 `sceneNote`（源头洁净，ADR-019 / ADR-046）**：
    - 当输入包含外部收集的参考图文件夹（如社媒截图/网图）或旧案混杂图时，加 `--contact-sheet` 自动生成自适应高清编号接触表（`<=6` 图 `2×2`、`<=18` 图 `3×3`、`>18` 图 `4×4`）`YuanMouPPT/asset_contact_sheet_N.png`；
@@ -17,11 +17,9 @@
 # 查看准确参数（零副作用）
 node <SKILL_DIR>/scripts/deck_cli.mjs collect-assets --help
 
-# 1. 一次性合并采集多目录 + Word + PPTX，并按项目语言输出可用素材清单（中文：可用素材清单.md / 英文：Usable_Assets.md）
+# 1. 一次性合并采集多目录 + Word + PPTX + PDF Brief，并按项目语言输出可用素材清单（中文：可用素材清单.md / 英文：Usable_Assets.md）
 node <SKILL_DIR>/scripts/deck_cli.mjs collect-assets \
-  --dir <img_dir_1> [--dir <img_dir_2>] \
-  [--docx <brief.docx>] \
-  [--pptx <old_deck.pptx>] \
+  [--dir <img_dir_1>] [--docx <brief.docx>] [--pptx <old_deck.pptx>] [--pdf <brief.pdf>] \
   --extract-outline --contact-sheet \
   --out YuanMouPPT/asset_manifest.json \
   --summary-out YuanMouPPT/可用素材清单.md

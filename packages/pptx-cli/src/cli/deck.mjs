@@ -11,7 +11,7 @@ import { isDirectCliRun, parseFidelityReport, evaluateBlindEvalTrigger, resolveA
 
 export { parseFidelityReport, evaluateBlindEvalTrigger, resolveAutoMasterLockPath };
 
-const MULTI_FLAGS = new Set(['dir', 'in', 'docx', 'pptx']);
+const MULTI_FLAGS = new Set(['dir', 'in', 'docx', 'pptx', 'pdf']);
 function parseArgs(argv) {
   const cmd = argv[0] || 'help';
   const flags = {};
@@ -48,7 +48,7 @@ export async function runCli(argv = process.argv.slice(2)) {
   if (cmd === 'collect-assets' || cmd === 'screen-assets') {
     const m0 = await import('../m0-intake/index.mjs');
     if (cmd === 'screen-assets') return emit(m0.runScreenAssets({ manifestPath: String(flags.manifest || flags.in || 'YuanMouPPT/asset_manifest.json'), drop: flags.drop || '', keep: flags.keep || '', reason: flags.reason ? String(flags.reason) : null, note: flags.note ? String(flags.note) : null, notesJsonPath: flags['notes-json'] ? String(flags['notes-json']) : null, notes: flags.notes ? String(flags.notes) : null, summaryOutPath: flags['summary-out'] ? String(flags['summary-out']) : null }));
-    return emit(await m0.runCollectAssets({ dirs: [...(multi.dir || []), ...(multi.in || [])], docxFiles: multi.docx || [], pptxFiles: multi.pptx || [], outPath: flags.out ? String(flags.out) : 'YuanMouPPT/asset_manifest.json', extractOutline: Boolean(flags['extract-outline']), outlineOutPath: flags['outline-out'] ? String(flags['outline-out']) : null, summaryOutPath: flags['summary-out'] ? String(flags['summary-out']) : null, contactSheet: Boolean(flags['contact-sheet']) }));
+    return emit(await m0.runCollectAssets({ dirs: [...(multi.dir || []), ...(multi.in || [])], docxFiles: multi.docx || [], pptxFiles: multi.pptx || [], pdfFiles: multi.pdf || [], outPath: flags.out ? String(flags.out) : 'YuanMouPPT/asset_manifest.json', extractOutline: Boolean(flags['extract-outline']), outlineOutPath: flags['outline-out'] ? String(flags['outline-out']) : null, summaryOutPath: flags['summary-out'] ? String(flags['summary-out']) : null, contactSheet: Boolean(flags['contact-sheet']) }));
   }
   if (cmd === 'search-ref-decks' || cmd === 'ref-deck-outline' || cmd === 'fetch-ref-source') {
     const m1 = await import('../m1-strategy/index.mjs');

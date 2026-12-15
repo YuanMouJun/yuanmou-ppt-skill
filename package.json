@@ -1,7 +1,7 @@
 {
   "name": "@yuanmou/pptx-kit",
-  "version": "1.0.5",
-  "latestHighlights": "ADR-053: Fix node.shape preset degradation & stroke:none gray outline in pptx-core, fix single-slide micro-PPTX preview slidenum via XML AST (keeping final PPTX slidenum dynamic), eliminate concurrent LibreOffice profile races, and harden M4 image/copy & M5 anti-rubber-stamp QA rules",
+  "version": "1.0.6",
+  "latestHighlights": "ADR-054: Add 24h client-side public-trial preview disk cache, HTTP 429 circuit breaker with transparent rateLimited reporting, native M0 collect-assets --pdf extraction via pdfimages, and strict anti-cross-session stale-deliverable rule",
   "description": "Agency-grade Editable PPTX Compiler, 1:1 Screenshot/PDF Layout Replica & Cross-Lingual ZH↔EN Deck Engine — 100% browser-isomorphic core, zero npm deps, zero Python",
   "keywords": [
     "ppt-generator",

@@ -4,6 +4,7 @@
  * Strictly isolated: zero imports from m1-strategy, m2-provider, m3-capsule, m4-qa, or node:sqlite.
  */
 
+import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import {
@@ -316,11 +317,30 @@ export function extractPptxOutline(zip, sourcePath) {
   };
 }
 
+function findPdfImagesBin() {
+  const isWin = process.platform === 'win32';
+  const candidates = isWin
+    ? ['pdfimages.exe', 'pdfimages']
+    : ['pdfimages', '/opt/homebrew/bin/pdfimages', '/usr/local/bin/pdfimages', '/usr/bin/pdfimages'];
+  for (const bin of candidates) {
+    if ((bin.includes('/') || bin.includes('\\')) && existsSync(bin)) return bin;
+    try {
+      const resolved = execFileSync(isWin ? 'where.exe' : 'which', [bin], {
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+      }).split(/\r?\n/)[0].trim();
+      if (resolved && existsSync(resolved)) return resolved;
+    } catch { /* try next */ }
+  }
+  return null;
+}
+
 export async function runCollectAssets({
   dir,
   dirs = [],
   docxFiles = [],
   pptxFiles = [],
+  pdfFiles = [],
   outPath,
   extractOutline = false,
   outlineOutPath = null,
@@ -332,6 +352,7 @@ export async function runCollectAssets({
     ...normalizeInputList(dirs),
     ...normalizeInputList(docxFiles),
     ...normalizeInputList(pptxFiles),
+    ...normalizeInputList(pdfFiles),
   ];
   const uniqueInputs = [...new Set(inputList.map((p) => path.resolve(p)))];
   if (uniqueInputs.length === 0) {
@@ -348,6 +369,8 @@ export async function runCollectAssets({
   let scannedDir = uniqueInputs[0];
   const extractedFromPptx = [];
   const extractedFromDocx = [];
+  const extractedFromPdf = [];
+  const pdfExtractionWarnings = [];
   const scannedSources = [];
   const pptxOutlines = [];
 
@@ -470,6 +493,49 @@ export async function runCollectAssets({
           // skip unreadable media
         }
       }
+    } else if (existsSync(absInput) && statSync(absInput).isFile() && /\.pdf$/i.test(absInput)) {
+      // ADR-054: Native Poppler pdfimages extraction preserving source page numbers (`img-PPP-NNN.<ext>`)
+      const pdfimagesBin = findPdfImagesBin();
+      if (!pdfimagesBin) {
+        pdfExtractionWarnings.push(`pdfimages_unavailable: install poppler to extract embedded images from ${path.basename(absInput)}`);
+      } else {
+        const baseSlug = path.basename(absInput, path.extname(absInput)).replace(/[^a-zA-Z0-9\u4e00-\u9fff_-]/g, '_').slice(0, 32);
+        const extractFolderName = uniqueInputs.length === 1
+          ? 'extracted_pdf_media'
+          : `extracted_pdf_media_${srcIdx + 1}_${baseSlug}`;
+        const extractDir = outPath
+          ? path.join(path.dirname(path.resolve(outPath)), extractFolderName)
+          : path.join(path.dirname(absInput), extractFolderName);
+        mkdirSync(extractDir, { recursive: true });
+        if (uniqueInputs.length === 1) scannedDir = extractDir;
+        extractedFromPdf.push(absInput);
+        try {
+          execFileSync(pdfimagesBin, ['-png', '-j', '-p', absInput, path.join(extractDir, 'img')], {
+            timeout: 60_000,
+            stdio: 'pipe',
+          });
+          const extractedFiles = readdirSync(extractDir)
+            .filter((f) => IMAGE_EXT_RE.test(f))
+            .sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+          for (const entry of extractedFiles) {
+            const full = path.join(extractDir, entry);
+            const m = entry.match(/^img-(\d+)-(\d+)\.[^.]+$/i);
+            const pageNum = m ? Number.parseInt(m[1], 10) : null;
+            try {
+              const extra = {
+                sourceType: 'pdf',
+                sourceOrigin: absInput,
+                ...(pageNum && Number.isFinite(pageNum) ? { sourceSlideIndex: pageNum, sourceSlideNumbers: [pageNum] } : {}),
+              };
+              registerItem(inspectAssetFile(full, entry, extractDir, assets.length + 1, extra));
+            } catch {
+              // skip unreadable extracted image
+            }
+          }
+        } catch (err) {
+          pdfExtractionWarnings.push(`pdfimages_failed (${path.basename(absInput)}): ${err.message}`);
+        }
+      }
     } else if (existsSync(absInput) && statSync(absInput).isFile() && IMAGE_EXT_RE.test(absInput)) {
       try {
         registerItem(
@@ -550,6 +616,12 @@ export async function runCollectAssets({
       : extractedFromDocx.length > 1
         ? { extractedFromDocx }
         : {}),
+    ...(extractedFromPdf.length === 1
+      ? { extractedFromPdf: extractedFromPdf[0] }
+      : extractedFromPdf.length > 1
+        ? { extractedFromPdf }
+        : {}),
+    ...(pdfExtractionWarnings.length > 0 ? { pdfExtractionWarnings } : {}),
     totalCount: assets.length,
     usableCount: assets.filter((a) => a.usable !== false).length,
     duplicatesSkipped,

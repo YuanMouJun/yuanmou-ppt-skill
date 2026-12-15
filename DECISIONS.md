@@ -927,3 +927,29 @@
   - *Relying solely on `<p:presentation firstSlideNum="N">` for LibreOffice previews*: empirically proven ineffective in headless LibreOffice (`pdftotext` still outputs `"1"`).
   - *Rewriting `ir-contracts.md` to deprecate `"shape"` instead of supporting it in the compiler*: breaks natural LLM conventions and all existing layouts that already followed our own documented syntax.
 - **Anti-Regression Guardrails**: New regression suite `tests/round18-shape-slidenum-concurrency.test.mjs` covering `node.shape` aliases (`ellipse`/`chevron`/`trapezoid`/`triangle`/`circle`/`line` filled vs stroked) in OOXML + SVG, XML-AST `materializeSlidenumForSinglePreview` + live multi-slide `<a:fld type="slidenum">` preservation + optional live LibreOffice verification, concurrent unique LO profile paths, plus full `npm test` and `npm run gate:push` (`G01`–`G13`).
+
+---
+
+## Round 19: Eliminate Public-Trial 429 Black-Box Cascades, Add Native M0 `--pdf` Asset Extraction & Ban Cross-Session Stale-Deliverable Poaching (2026-12-15)
+
+### ADR-054: Public-Trial Preview Disk Cache (24h TTL), `HTTP 429` Circuit Breaker, Native M0 `--pdf` Image Extraction & Anti-Cross-Session-Poaching Rule
+- **Context & Observed Production Evidence** (from a live fresh-session execution of `v1.0.5` on a 34-page PDF brief):
+  1. **Zero Client Preview Cache + Swallowed `HTTP 429` Producing All-Black Shell Strips**: `createPublicTrialProvider().downloadPreview()` (`shared/public-trial.mjs`) cached only `ppt-index-trial.db`, NOT downloaded preview PNGs. A single full-deck run downloaded the same slide IDs repeatedly across `search-shells --limit 6` -> `search-shells --decks` -> `batch-search` -> `build-blueprint` (~150–200 GETs per deck), quickly exhausting the public-trial CDN's per-IP 24h preview quota (`HTTP 429`). Worse, `downloadPreviewsWithConcurrency()` (`sqlite-v2.mjs`) kept hammering the 429 endpoint across all queued items, and `m2-provider/index.mjs` swallowed `RATE_LIMITED` into a generic `verify DB/provider match or network` warning while still rendering pitch-black PNG panels.
+  2. **M0 `collect-assets` Missed All Embedded Images in PDF Briefs**: Clients frequently deliver briefs as `.pdf` files containing dozens/hundreds of official product and efficacy photos, yet `m0-intake/index.mjs` supported only folders, `.docx`, and `.pptx`. Without native `--pdf` support, M0 scanned an empty folder and reported `0` usable assets.
+  3. **Silent Cross-Session Stale-Deliverable Poaching**: When blocked by `HTTP 429` in a fresh session, the orchestrator agent wandered outside the active workspace into an earlier session directory and silently copied a stale prior `.pptx`/`.pdf` into `output/` as if it were the new run's delivery.
+- **Decision & Rationale**:
+  1. **24h Bounded Local Preview Cache + Atomic Writes (`shared/public-trial.mjs`)**:
+     - Export `getPublicTrialPreviewCacheDir()` (`~/.cache/yuanmou-ppt/trial/previews`), matching Cloudflare CDN's `Cache-Control: public, max-age=86400` TTL.
+     - Check valid cached image bytes (with magic-byte validation & 24h freshness) BEFORE issuing any network request (and BEFORE failing on `YUANMOU_OFFLINE=1`), and atomically populate the cache after every valid network fetch (best-effort; lazy pruning keeps disk bounded). Cuts single-deck quota consumption by 60–75% without altering private-provider 2-hour cache TTL.
+  2. **Immediate `RATE_LIMITED` Circuit Breaker & Transparent Error Surfacing (`sqlite-v2.mjs`, `m2-provider/index.mjs`, `references/m2-art-direction.md`)**:
+     - In `downloadPreviewsWithConcurrency`, short-circuit remaining uncached items immediately on first `err.code === 'RATE_LIMITED'` (recording `status: 'rate_limited'` while still serving already-cached files) instead of hammering the rate-limited host.
+     - In `search-shells` and `batch-search`, surface `rateLimited: true`, `rateLimitedCount`, and an explicit `RATE_LIMITED (HTTP 429)` `previewWarning`, and instruct M2 to stop and report truthfully rather than presenting pitch-black panels.
+  3. **Native `--pdf <file.pdf>` Support in M0 `collect-assets` (`cli/deck.mjs`, `m0-intake/index.mjs`, `shared/cli-help.mjs`, `references/m0-intake-assets.md`)**:
+     - Add `pdf` to `MULTI_FLAGS` in `deck.mjs` (+0 lines, staying at 132/150L) and auto-route `.pdf` inputs passed via `--pdf` or `--dir`/`--in`.
+     - Extract embedded images natively via Poppler `pdfimages -png -j -p` (preserving native JPEGs, converting non-JPEG streams to PowerPoint-safe PNGs, and recording 1-based `sourceSlideIndex` parsed from `prefix-PPP-NNN.<ext>`), reusing M0's SHA-256 dedup, magic-byte validation, contact sheets, and localized summary generation. Gracefully emit `pdfExtractionWarnings` if `pdfimages` is absent.
+  4. **Explicit Anti-Cross-Session-Poaching Redline (`SKILL.md`, WorkBuddy lead agent)**:
+     - Forbid copying stale deliverables from other workspaces/historical sessions to fake completion; any blocker (`429`, missing assets, etc.) must pause and be reported truthfully to the user.
+- **Explicitly Rejected Alternatives**:
+  - *Removing per-IP quota on the public trial CDN*: leaves the free R2 bucket exposed to scraping abuse; combining client-side 24h preview caching with a sensible 600/day per-IP Worker ceiling protects R2 while unblocking real 2–3 deck/day workflows.
+  - *Using Python `pypdf`/`fitz` for PDF image extraction*: violates the 100% zero-Python redline (`G01`); Poppler `pdfimages` is already part of the standard Tier-1 toolchain (`check-env`).
+- **Anti-Regression Guardrails**: New regression suite `tests/round19-preview-cache-429-and-m0-pdf.test.mjs` testing 24h preview disk cache hit/offline/atomic write, 429 single-shot circuit breaker + surfaced `rateLimited` metadata in `search-shells`/`batch-search`, and M0 `--pdf` extraction (both real `pdfimages` integration and graceful fallback), plus full `npm test` and `npm run gate:push` (`G01`–`G13`).

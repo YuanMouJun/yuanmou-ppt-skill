@@ -255,6 +255,7 @@ export async function downloadPreviewsWithConcurrency(items, cacheDir, opts = {}
 
   const results = new Array(items.length);
   let nextIdx = 0;
+  let rateLimitedErr = null;
 
   const worker = async () => {
     while (nextIdx < items.length) {
@@ -263,6 +264,10 @@ export async function downloadPreviewsWithConcurrency(items, cacheDir, opts = {}
       const outPath = path.join(cacheDir, `${item.slideId}.png`);
       if (existsSync(outPath)) {
         results[idx] = { slideId: item.slideId, status: 'cached', path: outPath };
+        continue;
+      }
+      if (rateLimitedErr) {
+        results[idx] = { slideId: item.slideId, status: 'rate_limited', error: rateLimitedErr.message, path: null };
         continue;
       }
       if (!item.previewLocator && typeof opts.downloader !== 'function') {
@@ -286,6 +291,7 @@ export async function downloadPreviewsWithConcurrency(items, cacheDir, opts = {}
           break;
         } catch (err) {
           lastErr = err;
+          if (err?.code === 'RATE_LIMITED') { rateLimitedErr = err; break; }
           if (err?.noRetry) break;
           if (attempt < maxRetries) {
             await new Promise((r) => setTimeout(r, 150 * Math.pow(2, attempt)));
@@ -293,7 +299,7 @@ export async function downloadPreviewsWithConcurrency(items, cacheDir, opts = {}
         }
       }
       if (lastErr) {
-        results[idx] = { slideId: item.slideId, status: 'error', error: lastErr.message, path: null };
+        results[idx] = { slideId: item.slideId, status: lastErr?.code === 'RATE_LIMITED' ? 'rate_limited' : 'error', error: lastErr.message, path: null };
       }
     }
   };

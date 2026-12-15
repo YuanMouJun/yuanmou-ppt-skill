@@ -13,6 +13,7 @@ import {
   existsSync,
   mkdirSync,
   openSync,
+  readdirSync,
   readFileSync,
   readSync,
   renameSync,
@@ -32,6 +33,8 @@ export const DEFAULT_PUBLIC_TRIAL_BASE_URL = 'https://ppt-trial.resourcehub.dpdn
 export const TRIAL_CLIENT_HEADER_NAME = 'X-Yuanmou-Client';
 export const TRIAL_CLIENT_HEADER_VALUE = 'yuanmou-ppt-skill';
 export const DEFAULT_TRIAL_INDEX_TTL_MS = 24 * 60 * 60 * 1000;
+export const DEFAULT_TRIAL_PREVIEW_TTL_MS = 24 * 60 * 60 * 1000;
+export const DEFAULT_TRIAL_PREVIEW_MAX_FILES = 1200;
 export const DEFAULT_TRIAL_HEAD_TIMEOUT_MS = 2500;
 export const DEFAULT_TRIAL_GET_TIMEOUT_MS = 30_000;
 export const DEFAULT_TRIAL_OFFLINE_BACKOFF_MS = 10 * 60 * 1000;
@@ -64,6 +67,54 @@ export function getDefaultPrivateDbPath() {
 
 export function getDefaultTrialDbPath() {
   return path.join(os.homedir(), '.cache', 'yuanmou-ppt', 'trial', 'ppt-index-trial.db');
+}
+
+export function getPublicTrialPreviewCacheDir() {
+  return path.join(os.homedir(), '.cache', 'yuanmou-ppt', 'trial', 'previews');
+}
+
+function readFreshCachedPreview(cacheDir, fname, ttlMs) {
+  if (!cacheDir || !fname) return null;
+  const cachedPath = path.join(cacheDir, fname);
+  if (!existsSync(cachedPath)) return null;
+  try {
+    const st = statSync(cachedPath);
+    if (!st.isFile() || st.size < 16) return null;
+    if (ttlMs > 0 && Date.now() - st.mtimeMs > ttlMs) {
+      try { rmSync(cachedPath, { force: true }); } catch { /* ignore */ }
+      return null;
+    }
+    const bytes = new Uint8Array(readFileSync(cachedPath));
+    return isValidImageBytes(bytes) ? bytes : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeCachedPreviewBestEffort(cacheDir, fname, bytes, maxFiles = DEFAULT_TRIAL_PREVIEW_MAX_FILES) {
+  if (!cacheDir || !fname || !bytes?.byteLength) return;
+  try {
+    mkdirSync(cacheDir, { recursive: true });
+    const target = path.join(cacheDir, fname);
+    const tmp = `${target}.tmp.${process.pid}.${randomBytes(3).toString('hex')}`;
+    writeFileSync(tmp, bytes);
+    renameSync(tmp, target);
+    const entries = readdirSync(cacheDir).filter((f) => !f.includes('.tmp.'));
+    if (entries.length > maxFiles) {
+      const oldest = entries
+        .map((f) => {
+          const p = path.join(cacheDir, f);
+          try { return { p, mtimeMs: statSync(p).mtimeMs }; } catch { return null; }
+        })
+        .filter(Boolean)
+        .sort((a, b) => a.mtimeMs - b.mtimeMs);
+      for (const victim of oldest.slice(0, Math.max(1, oldest.length - maxFiles))) {
+        try { rmSync(victim.p, { force: true }); } catch { /* ignore */ }
+      }
+    }
+  } catch {
+    // Best-effort cache write: never fail preview download on read-only FS
+  }
 }
 
 export function findColocatedLocalDb(localDir = process.env.YUANMOU_LOCAL_DIR) {
@@ -506,16 +557,26 @@ async function syncPublicTrialIndexImpl({
 export function createPublicTrialProvider({
   trialBaseUrl = getPublicTrialBaseUrl(),
   localDir = process.env.YUANMOU_LOCAL_DIR || '',
+  previewCacheDir,
+  previewCacheTtlMs = DEFAULT_TRIAL_PREVIEW_TTL_MS,
   fetchImpl = globalThis.fetch,
 } = {}) {
   const baseUrl = getPublicTrialBaseUrl(trialBaseUrl);
   const absLocalDir = localDir && String(localDir).trim() ? path.resolve(String(localDir).trim()) : null;
+  const isLoopbackUrl = /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(:\d+)?(\/|$)/i.test(baseUrl);
+  const effectivePreviewCacheDir = previewCacheDir !== undefined
+    ? previewCacheDir
+    : (isLoopbackUrl ? null : getPublicTrialPreviewCacheDir());
+  const absPreviewCacheDir = effectivePreviewCacheDir && String(effectivePreviewCacheDir).trim()
+    ? path.resolve(String(effectivePreviewCacheDir).trim())
+    : null;
 
   return {
     name: 'public-trial',
     isPublicTrial: true,
     previewConcurrency: 4,
     trialBaseUrl: baseUrl,
+    previewCacheDir: absPreviewCacheDir,
 
     async syncIndex(opts = {}) {
       return syncPublicTrialIndex({
@@ -539,6 +600,10 @@ export function createPublicTrialProvider({
           if (existsSync(p)) return new Uint8Array(readFileSync(p));
         }
       }
+
+      // 2. Client-side 24h preview cache (ADR-054: avoids re-downloading identical thumbnails across probe/board/blueprint)
+      const cachedBytes = readFreshCachedPreview(absPreviewCacheDir, fname, previewCacheTtlMs);
+      if (cachedBytes) return cachedBytes;
 
       if (isPublicTrialDisabled()) {
         const err = new Error('Offline mode (YUANMOU_OFFLINE=1): remote preview download disabled.');
@@ -574,6 +639,7 @@ export function createPublicTrialProvider({
         err.noRetry = true;
         throw err;
       }
+      writeCachedPreviewBestEffort(absPreviewCacheDir, fname, bytes);
       return bytes;
     },
   };

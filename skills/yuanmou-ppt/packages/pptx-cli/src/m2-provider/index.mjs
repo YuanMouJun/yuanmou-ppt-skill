@@ -486,6 +486,7 @@ export async function runProviderCli(argv = process.argv.slice(2)) {
     let shells = res.shells || [];
     let previewsReady = 0;
     let missingPreviewSlides = 0;
+    let rateLimitedCount = 0;
     let previewWarning = null;
     const trioRows = [];
 
@@ -500,6 +501,7 @@ export async function runProviderCli(argv = process.argv.slice(2)) {
       const dlList = await downloadPreviewsWithConcurrency(Array.from(itemsMap.values()), cacheDir, previewDlOpts);
       const pathById = new Map();
       for (const r of dlList) {
+        if (r?.status === 'rate_limited') rateLimitedCount++;
         if (r?.path && existsSync(r.path)) {
           pathById.set(r.slideId, r.path);
           if (r.status === 'downloaded' || r.status === 'cached') previewsReady++;
@@ -521,7 +523,9 @@ export async function runProviderCli(argv = process.argv.slice(2)) {
           return core.every(Boolean);
         });
         if (validShells.length === 0 && shells.length > 0) {
-          previewWarning = 'ALL_PREVIEWS_FAILED: 0 complete shell previews downloaded — verify DB/provider match or network.';
+          previewWarning = rateLimitedCount > 0
+            ? `RATE_LIMITED (HTTP 429): public trial preview quota reached (${rateLimitedCount} blocked) — pause and inform user instead of presenting blank black previews.`
+            : 'ALL_PREVIEWS_FAILED: 0 complete shell previews downloaded — verify DB/provider match or network.';
         }
         const letters = ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J', 'K', 'L'];
         shells = (validShells.length > 0 ? validShells : shells).slice(0, limit).map((sh, idx) => ({
@@ -553,7 +557,9 @@ export async function runProviderCli(argv = process.argv.slice(2)) {
         trioRows.push({ rowLabel: String(i + 1), items: rowItems });
       }
       if (!previewWarning && missingPreviewSlides > 0) {
-        previewWarning = `MISSING_PREVIEWS: ${missingPreviewSlides} shell slide preview(s) failed to download — verify DB/provider match or network.`;
+        previewWarning = rateLimitedCount > 0
+          ? `RATE_LIMITED (HTTP 429): ${rateLimitedCount} shell preview(s) blocked by daily trial quota — pause and inform user.`
+          : `MISSING_PREVIEWS: ${missingPreviewSlides} shell slide preview(s) failed to download — verify DB/provider match or network.`;
       }
     } else if (explicitDecks.length === 0) {
       shells = shells.slice(0, limit);
@@ -579,6 +585,7 @@ export async function runProviderCli(argv = process.argv.slice(2)) {
       totalEligibleDecks: res.totalEligibleDecks || 0,
       previewsReady,
       ...(missingPreviewSlides > 0 ? { missingPreviewSlides } : {}),
+      ...(rateLimitedCount > 0 ? { rateLimited: true, rateLimitedCount } : {}),
       ...(previewWarning ? { previewWarning } : {}),
       trioPngPath: trioSheet?.outPath || null,
       outPath: outJson,
@@ -1009,6 +1016,7 @@ export async function runProviderCli(argv = process.argv.slice(2)) {
 
     let previewsDownloaded = 0;
     let previewBackfills = 0;
+    let boardRateLimitedCount = 0;
     const boardAssetsDir = path.join(path.dirname(path.resolve(boardOut)), 'board_assets');
     if (flags['no-previews'] !== true) {
       const fetchPreviewBatch = async (items) => {
@@ -1016,6 +1024,7 @@ export async function runProviderCli(argv = process.argv.slice(2)) {
         const dlResults = await downloadPreviewsWithConcurrency(items, cacheDir, previewDlOpts);
         const map = new Map();
         for (const r of dlResults) {
+          if (r?.status === 'rate_limited') boardRateLimitedCount++;
           if (r?.path && existsSync(r.path)) {
             map.set(r.slideId, r.path);
             if (r.status === 'downloaded' || r.status === 'cached') previewsDownloaded++;
@@ -1184,9 +1193,12 @@ export async function runProviderCli(argv = process.argv.slice(2)) {
       updatedPagesCount: batchResults.length,
       previewsReady: previewsDownloaded,
       previewBackfills,
-      ...(flags['no-previews'] !== true && previewsDownloaded === 0 && finalPages.some((pg) => (pg.candidates || []).length > 0)
-        ? { previewWarning: 'ALL_PREVIEWS_FAILED: 0 board candidate previews downloaded — verify DB/provider match or network.' }
-        : {}),
+      ...(boardRateLimitedCount > 0 ? { rateLimited: true, rateLimitedCount: boardRateLimitedCount } : {}),
+      ...(boardRateLimitedCount > 0
+        ? { previewWarning: `RATE_LIMITED (HTTP 429): ${boardRateLimitedCount} board candidate preview(s) blocked by daily trial quota — pause and inform user.` }
+        : (flags['no-previews'] !== true && previewsDownloaded === 0 && finalPages.some((pg) => (pg.candidates || []).length > 0)
+          ? { previewWarning: 'ALL_PREVIEWS_FAILED: 0 board candidate previews downloaded — verify DB/provider match or network.' }
+          : {})),
       boardAssetsDir: previewsDownloaded > 0 ? boardAssetsDir : null,
       auditSheets,
       candidatesJson: path.resolve(jsonOut),

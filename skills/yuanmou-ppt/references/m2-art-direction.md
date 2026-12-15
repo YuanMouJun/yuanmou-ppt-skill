@@ -5,7 +5,7 @@
 ## 岗位目标与选版铁律（ADR-021 / 026 / 027 / 028 / 029 / 043）
 1. **第一拍（可与 M0/M1 并行，~15 秒）：前置「3 套同源视觉套壳」三选一 (`search-shells`)**：
    - 封面、目录、章节页、封底必须同源统一。**严格按主业务场景搜索**（小红书/美妆种草用 `seeding`、活动用 `event`、新品用 `product`，**严禁因少图改搜 `corporate` 公司介绍凑壳！**）。先跑 `search-shells --limit 6` 宽探查（CLI 自动滤空壳并加权四件套），直接肉眼查看 `probe_trio.png`；
-   - **审图硬淘汰**：主动淘汰带**错生肖/错年份固化底图**、明显跨行业/公司介绍或无预览黑块的套壳，挑出风格拉得开的 3 套 `deckHash`，用 `search-shells --decks h1,h2,h3 --labels "..."` 一键合成最终 **`YuanMouPPT/shells/主视觉三套对比.png`**（英文 `Visual_Shells_Compare.png`，不出冗余 HTML），交阿康呈用户拍板 `anchorDeckHash`！
+   - **审图淘汰与限流熔断**：淘汰错生肖/错年份底图、跨行业/公司介绍或无预览黑块，挑风格拉开的 3 套用 `search-shells --decks h1,h2,h3 --labels "..."` 合成 **`YuanMouPPT/shells/主视觉三套对比.png`**（英文 `Visual_Shells_Compare.png`）呈用户拍板！**若返回 `rateLimited: true` 或 `previewsReady === 0`，立即停止并如实回报阿康由客户决定（切离线/换本地参考图/稍后重试），严禁交全黑拼图或反复撞限流！**
 2. **第二拍（带主套壳跑正文选版 + 原位锁壳 + 强制接触表视觉预审）**：
    - **严禁绕开官方 `provider_cli.mjs` 手写土法 SQL**：必须传 `--anchor-deck <选定套壳hash>`、`--scenario <场景>` 与 `--style-query "<纯视觉色系与材质词>"`（如 `红金 暖红 留白 现代`，**严禁混入 `活动策划/互动游戏/晚宴` 等业务词**）跑 `batch-search`；
    - **同系搭档池与三档自适应选版（ADR-028 / ADR-044 / ADR-045）**：

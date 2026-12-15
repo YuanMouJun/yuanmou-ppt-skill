@@ -12,18 +12,19 @@ export const DECK_CLI_HELP = Object.freeze({
     example: 'node scripts/deck_cli.mjs check-env',
   },
   'collect-assets': {
-    summary: '[M0 Intern] Collect & deduplicate images from folders/.docx/.pptx, emitting YuanMouPPT/assets_summary.md + optional .pptx outlines & 4x4 contact sheets.',
-    usage: 'deck_cli.mjs collect-assets --dir <path> [--docx <file.docx>] [--pptx <file.pptx>] [--extract-outline] [--contact-sheet] [--out YuanMouPPT/asset_manifest.json]',
+    summary: '[M0 Intern] Collect & deduplicate images from folders/.docx/.pptx/.pdf, emitting YuanMouPPT/assets_summary.md + optional .pptx outlines & 4x4 contact sheets.',
+    usage: 'deck_cli.mjs collect-assets [--dir <path>] [--docx <file.docx>] [--pptx <file.pptx>] [--pdf <brief.pdf>] [--extract-outline] [--contact-sheet] [--out YuanMouPPT/asset_manifest.json]',
     flags: [
-      '--dir, --in <path>   Input directory or .docx/.pptx file (repeatable or comma-separated)',
+      '--dir, --in <path>   Input directory or .docx/.pptx/.pdf file (repeatable or comma-separated)',
       '--docx <file.docx>   Extract word/media/ with heading & reading-order context (repeatable)',
       '--pptx <file.pptx>   Extract ppt/media/ with source slide numbers (repeatable)',
+      '--pdf <file.pdf>     Extract embedded PDF images via Poppler pdfimages with source page numbers (repeatable)',
       '--extract-outline    Also emit YuanMouPPT/prev_deck_outline.json (slide titles, media & external video link warnings)',
       '--contact-sheet      Generate 4x4 labeled PNG contact sheets (YuanMouPPT/asset_contact_sheet_N.png) for 1-glance dirty-image screening',
       '--out <path>         Output manifest path (default: YuanMouPPT/asset_manifest.json; auto-writes sibling assets_summary.md)',
       '--summary-out <path> Optional localized Markdown asset summary path (e.g. YuanMouPPT/可用素材清单.md)',
     ],
-    example: 'node scripts/deck_cli.mjs collect-assets --dir inputs/photos --pptx old.pptx --extract-outline --contact-sheet --out YuanMouPPT/asset_manifest.json',
+    example: 'node scripts/deck_cli.mjs collect-assets --dir inputs/photos --pdf brief.pdf --pptx old.pptx --extract-outline --contact-sheet --out YuanMouPPT/asset_manifest.json',
   },
   'screen-assets': {
     summary: '[M0 Intern] Atomically mark screened assets as usable=false (--drop) or usable=true (--keep) and regenerate assets_summary.md (zero inline scripts).',

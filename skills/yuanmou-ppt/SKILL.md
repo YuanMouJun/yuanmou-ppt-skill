@@ -1,6 +1,6 @@
 ---
 name: yuanmou-ppt
-version: 1.0.5
+version: 1.0.6
 description: All-in-One Editable PPTX Compiler, 1:1 Screenshot/PDF Layout Replica & 4A Agency 6-Role Deck Engine (v1.0.0) — Mother Agent (AE) + 6 Physically-Isolated Roles (M0 Intern / M1 Strategy Director / M2 Art Director / M3 Visual Designer 3A Skeleton Lock / M4 Copy Director 3B Clean-Context Copy Polish / M5 QA Director) with Cryptographic Layout Lock & Full Typography Gene Inheritance, Pure-Text >=3 Reference-Deck Borrowing, Dual-Layer True Lazy Loading, Full-Library CJK Bigram FTS5 + Within-Scenario 4-Factor RecSys, Pure-JS Vector PDF Extractor, 6 Commercial Vector Macros, Client VI Master Grafting & Unified deck.json. Pure Node.js >=22.5 ESM, 0 npm deps, 0 Python.
 ---
 
@@ -27,7 +27,7 @@ description: All-in-One Editable PPTX Compiler, 1:1 Screenshot/PDF Layout Replic
 
 | 岗位（花名） | 权责边界（谁没做好就优化谁，严禁越界） | 唯一懒加载手册 | 交接输入 -> 输出契约 |
 |---|---|---|---|
-| **M0 实习生 Echo** (`m0-intake`) | 收图/拆旧 `.pptx` 大纲，高清接触表筛脏图（`usable: false`），产带来源页码的可用素材清单；**与 M1/M2 并行** | `references/m0-intake-assets.md` | 原始素材 -> `asset_manifest.json` + 可用素材清单 + `prev_deck_outline.json` |
+| **M0 实习生 Echo** (`m0-intake`) | 收图（含 `--pdf` 自动抽 PDF Brief 内嵌图）/拆旧 `.pptx` 大纲，高清接触表筛脏图（`usable: false`），产带来源页码的可用素材清单；**与 M1/M2 并行** | `references/m0-intake-assets.md` | 原始素材 -> `asset_manifest.json` + 可用素材清单 + `prev_deck_outline.json` |
 | **M1 策略总监 Hannah** (`m1-strategy`) | **纯文本（零拉图）**：业务场景优先于“竞标”壳词（如种草=`seeding`），查 ≥3 套方案定章骨架 `structurePlan`，吃透本地案例/调研，出 `pages.json` + 方案大纲（封底纯净、禁乱贴 `borrowedFrom`）；合流跑 `audit-gaps` | `references/m1-strategy-flatplan.md` | Brief -> `pages.json` + 方案大纲 + 待确认缺口清单 |
 | **M2 美术指导 Leo** (`m2-provider`) | **套壳**：按主业务场景跑 `search-shells` 产主视觉对比图（滤空壳、禁跨场景搜 `corporate`）；**正文选版**：`--anchor-deck` 原位锁壳、默认不勾、`--reselect-from` 重选，审完 `board_audit_sheet_*.png` 呈看板，定版锁 VI 与 `chrome.footer` | `references/m2-art-direction.md` | `pages.json` + 套壳 -> 主视觉对比图 + 选版看板 + `deck_blueprint.json` + `deck.json` |
 | **M3 视觉设计师 Luna** (`m3-capsule`) | **3A 1:1 复刻锁骨 + 合包**：只管图形、框线、底图与空白槽（优先 `extract-pptx-layout --from-worker-plan` 并发抽源件直拷底图，不读蓝图/文案；`.pdf`/截图/焊字底图交宿主可用生图工具擦字抽纯底）；3B 后编译与 `pack` | `references/m3-capsule-worker.md`（写 IR 加读 `ir-contracts.md`） | `worker_plan.json` + `skeleton_brief.json` + `refs/*.png` -> `layout.json` + `layout.lock.json` -> 成稿 `.pptx` |
@@ -49,4 +49,4 @@ description: All-in-One Editable PPTX Compiler, 1:1 Screenshot/PDF Layout Replic
 
 ## 4. 不可违背全局底线
 - **两段物理锁骨与权责边界**：3A 只做 1:1 视觉外框与空白槽位锁死 `layout.lock.json`（优先 `extract-pptx-layout` 源件提取）；3B `data.json` 物理禁改外框几何/底色/边框/字体族，放开框内文本排版控制（缺省自动继承模板基线），靠 `repeat` / `table.rows` 弹性增删平行模块。
-- **质量左移与终审防伪**：`--strict-final` 强制校验 M5 `FIDELITY.md` 与 64 位 `Render-SHA256`、跨页口径与敏感词扫描；过程产物一律留在 `YuanMouPPT/`，多轮交付递增版本号保留历史，预览图缓存严格保留 2 小时 TTL。
+- **质量左移、终审防伪与零偷换底线**：`--strict-final` 强制校验 M5 `FIDELITY.md` 与 64 位 `Render-SHA256`、跨页口径与敏感词扫描；过程产物留在 `YuanMouPPT/`，多轮交付递增版本号保留历史；**严禁跨会话/跨目录私自拷贝历史旧稿充当本轮交付**，遇 `429` 限流或阻塞必须如实停下向客户说明并提供选项。
