@@ -154,7 +154,7 @@ async function main() {
         `// Pure offline WorkBuddy Marketplace version stub (ADR-059)\n` +
           `export const GITHUB_REPO = "";\n` +
           `export function resolveDefaultSkillDir() { return ""; }\n` +
-          `export function resolveInstalledSkillVersion() { return ${JSON.stringify(version)}; }\n` +
+          `export function resolveInstalledSkillVersion() { return ${JSON.stringify(pkg.version)}; }\n` +
           `export function compareSemver() { return 0; }\n` +
           `export async function checkSkillUpdate() { return null; }\n` +
           `export async function selfUpdateSkill() {\n` +
