@@ -1,7 +1,7 @@
 {
   "name": "@yuanmou/pptx-kit",
-  "version": "1.0.6",
-  "latestHighlights": "ADR-054: Add 24h client-side public-trial preview disk cache, HTTP 429 circuit breaker with transparent rateLimited reporting, native M0 collect-assets --pdf extraction via pdfimages, and strict anti-cross-session stale-deliverable rule",
+  "version": "1.0.7",
+  "latestHighlights": "Human-first existing PPTX revision architecture (ADR-055): in-place apply with cells/rect/fontSwap+real font renderability gate, skin_deck+transparent master inheritance, lock-verified insert --capsule --replace closing raw hand-draw backdoors, .mount.lock mutex & pack --mounted cold-start M5 blind audit. | 既有 PPTX 改稿人类直觉三步架构升级（ADR-055）：保版式原位 apply 补齐表内容/图坐标与跨平台真字体验真、重做页走原稿视觉皮肤+透明母版继承与锁骨 insert --capsule --replace 彻底堵死裸手绘后门、全案换字体/跨页改词/边缘校页码归阿康串行执行、并接通 pack --mounted 冷启动 M5 盲审闭环。",
   "description": "Agency-grade Editable PPTX Compiler, 1:1 Screenshot/PDF Layout Replica & Cross-Lingual ZH↔EN Deck Engine — 100% browser-isomorphic core, zero npm deps, zero Python",
   "keywords": [
     "ppt-generator",

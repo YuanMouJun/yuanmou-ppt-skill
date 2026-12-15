@@ -87,12 +87,12 @@ export function writeBlobToPool(blobsDir, hash, ext, bytes) {
   return `.blobs/${filename}`;
 }
 
-export function resolveBlobBytes(baseDir, entry, legacyBase64Key = 'base64') {
+export function resolveBlobBytes(baseDir, entry, legacyBase64Key = 'base64', extraDirs = []) {
+  const roots = [baseDir, path.resolve(baseDir, '..'), path.resolve(baseDir, '..', '..'), ...extraDirs.filter(Boolean)];
   if (entry.blobPath) {
-    const candidates = [
-      path.isAbsolute(entry.blobPath) ? entry.blobPath : path.resolve(baseDir, entry.blobPath),
-      path.resolve(baseDir, '..', entry.blobPath),
-    ];
+    const candidates = path.isAbsolute(entry.blobPath)
+      ? [entry.blobPath]
+      : roots.map((r) => path.resolve(r, entry.blobPath));
     for (const c of candidates) {
       if (existsSync(c)) {
         const raw = readFileSync(c);
@@ -101,10 +101,13 @@ export function resolveBlobBytes(baseDir, entry, legacyBase64Key = 'base64') {
     }
   }
   if (entry.hash && entry.ext) {
-    const byHash = path.join(baseDir, '.blobs', `${entry.hash}.${String(entry.ext).replace(/^\./, '')}`);
-    if (existsSync(byHash)) {
-      const raw = readFileSync(byHash);
-      return new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength);
+    const file = `${entry.hash}.${String(entry.ext).replace(/^\./, '')}`;
+    for (const r of roots) {
+      const byHash = path.join(r, '.blobs', file);
+      if (existsSync(byHash)) {
+        const raw = readFileSync(byHash);
+        return new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength);
+      }
     }
   }
   if (entry[legacyBase64Key]) {

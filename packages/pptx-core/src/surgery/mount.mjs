@@ -651,7 +651,7 @@ export async function insertSlideIntoMountedPackage(
   ]);
   const sldRoot = el('p:sld', { 'xmlns:a': OOXML_NS.a, 'xmlns:r': OOXML_NS.r, 'xmlns:p': OOXML_NS.p }, [
     el('p:cSld', {}, [
-      el('p:bg', {}, [el('p:bgPr', {}, [fillEl(resolvedSlide?.background), el('a:effectLst')])]),
+      ...(resolvedSlide?.background?.kind === 'none' ? [] : [el('p:bg', {}, [el('p:bgPr', {}, [fillEl(resolvedSlide?.background), el('a:effectLst')])])]),
       spTree,
     ]),
     el('p:clrMapOvr', {}, [el('a:masterClrMapping')]),

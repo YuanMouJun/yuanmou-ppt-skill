@@ -100,7 +100,12 @@ export async function runCli(argv = process.argv.slice(2)) {
     return emit(await runBuildSlide({ contractPath, layoutPath, dataPath, outPath, pageId, compare: Boolean(flags.compare), replica: Boolean(flags.replica), refPng: flags.ref ? String(flags.ref) : null, refDir: flags['ref-dir'] ? String(flags['ref-dir']) : null, qaDir: flags['qa-dir'] ? String(flags['qa-dir']) : null, comparePdfOut: flags['compare-pdf'] ? String(flags['compare-pdf']) : null, harvest: Boolean(flags.harvest), dbPath: flags.db ? String(flags.db) : null, lockPath: flags.lock ? String(flags.lock) : null, requireLock: Boolean(flags['require-lock']), unlockLayout: Boolean(flags['unlock-layout']) }), true);
   }
   if (cmd === 'pack') {
-    const [{ runPackCapsules }, m5] = await Promise.all([import('../m3-capsule/build-and-pack.mjs'), import('../m5-qa/index.mjs')]);
+    const m5 = await import('../m5-qa/index.mjs');
+    if (flags.mounted) {
+      const { runPackMountedPptx } = await import('../m3-capsule/mounted.mjs');
+      return emit(await runPackMountedPptx({ workDir: String(flags.mounted), outPptx: String(flags.out || 'output/final.pptx'), strictFinal: Boolean(flags['strict-final']), prepareAudit: Boolean(flags['prepare-audit']), pdfOut: flags.pdf ? String(flags.pdf) : null, qaDir: flags['qa-dir'] ? String(flags['qa-dir']) : null, fidelityPath: flags.fidelity ? String(flags.fidelity) : null, parseFidelityReportFn: m5.parseFidelityReport, evaluateBlindEvalTriggerFn: m5.evaluateBlindEvalTrigger, blindAuditHostUnsupported: Boolean(flags['blind-audit-host-unsupported']), sanitize: Boolean(flags.sanitize), dropHidden: Boolean(flags['drop-hidden']), stripNotes: Boolean(flags['strip-notes']) }), true);
+    }
+    const { runPackCapsules } = await import('../m3-capsule/build-and-pack.mjs');
     const manifestPath = String(flags.deck || flags.manifest || defaultDeckFile('deck_manifest.json'));
     return emit(await runPackCapsules({ manifestPath, outPptx: String(flags.out || 'output/final.pptx'), strictFinal: Boolean(flags['strict-final']), prepareAudit: Boolean(flags['prepare-audit']), pdfOut: flags.pdf ? String(flags.pdf) : null, refDir: flags['ref-dir'] ? String(flags['ref-dir']) : null, qaDir: flags['qa-dir'] ? String(flags['qa-dir']) : null, fidelityPath: flags.fidelity ? String(flags.fidelity) : null, parseFidelityReportFn: m5.parseFidelityReport, evaluateBlindEvalTriggerFn: m5.evaluateBlindEvalTrigger, blindAuditHostUnsupported: Boolean(flags['blind-audit-host-unsupported']), sanitize: Boolean(flags.sanitize), dropHidden: Boolean(flags['drop-hidden']), stripNotes: Boolean(flags['strip-notes']), dbPath: flags.db ? String(flags.db) : null, pagesPath: flags.pages ? String(flags.pages) : null }), true);
   }
@@ -120,7 +125,7 @@ export async function runCli(argv = process.argv.slice(2)) {
     return emit(await runExtractPptxLayout({ pptxPath: flags.pptx || flags.in ? String(flags.pptx || flags.in) : null, templateId: flags['template-id'] ? String(flags['template-id']) : null, workerPlanPath: flags['from-worker-plan'] ? String(flags['from-worker-plan']) : null, dbPath: flags.db ? String(flags.db) : null, page: flags.page ? Number(flags.page) : 1, outLayoutPath: flags.out ? String(flags.out) : null, deckPath: flags.deck ? String(flags.deck) : null, pageId: flags['page-id'] ? String(flags['page-id']) : null, pageType: flags['page-type'] ? String(flags['page-type']) : 'content', recolorAccent: Boolean(flags['recolor-accent']), concurrency: flags.concurrency ? Number(flags.concurrency) : 4, forcePublicTrial: Boolean(flags['public-trial']) }), true);
   }
   if (cmd === 'mount' || cmd === 'checkout' || cmd === 'apply' || cmd === 'insert' || cmd === 'remove' || cmd === 'move') {
-    return emit(await (await import('../m3-capsule/mounted.mjs')).runMountedCli(cmd, flags));
+    return emit(await (await import('../m3-capsule/mounted.mjs')).runMountedCli(cmd, flags), true);
   }
   const legacyRes = await (await import('../m3-capsule/legacy-v20.mjs')).runLegacyV20Command({ cmd, flags, parseFidelityReportFn: parseFidelityReport, evaluateBlindEvalTriggerFn: evaluateBlindEvalTrigger, resolveAutoMasterLockPathFn: resolveAutoMasterLockPath });
   if (legacyRes !== null) return legacyRes;

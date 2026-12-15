@@ -1,6 +1,11 @@
 # `yuanmou-ppt-skill` Repository Maintainer & Agent Rules (`v1.0.0`)
 
-> 完整架构拓扑、4A 六岗物理边界（M0 实习生 / M1 策略总监 / M2 美术指导 / M3 视觉设计师 / M4 文案指导 / M5 质检总监）、质量左移与精准追责总则（R0）及双层真懒加载规范详见仓库根目录 [`SKILL_DEV.md`](./SKILL_DEV.md)。**严禁将 `SKILL_DEV.md` 或 `DECISIONS.md` 复制或打包进 `skills/yuanmou-ppt/`**。
+> 完整架构拓扑、4A 六岗物理边界（M0 实习生 / M1 策略总监 / M2 美术指导 / M3 视觉设计师 / M4 文案指导 / M5 质检总监）、质量左移与精准追责总则（R0）、人类做 PPT 第一性思维总则（H0）及双层真懒加载规范详见仓库根目录 [`SKILL_DEV.md`](./SKILL_DEV.md)。**严禁将 `SKILL_DEV.md` 或 `DECISIONS.md` 复制或打包进 `skills/yuanmou-ppt/`**。
+
+## 0. Human-First PPT Workflow Principle (H0)
+
+- Always design workflows, CLI boundaries, and role splits around how a real human builds or revises a PPT before writing code — never let OOXML/code APIs dictate awkward workflows or invent unnecessary commands.
+- **Revising an existing `.pptx` follows 3 direct human actions**: (1) edit text/images in-place on untouched layouts (handled without waking visual designer M3 so original layouts are never torn down), (2) redo a slide by removing/replacing it through visual-skin-aligned template re-selection + skeleton lock + copy fill (never raw hand-drawing), and (3) mechanical deck-wide actions (global font swap with real renderable-font verification, cross-slide copy sync, delete/reorder, single-writer commit) handled directly by the account coordinator, followed by cold-start M5 review on multi-slide/redone revisions.
 
 ## 1. Dual-Package Source of Truth & 6-Role Physical Isolation
 

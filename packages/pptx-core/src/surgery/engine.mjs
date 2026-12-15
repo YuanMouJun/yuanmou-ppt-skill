@@ -259,11 +259,18 @@ export async function inspectPptxTemplate(pptxBytes) {
       const tbl = findAll(gf, 'a:tbl')[0];
       if (!tbl) continue;
       const rows = childElements(tbl, 'a:tr');
+      const cells = rows.map((tr) =>
+        childElements(tr, 'a:tc').map((tc) => {
+          const t = findAll(tc, 'a:t').map((elT) => getTextContent(elT)).join('').trim();
+          return t.length > 60 ? `${t.slice(0, 60)}…` : t;
+        }),
+      );
       tableAnchors.push({
         id: cNvPr?.attrs?.id || '',
         name: cNvPr?.attrs?.name || '',
         rowCount: rows.length,
         colCount: rows[0] ? childElements(rows[0], 'a:tc').length : 0,
+        cells,
       });
     }
 
@@ -272,11 +279,22 @@ export async function inspectPptxTemplate(pptxBytes) {
       const cNvPr = findAll(pic, 'p:cNvPr')[0];
       const blip = findAll(pic, 'a:blip')[0];
       const srcRectEl = findAll(pic, 'a:srcRect')[0];
+      const xfrm = findAll(pic, 'a:xfrm')[0];
+      const off = xfrm ? findChild(xfrm, 'a:off') : null;
+      const ext = xfrm ? findChild(xfrm, 'a:ext') : null;
       imageAnchors.push({
         id: cNvPr?.attrs?.id || '',
         name: cNvPr?.attrs?.name || '',
         embedRelId: blip?.attrs?.['r:embed'] || '',
         hasMask: Boolean(srcRectEl),
+        rect: off && ext
+          ? {
+              x: Math.round(emuToPx(Number(off.attrs.x))),
+              y: Math.round(emuToPx(Number(off.attrs.y))),
+              w: Math.round(emuToPx(Number(ext.attrs.cx))),
+              h: Math.round(emuToPx(Number(ext.attrs.cy))),
+            }
+          : null,
       });
     }
 
@@ -538,6 +556,14 @@ export function patchShapeTextAst(containerEl, newParagraphTexts) {
           rPr.children = rPr.children.filter((c) => !(c.type === 'element' && c.name === 'a:solidFill'));
           rPr.children.unshift(el('a:solidFill', {}, [el('a:srgbClr', { val: hex })]));
           enforceChildOrder(rPr);
+        }
+        if (rSpec.fontFamily && typeof rSpec.fontFamily === 'string') {
+          const fam = rSpec.fontFamily.trim();
+          if (fam) {
+            rPr.children = rPr.children.filter((c) => !(c.type === 'element' && (c.name === 'a:latin' || c.name === 'a:ea' || c.name === 'a:cs')));
+            rPr.children.push(el('a:latin', { typeface: fam }), el('a:ea', { typeface: fam }), el('a:cs', { typeface: fam }));
+            enforceChildOrder(rPr);
+          }
         }
         pChildren.push(el('a:r', {}, [rPr, el('a:t', {}, [String(rSpec.text ?? '')])]));
       }

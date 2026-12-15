@@ -52,6 +52,7 @@ export function sanitizeLayoutForIrCache(layoutObj) {
 }
 
 const GENERIC_PLACEHOLDER_RE = /^(标题|副标题|正文|内容|占位|示例|模块|卡片|阶段|步骤|层级|目录|结论|要点|标签|数据|来源|页眉|页脚|备注|章节|核心|图标|图片|案例|说明|概要|概览|总结|\s|[0-9A-Za-z._:/\-·•|（）()【】\[\]])+$/;
+const GENERIC_EN_PLACEHOLDER_RE = /^(?:title|subtitle|heading|header|footer|body|content|placeholder|sample|example|lorem|ipsum|dolor|sit|amet|section|chapter|step|phase|stage|card|item|module|label|caption|metric|value|kpi|source|summary|overview|notes?|slide|page|agenda|toc|bullet|point|detail|description|text|copy|chart|table|image|photo|icon|logo|brand|date|year|a|an|the|and|or|of|to|for|in|on|with|here|goes|your|insert|add|edit|click|enter|\d+|[.,:;!?/\\\-–—·•|()\[\]{}&#%+]+|\s+)+$/i;
 
 function extractNodePlainText(node) {
   if (!node || typeof node !== 'object') return '';
@@ -71,8 +72,8 @@ function extractNodePlainText(node) {
 }
 
 /**
- * Guard against IR cache poisoning: reject layouts containing unslotted non-decor CJK business copy
- * so client-specific wording never contaminates the reusable template IR cache.
+ * Guard against IR cache poisoning & unslotted hand-drawn slides: reject layouts containing
+ * unslotted non-decor CJK or English business copy so skeletons stay 100% pure reusable slots.
  * @param {any} layoutObj
  * @returns {{ clean: boolean, offendingNodes: Array<{ id: string, sample: string }> }}
  */
@@ -88,7 +89,10 @@ export function detectUnslottedBusinessCopy(layoutObj) {
     const isDecor = Boolean(node.decor === true || node.isDecor === true || node.role === 'decor' || node.role === 'chrome');
     if (!isSlotted && !isDecor) {
       const txt = extractNodePlainText(node).trim();
-      if (txt && /[\u4e00-\u9fff]{4,}/.test(txt) && !GENERIC_PLACEHOLDER_RE.test(txt)) {
+      const hasCjkCopy = Boolean(txt && /[\u4e00-\u9fff]{4,}/.test(txt) && !GENERIC_PLACEHOLDER_RE.test(txt));
+      const enWords = txt ? (txt.match(/[A-Za-z]{2,}/g) || []) : [];
+      const hasEnCopy = Boolean(txt && txt.length >= 20 && enWords.length >= 4 && !GENERIC_EN_PLACEHOLDER_RE.test(txt));
+      if (hasCjkCopy || hasEnCopy) {
         offendingNodes.push({ id: String(node.id || 'anonymous'), sample: txt.slice(0, 40) });
       }
     }

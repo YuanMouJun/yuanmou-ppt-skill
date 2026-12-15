@@ -2722,6 +2722,9 @@ export function resolveDeckToSceneGraph({ contract, slides, fontRegistry = new F
     const bgFill = bgSpec
       ? resolveFillSpec(bgSpec, themeMap)
       : resolveFillSpec(themeMap.bg || '#FFFFFF', themeMap);
+    if (bgFill && bgFill.kind === 'none' && !bgFill.fallbackColor) {
+      bgFill.fallbackColor = resolveColorToRGBA(themeMap.bg || '#FFFFFF', themeMap);
+    }
 
     // R3 (ADR-018 + ADR-032): Auto-inject declarative `contract.chrome.footer` AFTER slide layout
     // so contrast auto-adapts to the actual composite surface directly under the footer zone
@@ -2748,7 +2751,7 @@ export function resolveDeckToSceneGraph({ contract, slides, fontRegistry = new F
       // ADR-032 / ADR-041: Single-source multi-point surface sampling + true WCAG dual-ladder chrome color
       const canvasBoxRef = { xPx: 0, yPx: 0, wPx: widthPx, hPx: heightPx };
       const sampleSurfaceAtPoint = (ptX, ptY) => {
-        let surf = sampleFillAtPoint(bgFill, canvasBoxRef, ptX, ptY) || { r: 255, g: 255, b: 255, a: 1, hex6: '#FFFFFF' };
+        let surf = sampleFillAtPoint(bgFill, canvasBoxRef, ptX, ptY) || bgFill?.fallbackColor || { r: 255, g: 255, b: 255, a: 1, hex6: '#FFFFFF' };
         let overBackdropImage = false;
         for (const n of outNodes) {
           const b = n.box?.aabbPx;
@@ -2860,7 +2863,7 @@ export function resolveDeckToSceneGraph({ contract, slides, fontRegistry = new F
     if (shouldAutoFix && contract?.autoFix !== false && slide.autoFix !== false) {
       const slideBgColor = bgFill?.kind === 'solid'
         ? bgFill.color
-        : bgFill?.stops?.[0]?.color || { r: 255, g: 255, b: 255, a: 1, hex6: '#FFFFFF' };
+        : bgFill?.stops?.[0]?.color || bgFill?.fallbackColor || { r: 255, g: 255, b: 255, a: 1, hex6: '#FFFFFF' };
       const fixed = applyCompilerAutoFixPasses(outNodes, {
         slideBgColor,
         slideBgFill: bgFill,

@@ -51,8 +51,9 @@
      --render-sha <64位renderSha256> \
      [--pptx output/<项目名>_提案方案.pptx --source-terms "旧方案品牌A,旧方案品牌B"]
    ```
-   - `ok: true`：回报阿康，由 M3 执行 `pack --strict-final --fidelity YuanMouPPT/FIDELITY.md` 封包交付。
+   - `ok: true`：回报阿康，由 M3 执行 `pack --strict-final --fidelity YuanMouPPT/FIDELITY.md`（或既有 `.pptx` 改稿由阿康执行 `pack --mounted ... --strict-final`）封包交付。
    - `ok: false`：按上游责任岗拆清返工工单交回阿康，定点返工后重跑 `pack --prepare-audit` 再审。
+   - **既有 `.pptx` 改稿（`pack --mounted --prepare-audit`）专项核验**：除通用四支柱外，严查重做页与未改页风格是否割裂、新换字体是否出现空白/豆腐块、以及删插页后页码是否撞号或断层。
 
 ## 返工工单格式（`P0 >= 1` 或 `Score < 80` 时必填）
 `[pageId | P0/P1 | M0/M1/M2/M3/M4/engine] 问题现象 -> 具体修改位置/槽位/坐标/文案/资产动作`

@@ -22,5 +22,6 @@ export * from './src/backends/svg.mjs';
 export * from './src/backends/ooxml.mjs';
 export * from './src/surgery/engine.mjs';
 export * from './src/surgery/mount.mjs';
+export * from './src/surgery/mounted-ops.mjs';
 export * from './src/surgery/extract-layout.mjs';
 export * from './src/qa/gates.mjs';

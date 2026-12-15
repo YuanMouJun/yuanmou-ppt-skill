@@ -923,7 +923,7 @@ export function applyCompilerAutoFixPasses(nodes, {
 export async function materializeSlidePlaceholdersAndAutoContrast(resolvedSlide, { contract, mediaAssets }) {
   const bgColor = resolvedSlide.background?.kind === 'solid'
     ? resolvedSlide.background.color
-    : resolvedSlide.background?.stops?.[0]?.color || { r: 255, g: 255, b: 255, a: 1, hex6: '#FFFFFF' };
+    : resolvedSlide.background?.stops?.[0]?.color || resolvedSlide.background?.fallbackColor || { r: 255, g: 255, b: 255, a: 1, hex6: '#FFFFFF' };
   const bgLuma = (0.2126 * bgColor.r + 0.7152 * bgColor.g + 0.0722 * bgColor.b) / 255;
   const isDarkTheme = bgLuma < 0.45;
 

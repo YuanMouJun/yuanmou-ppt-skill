@@ -1339,7 +1339,7 @@ export async function compileSlideCapsule(resolvedSlide, opts = {}) {
   }
 
   const cSldChildren = [
-    el('p:bg', {}, [el('p:bgPr', {}, [fillEl(resolvedSlide.background), el('a:effectLst')])]),
+    ...(resolvedSlide.background?.kind === 'none' ? [] : [el('p:bg', {}, [el('p:bgPr', {}, [fillEl(resolvedSlide.background), el('a:effectLst')])])]),
     el('p:spTree', {}, spTreeChildren),
   ];
   const sldRoot = el('p:sld', { 'xmlns:a': NS.a, 'xmlns:r': NS.r, 'xmlns:p': NS.p }, [

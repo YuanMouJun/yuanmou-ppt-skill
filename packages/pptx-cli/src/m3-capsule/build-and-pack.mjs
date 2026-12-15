@@ -591,11 +591,12 @@ export async function runBuildSlide({
   const rawLayoutText = readFileSync(absLayoutPath, 'utf8');
   const layout = JSON.parse(rawLayoutText);
 
-  // ADR-017: Cryptographic Stage 3A -> Stage 3B layout immutability gate
+  // ADR-017 / ADR-055: Cryptographic Stage 3A -> Stage 3B layout immutability gate & truthful capsule stamping
   const effectiveLockPath = lockPath
     ? path.resolve(lockPath)
     : path.join(path.dirname(absLayoutPath), 'layout.lock.json');
-  if (!unlockLayout && (requireLock || (dataPath && existsSync(effectiveLockPath)))) {
+  let lockVerified = false;
+  if (!unlockLayout && (requireLock || existsSync(effectiveLockPath))) {
     if (!existsSync(effectiveLockPath)) {
       return {
         ok: false,
@@ -620,6 +621,7 @@ export async function runBuildSlide({
         error: 'LAYOUT_LOCK_TAMPERED: layout.json was mutated after Stage 3A lock! Keep layout.json read-only in Stage 3B and edit only data.json (or explicitly re-run lock-layout).',
       };
     }
+    lockVerified = Boolean(lockDoc?.layoutSha256 && actualSha === lockDoc.layoutSha256);
   }
   const enableAutoFix = !replica;
   let slideData = null;
@@ -696,6 +698,8 @@ export async function runBuildSlide({
     pageType,
     isAppendix: appendixFlag,
     selectedTemplateId,
+    lockVerified,
+    canvas: { widthPx: contract.canvas?.widthPx ?? 1280, heightPx: contract.canvas?.heightPx ?? 720 },
     layoutPath: path.resolve(layoutPath),
     section: capsule.section,
     layoutTarget: capsule.layoutTarget,

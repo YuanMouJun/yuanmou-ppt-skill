@@ -684,7 +684,7 @@ export async function runAll11HardGates({
 
     const slideBgColor = slide.background?.kind === 'solid'
       ? slide.background.color
-      : slide.background?.stops?.[0]?.color || { r: 255, g: 255, b: 255, a: 1, hex6: '#FFFFFF' };
+      : slide.background?.stops?.[0]?.color || slide.background?.fallbackColor || { r: 255, g: 255, b: 255, a: 1, hex6: '#FFFFFF' };
 
     const contentNodes = [];
     const unfilledTextBoxes = [];
@@ -902,7 +902,7 @@ export async function runV21HealthChecks({
 
     const slideBgColor = slide.background?.kind === 'solid'
       ? slide.background.color
-      : slide.background?.stops?.[0]?.color || { r: 255, g: 255, b: 255, a: 1, hex6: '#FFFFFF' };
+      : slide.background?.stops?.[0]?.color || slide.background?.fallbackColor || { r: 255, g: 255, b: 255, a: 1, hex6: '#FFFFFF' };
 
     const contentNodes = [];
     const slideAllTextParts = [];

@@ -100,4 +100,4 @@ node <SKILL_DIR>/scripts/provider_cli.mjs build-blueprint \
 ## 交接产物（职责止步于 `deck.json`，不越界执行 `plan-workers`）
 - **首轮套壳比选**：`YuanMouPPT/shells/主视觉三套对比.png`（英文 `Visual_Shells_Compare.png`）+ `YuanMouPPT/shells/shells.json`。
 - **正文挑版看板（不弹选择题）**：`YuanMouPPT/正文选版看板.html`（英文 `Layout_Selection_Board.html`）+ `YuanMouPPT/batch_candidates.json`。
-- **定版后交棒 M3**：落盘 `YuanMouPPT/deck_blueprint.json` + `YuanMouPPT/refs/*.png` + `YuanMouPPT/deck.json` 即收工交棒。
+- **定版后交棒 M3**：落盘 `deck_blueprint.json`、`refs/*.png` 与 `deck.json` 即收工（既有 `.pptx` 重做页读 `mounted/skin_deck.json` 锁色系明暗）。

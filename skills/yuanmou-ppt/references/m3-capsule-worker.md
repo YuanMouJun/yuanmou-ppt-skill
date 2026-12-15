@@ -71,12 +71,6 @@
      node <SKILL_DIR>/scripts/deck_cli.mjs pack --deck YuanMouPPT/deck.json --out output/<项目名>_提案方案.pptx --strict-final --sanitize --pdf output/<项目名>_成稿对照.pdf [--ref-dir YuanMouPPT/refs] --fidelity YuanMouPPT/FIDELITY.md
      ```
 
-## 路线 B：既有 `.pptx` 冻结挂载精修 / 补页（未改页 100% 原样透传）
-```bash
-node <SKILL_DIR>/scripts/deck_cli.mjs mount --in client.pptx --work YuanMouPPT/mounted
-node <SKILL_DIR>/scripts/deck_cli.mjs checkout --work YuanMouPPT/mounted --page 3 --out YuanMouPPT/mounted/p03.json
-node <SKILL_DIR>/scripts/deck_cli.mjs apply --work YuanMouPPT/mounted --page p03 --patch YuanMouPPT/mounted/p03_patch.json --out output/updated.pptx --compare [--sanitize] [--drop-hidden]
-node <SKILL_DIR>/scripts/deck_cli.mjs insert --work YuanMouPPT/mounted --slide YuanMouPPT/new_slide.json --after p03 --out output/updated.pptx
-node <SKILL_DIR>/scripts/deck_cli.mjs move --work YuanMouPPT/mounted --page p05 --to 2 --out output/updated.pptx
-node <SKILL_DIR>/scripts/deck_cli.mjs remove --work YuanMouPPT/mounted --page p04 --out output/updated.pptx
-```
+## 既有 `.pptx` 重做页协作边界（ADR-055）
+- **保版式原位改字/换图、全套换字体、删移页及 `mount / checkout / apply / insert / remove / move`** 全部由阿康 Nelson 按 `references/mounted-edit.md` 执行，**Luna 严禁触碰「要保留原版式」的页，更严禁手写脚本批量替换旧页**。
+- 仅当某页明确需要**换版型重做/新增**时，Luna 按标准路线 A 读 `YuanMouPPT/mounted/skin_deck.json` 复刻 Leo 新选版式并签发 `layout.lock.json`（若 `mountedSkin.transparentOverMaster: true` 设 `background: "transparent"` 透出原母版；若 `hasSharedBackdrop: true` 复用 `skin_backdrop.*`），待 M4 填词后 `build-slide --require-lock` 交付 `lockVerified: true` 的 `capsule.json` 交由 Nelson 串行 `insert --capsule --replace <pageId>`。

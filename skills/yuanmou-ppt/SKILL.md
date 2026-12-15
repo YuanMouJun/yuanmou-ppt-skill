@@ -1,6 +1,6 @@
 ---
 name: yuanmou-ppt
-version: 1.0.6
+version: 1.0.7
 description: All-in-One Editable PPTX Compiler, 1:1 Screenshot/PDF Layout Replica & 4A Agency 6-Role Deck Engine (v1.0.0) — Mother Agent (AE) + 6 Physically-Isolated Roles (M0 Intern / M1 Strategy Director / M2 Art Director / M3 Visual Designer 3A Skeleton Lock / M4 Copy Director 3B Clean-Context Copy Polish / M5 QA Director) with Cryptographic Layout Lock & Full Typography Gene Inheritance, Pure-Text >=3 Reference-Deck Borrowing, Dual-Layer True Lazy Loading, Full-Library CJK Bigram FTS5 + Within-Scenario 4-Factor RecSys, Pure-JS Vector PDF Extractor, 6 Commercial Vector Macros, Client VI Master Grafting & Unified deck.json. Pure Node.js >=22.5 ESM, 0 npm deps, 0 Python.
 ---
 
@@ -16,7 +16,7 @@ description: All-in-One Editable PPTX Compiler, 1:1 Screenshot/PDF Layout Replic
 - **延迟环境检查**：启动阶段不空跑 `check-env`；推迟到 Luna (M3) 首次编译渲染前按需检测。
 
 ## 2. 阿康 Nelson（AE 总控）职责边界与六子 Agent 派发规范
-- **Nelson 职责**：拆 Brief 落盘 `YuanMouPPT/brief.md`，把控双确认节点与交接；**纯改文案免惊动 M3**（已锁 `layout.lock.json` 且仅改 `data.json` 时，待 Nora 过 `validate-copy` 后由 Nelson 直跑 `build-slide --from-worker-plan YuanMouPPT/worker_plan.json --require-lock` 与 `pack`）。**严禁**预读全部 `references/*.md`、写 Python/临时脚本、手改 `pages.json`（改大纲必交回 Hannah 重跑 `validate-plan` + `audit-gaps`）、向 Luna 3A 传 `deck_blueprint.json`/`pages.json`、或降档子 Agent 模型（保持与主会话同等模型能力）。
+- **Nelson 职责**：拆 Brief 落盘 `YuanMouPPT/brief.md`，把控双确认节点与交接；**机械活免惊动 M3**（纯改文案待 Nora 过 `validate-copy` 后由 Nelson 直跑 `build-slide --from-worker-plan YuanMouPPT/worker_plan.json --require-lock` 与 `pack`；既有 `.pptx` 保版式原位改字/换图、全局换字体、跨页改词、删移页及单口串行写入均由 Nelson 按 `references/mounted-edit.md` 执行）。**严禁**预读全部手册、写 Python/临时脚本、手改 `pages.json`、向 Luna 3A 传文案蓝图、或降档子 Agent 模型。
 - **多宿主派发**：多 Agent 宿主直接复用默认通用子 Agent 按岗位花名派发（传岗位花名 + 唯一手册 + 上游路径 + 交付路径）；单 Agent 宿主按同契约切换角色，每次只懒加载 1 本手册。
 - **汇报、本地化命名与双确认铁律（ADR-024 / 028 / 030 / 043 / 050）**：
   - 自然提案口吻，**严禁**角色名前加 emoji/中括号、发「正在等待…」废话回合、或对客透出内部工程代号（如 `停顿点`、`第一拍`、`Stage 3A/3B`、`锁骨`、`M0–M5`、`硬门禁`、`盲审`、`IR`、`layout.lock`）。
@@ -45,7 +45,7 @@ description: All-in-One Editable PPTX Compiler, 1:1 Screenshot/PDF Layout Replic
 2. **只做某几页（1–5 页局部或既有 `.pptx` 补页）** -> 轻量快车道：已给清文字跳过 M1 直进 `M2` -> `M3(3A)` -> `M4(3B)` -> `M3` 编译 -> `M5`；补页用 `M3` `mount / insert / apply`。
 3. **用户丢来好模板截图 + 新内容** -> 跳过 M0/M1/M2：1 句确认「沿用截图配色还是换品牌 VI 色」-> `M3`（3A `inspect-ref` + `lock-layout`）-> `M4`（3B 纯文本填槽洗净旧字）-> `M3` `build-slide --replica --require-lock` -> `M5` 对比盲审。
 4. **`.pdf` 文件** -> 作内容素材（走场景 1）或作 1:1 复刻标杆（矢量 PDF 直进 `M3` `pdf-extract-layout`，严禁 LibreOffice 中转；扫描 PDF 按场景 3）。
-5. **既有 `.pptx` 文件** -> ① 素颜重排（M0 提图拆大纲 -> 场景 1/2）；② 借用客户 VI 母版（写 `deck.json` `masterTemplate`）；③ 原位精修/响应批注/增删移页/翻译（直进 `M3` `mount`）。
+5. **既有 `.pptx` 文件** -> ① 素颜整案重排（M0 -> 场景 1/2）；② 借客户母版（`deck.json` `masterTemplate`）；③ 局部/混合改稿（**懒加载 `references/mounted-edit.md`**）：Nelson 先验 SHA-256 判真分篮，**禁 Luna 碰保版式页**；保版式原位 `apply`、全局换字体/改词/删移页归 Nelson 单口串行提交；重做页读 `skin_deck.json` 走 **Leo 选版（`>=3` 页先给客户选）-> Luna 3A 锁骨 -> Nora 3B -> `insert --capsule --replace`**；改 `>=3` 页或含重做走 `pack --mounted` + 冷启动 Max 盲审。
 
 ## 4. 不可违背全局底线
 - **两段物理锁骨与权责边界**：3A 只做 1:1 视觉外框与空白槽位锁死 `layout.lock.json`（优先 `extract-pptx-layout` 源件提取）；3B `data.json` 物理禁改外框几何/底色/边框/字体族，放开框内文本排版控制（缺省自动继承模板基线），靠 `repeat` / `table.rows` 弹性增删平行模块。

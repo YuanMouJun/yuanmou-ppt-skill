@@ -6,8 +6,12 @@
  * Windows, and Linux without bundling copyrighted font files.
  */
 
-import { existsSync, readFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { FontRegistry } from '../../../pptx-core/index.mjs';
+import { resolveLibreOfficeEnv } from '../render/pipeline.mjs';
 
 /** @type {Array<{ paths: string[], aliases: string[] }>} */
 const SYSTEM_FONT_CANDIDATES = [
@@ -118,4 +122,121 @@ export function loadSystemFontRegistry(contract) {
 
 export function getLoadedSystemFontPaths() {
   return [...cachedLoadedPaths];
+}
+
+const MOBILE_ASSET_TTC_RE = /\/AssetsV2\/com_apple_MobileAsset_Font[^/]*\/.*\.ttc$/i;
+const SAFE_CJK_CANDIDATES = ['PingFang SC', 'Hiragino Sans GB', 'Heiti SC', 'Songti SC', 'Yuppy SC', 'Wawati SC', 'Microsoft YaHei', 'Noto Sans CJK SC', 'Source Han Sans SC'];
+
+function queryFcListByFamily(familyName, env) {
+  try {
+    const escaped = String(familyName).replace(/([:\\-])/g, '\\$1');
+    const out = execFileSync('fc-list', [`:family=${escaped}`, 'file', 'fontformat'], {
+      env,
+      encoding: 'utf8',
+      timeout: 5000,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    const hits = [];
+    for (const rawLine of out.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (!line) continue;
+      const sep = line.indexOf(':');
+      const file = (sep >= 0 ? line.slice(0, sep) : line).trim();
+      const format = sep >= 0 ? line.slice(sep + 1).trim() : '';
+      if (!file || !existsSync(file)) continue;
+      try {
+        if (statSync(file).size > 4096) hits.push({ file, format });
+      } catch { /* ignore unreadable */ }
+    }
+    return { available: true, hits };
+  } catch {
+    return { available: false, hits: [] };
+  }
+}
+
+function scanPlatformFontDirsForFamily(familyName) {
+  const norm = String(familyName || '').toLowerCase().replace(/[\s_-]+/g, '');
+  if (!norm) return [];
+  const dirs = process.platform === 'win32'
+    ? ['C:\\Windows\\Fonts', path.join(process.env.LOCALAPPDATA || '', 'Microsoft', 'Windows', 'Fonts')]
+    : [
+        '/System/Library/Fonts',
+        '/System/Library/Fonts/Supplemental',
+        '/Library/Fonts',
+        path.join(os.homedir(), 'Library', 'Fonts'),
+        '/usr/share/fonts',
+        '/usr/local/share/fonts',
+      ];
+  const hits = [];
+  for (const dir of dirs) {
+    if (!dir || !existsSync(dir)) continue;
+    try {
+      for (const name of readdirSync(dir)) {
+        if (!/\.(?:ttf|otf|ttc)$/i.test(name)) continue;
+        const baseNorm = name.replace(/\.[^.]+$/, '').toLowerCase().replace(/[\s_-]+/g, '');
+        if (baseNorm.includes(norm) || norm.includes(baseNorm)) {
+          const full = path.join(dir, name);
+          if (statSync(full).size > 4096) hits.push({ file: full, format: path.extname(name).slice(1) });
+        }
+      }
+    } catch { /* ignore */ }
+  }
+  return hits;
+}
+
+export function listSafeHostCjkFonts(env = resolveLibreOfficeEnv()) {
+  const safe = [];
+  for (const cand of SAFE_CJK_CANDIDATES) {
+    const res = queryFcListByFamily(cand, env);
+    const hits = res.available ? res.hits : scanPlatformFontDirsForFamily(cand);
+    if (hits.length === 0) continue;
+    const allMobileTtc = hits.every((h) => MOBILE_ASSET_TTC_RE.test(h.file) && !/pingfang/i.test(path.basename(h.file)));
+    if (!allMobileTtc) safe.push(cand);
+  }
+  return safe;
+}
+
+/**
+ * ADR-055: Real cross-platform font renderability check for LibreOffice & PowerPoint.
+ * Uses `fc-list ":family=<name>"` under `resolveLibreOfficeEnv()` (never bare `fc-match`,
+ * which silently falls back to Verdana.ttf with exit 0), and blocks macOS `MobileAsset .ttc`
+ * AAT fonts (e.g. `Yuanti SC`, `Kaiti SC`, `Baoli SC`) that render blank glyphs in LO PDF export.
+ */
+export function verifyHostFontRenderability(fontFamily, { allowRiskyFont = false, env = resolveLibreOfficeEnv(), _probeFn = null } = {}) {
+  const fam = String(fontFamily || '').trim();
+  if (!fam) {
+    return { ok: false, code: 'FONT_EMPTY', fontFamily: fam, error: 'Font family name cannot be empty.' };
+  }
+  const probed = typeof _probeFn === 'function' ? _probeFn(fam, env) : queryFcListByFamily(fam, env);
+  const hits = probed.available ? probed.hits : scanPlatformFontDirsForFamily(fam);
+  if (!hits || hits.length === 0) {
+    const recommendedSafeFonts = typeof _probeFn === 'function' ? SAFE_CJK_CANDIDATES.slice(0, 5) : listSafeHostCjkFonts(env);
+    return {
+      ok: false,
+      code: 'FONT_NOT_INSTALLED',
+      fontFamily: fam,
+      resolvedFiles: [],
+      recommendedSafeFonts,
+      error: `Font "${fam}" is not installed on this host (verified via exact family lookup). Use an installed font such as: ${recommendedSafeFonts.join(', ') || 'PingFang SC, Microsoft YaHei'}.`,
+    };
+  }
+  const resolvedFiles = hits.map((h) => h.file);
+  const isNonPingFangMobileTtc = hits.every(
+    (h) => MOBILE_ASSET_TTC_RE.test(h.file) && !/pingfang/i.test(path.basename(h.file)),
+  );
+  if (isNonPingFangMobileTtc) {
+    const recommendedSafeFonts = typeof _probeFn === 'function' ? SAFE_CJK_CANDIDATES.slice(0, 5) : listSafeHostCjkFonts(env);
+    if (!allowRiskyFont) {
+      return {
+        ok: false,
+        code: 'MOBILE_ASSET_TTC_HAZARD',
+        fontFamily: fam,
+        resolvedFiles,
+        recommendedSafeFonts,
+        error: `Font "${fam}" resolves only to macOS MobileAsset .ttc (${resolvedFiles[0]}), which causes blank glyphs in LibreOffice PDF subsetting and is absent on Windows. Choose a verified safe font (${recommendedSafeFonts.join(', ')}) or pass --allow-risky-font.`,
+      };
+    }
+    return { ok: true, warning: 'MOBILE_ASSET_TTC_HAZARD', fontFamily: fam, resolvedFiles };
+  }
+  return { ok: true, fontFamily: fam, resolvedFiles };
 }
