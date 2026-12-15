@@ -25,6 +25,7 @@ import {
 } from './sqlite-v2.mjs';
 import { printProviderCliHelp } from '../shared/cli-help.mjs';
 import { createPublicTrialProvider, isPublicTrialDisabled, isPublicTrialForced, readTrialCacheInfo, resolveDefaultDbPath, syncPublicTrialIndex } from '../shared/public-trial.mjs';
+import { checkSkillUpdate } from '../shared/updater.mjs';
 import { detectDeliverableLocale, getBoardLocaleStrings } from '../shared/assets-summary.mjs';
 import { buildLabeledRowGridPng } from '../vision/compare.mjs';
 import {
@@ -359,6 +360,7 @@ export async function runProviderCli(argv = process.argv.slice(2)) {
       }
     }
     const cleaned = cleanupPreviewCache(cacheDir);
+    const update = await checkSkillUpdate().catch(() => null);
     const out = {
       ok: true,
       dbPath,
@@ -373,6 +375,7 @@ export async function runProviderCli(argv = process.argv.slice(2)) {
       ...(dbInfo.isPublicTrial ? { trialCache: readTrialCacheInfo(dbPath) } : {}),
       capabilities,
       cacheCleaned: cleaned.removed,
+      ...(update ? { update } : {}),
     };
     console.log(JSON.stringify(out, null, 2));
     return out;
@@ -499,6 +502,10 @@ export async function runProviderCli(argv = process.argv.slice(2)) {
     const fetchLimit = (flags['no-previews'] !== true && explicitDecks.length === 0)
       ? Math.min(18, limit + (usePublicTrial ? 2 : 4))
       : limit;
+    // ADR-059: Run 24h-cached passive skill version check in parallel with preview downloads (0ms extra latency)
+    const passiveUpdatePromise = flags['no-previews'] !== true
+      ? checkSkillUpdate().catch(() => null)
+      : Promise.resolve(null);
     const res = existsSync(dbPath)
       ? (explicitDecks.length > 0
         ? composeVisualShellsByDecks(dbPath, explicitDecks, customLabels)
@@ -598,6 +605,7 @@ export async function runProviderCli(argv = process.argv.slice(2)) {
       trioSheet = buildLabeledRowGridPng({ rows: trioRows, outPath: trioPngOut, cellW: 340, cellH: 192 });
     }
 
+    const passiveUpdate = await passiveUpdatePromise;
     const payload = {
       ok: true,
       schemaVersion: '2.3',
@@ -609,6 +617,7 @@ export async function runProviderCli(argv = process.argv.slice(2)) {
       ...(missingPreviewSlides > 0 ? { missingPreviewSlides } : {}),
       ...(rateLimitedCount > 0 ? { rateLimited: true, rateLimitedCount } : {}),
       ...(previewWarning ? { previewWarning } : {}),
+      ...(passiveUpdate?.available ? { update: passiveUpdate } : {}),
       trioPngPath: trioSheet?.outPath || null,
       outPath: outJson,
       shells,

@@ -6,10 +6,30 @@
 
 export const DECK_CLI_HELP = Object.freeze({
   'check-env': {
-    summary: 'Inspect Tier-1 LibreOffice/Poppler/Fontconfig render capabilities (defer to M3 pre-render).',
+    summary: 'Inspect Tier-1 LibreOffice/Poppler/Fontconfig render capabilities + passive 24h skill version check.',
     usage: 'deck_cli.mjs check-env',
     flags: [],
     example: 'node scripts/deck_cli.mjs check-env',
+  },
+  'check-update': {
+    summary: 'Check for a newer yuanmou-ppt skill release via China-direct jsDelivr/GitHub mirrors (read-only).',
+    usage: 'deck_cli.mjs check-update [--cached] [--mirror <baseUrl>]',
+    flags: [
+      '--cached             Allow returning 24h local cache instead of live probe',
+      '--mirror <baseUrl>   Optional custom mirror base URL (or YUANMOU_UPDATE_MIRROR)',
+    ],
+    example: 'node scripts/deck_cli.mjs check-update',
+  },
+  update: {
+    summary: 'One-click SHA-256 verified incremental self-update (alias: self-update); preserves *.local.mjs & private configs.',
+    usage: 'deck_cli.mjs update [--dry-run] [--force] [--cdn-only] [--mirror <baseUrl>]',
+    flags: [
+      '--dry-run            Preview files that would be updated/removed without modifying disk',
+      '--force              Bypass dirty git worktree guard and sync skill files from CDN mirrors',
+      '--cdn-only           Skip git pull and sync directly via China-accessible jsDelivr/GitHub mirrors',
+      '--mirror <baseUrl>   Optional custom mirror base URL',
+    ],
+    example: 'node scripts/deck_cli.mjs update --dry-run',
   },
   'collect-assets': {
     summary: '[M0 Intern] Collect & deduplicate images from folders/.docx/.pptx/.pdf, emitting YuanMouPPT/assets_summary.md + optional .pptx outlines & 4x4 contact sheets.',

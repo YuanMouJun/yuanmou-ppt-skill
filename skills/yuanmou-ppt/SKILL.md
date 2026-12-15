@@ -1,6 +1,6 @@
 ---
 name: yuanmou-ppt
-version: 1.0.9
+version: 1.0.10
 description: All-in-One Editable PPTX Compiler, 1:1 Screenshot/PDF Layout Replica & 4A Agency 6-Role Deck Engine (v1.0.0) — Mother Agent (AE) + 6 Physically-Isolated Roles (M0 Intern / M1 Strategy Director / M2 Art Director / M3 Visual Designer 3A Skeleton Lock / M4 Copy Director 3B Clean-Context Copy Polish / M5 QA Director) with Cryptographic Layout Lock & Full Typography Gene Inheritance, Pure-Text >=3 Reference-Deck Borrowing, Dual-Layer True Lazy Loading, Full-Library CJK Bigram FTS5 + Within-Scenario 4-Factor RecSys, Pure-JS Vector PDF Extractor, 6 Commercial Vector Macros, Client VI Master Grafting & Unified deck.json. Pure Node.js >=22.5 ESM, 0 npm deps, 0 Python.
 ---
 
@@ -13,7 +13,7 @@ description: All-in-One Editable PPTX Compiler, 1:1 Screenshot/PDF Layout Replic
 - 工具入口：`node <SKILL_DIR>/scripts/deck_cli.mjs <cmd>` 与 `node <SKILL_DIR>/scripts/provider_cli.mjs <cmd>`。
 - 任意子命令均支持零副作用 `--help`，记不清参数优先跑 `<cmd> --help`，**严禁**翻阅 `packages/` 源码查语法。
 - **版式库通道**：未挂载 `custom-providers.local.mjs` 时默认零登录直连公共体验库（`ppt-trial.resourcehub.dpdns.org`，自动缓存至 `~/.cache/yuanmou-ppt/trial/`，设 `YUANMOU_OFFLINE=1` 纯离线）；若沙箱中本地私有通道不可用，直接传 **`--public-trial` 或 `YUANMOU_PUBLIC_TRIAL=1`** 无损切至公共体验库（**严禁重命名、删除或篡改插件目录内任何文件**）；若存在 `<SKILL_DIR>/references/custom-providers-local.txt` 可按说明挂载私有通道。
-- **延迟环境检查**：启动阶段不空跑 `check-env`；推迟到 Luna (M3) 首次编译渲染前按需检测。
+- **延迟环境检查与无感版本提醒**：启动阶段不空跑 `check-env`（推迟到 Luna 首次编译渲染前按需检测）；`check-env`、`provider_cli.mjs status` 与联网 `search-shells` 内置 24h 缓存、1.5s 超时的国内直连版本检查（离线或设 `YUANMOU_OFFLINE=1` / `YUANMOU_NO_UPDATE_CHECK=1` 自动静音）。若返回 `update.available === true`，**绝不中断当前方案制作**，仅在最终交付末尾顺带提醒一句发现新版本 `vX.Y.Z` 及亮点，待用户确认后再执行 `node <SKILL_DIR>/scripts/deck_cli.mjs update`（SHA-256 校验增量自更新，无损保留私有配置）。
 
 ## 2. 阿康 Nelson（AE 总控）职责边界与六子 Agent 派发规范
 - **Nelson 职责**：拆 Brief 落盘 `YuanMouPPT/brief.md`，把控双确认节点与交接；**机械活免惊动 M3**（纯改文案待 Nora 过 `validate-copy` 后由 Nelson 直跑 `build-slide --from-worker-plan YuanMouPPT/worker_plan.json --require-lock` 与 `pack`；既有 `.pptx` 保版式原位改字/换图、全局换字体、跨页改词、删移页及单口串行写入均由 Nelson 按 `references/mounted-edit.md` 执行）。**严禁**预读全部手册、写 Python/临时脚本、手改 `pages.json`、向 Luna 3A 传文案蓝图、或降档子 Agent 模型。

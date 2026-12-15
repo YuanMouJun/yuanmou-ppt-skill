@@ -51,6 +51,10 @@ function buildWorkbuddySkillMd(rawSkillMd, version) {
     .replace(
       /- \*\*版式库通道\*\*：[^\n]+/,
       "- **版式库通道**：默认免登录只读连接免费公共商业版式体验库（`https://ppt-trial.resourcehub.dpdns.org`，13,400+ 精选版式索引与缩略图，零源文件、零上传任何用户文件，自动缓存至 `~/.cache/yuanmou-ppt/trial/`；断网或设 `YUANMOU_OFFLINE=1` 自动无损纯离线运行）。"
+    )
+    .replace(
+      /- \*\*延迟环境检查与无感版本提醒\*\*：[^\n]+/,
+      "- **延迟环境检查**：启动阶段不空跑 `check-env`；推迟到 Luna 首次编译渲染前按需检测（本市场托管包由平台统一管理版本）。"
     );
 
   return `${buildWorkbuddyFrontmatter(version)}\n\n${body.trimStart()}`;
@@ -139,6 +143,25 @@ async function main() {
       const raw = await fs.readFile(item.abs, "utf8");
       const rewritten = rewriteEsmImports(raw, item.abs, absToFlat);
       await fs.writeFile(path.join(scriptsDir, item.flatName), rewritten, "utf8");
+    }
+
+    // 3b) Replace flattened `updater.mjs` with a pure offline WorkBuddy Marketplace stub
+    // so platform-hosted bundles contain ZERO external CDN/GitHub self-update URLs.
+    const updaterFlat = absToFlat.get(path.resolve(REPO_ROOT, "packages", "pptx-cli", "src", "shared", "updater.mjs"));
+    if (updaterFlat) {
+      await fs.writeFile(
+        path.join(scriptsDir, updaterFlat),
+        `// Pure offline WorkBuddy Marketplace version stub (ADR-059)\n` +
+          `export const GITHUB_REPO = "";\n` +
+          `export function resolveDefaultSkillDir() { return ""; }\n` +
+          `export function resolveInstalledSkillVersion() { return ${JSON.stringify(version)}; }\n` +
+          `export function compareSemver() { return 0; }\n` +
+          `export async function checkSkillUpdate() { return null; }\n` +
+          `export async function selfUpdateSkill() {\n` +
+          `  return { ok: false, updated: false, reason: "marketplace_managed", message: "当前为开放平台市场托管版本，请直接在客户端技能市场中检查并升级版本。" };\n` +
+          `}\n`,
+        "utf8"
+      );
     }
 
     // 4) Emit clean flat entrypoints `scripts/deck_cli.mjs` and `scripts/provider_cli.mjs`

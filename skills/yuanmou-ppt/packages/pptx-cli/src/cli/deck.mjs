@@ -44,7 +44,20 @@ export async function runCli(argv = process.argv.slice(2)) {
     return res;
   };
   const defaultDeckFile = (legacy) => (existsSync('YuanMouPPT/deck.json') ? 'YuanMouPPT/deck.json' : (existsSync('work/deck.json') ? 'work/deck.json' : `YuanMouPPT/${legacy}`));
-  if (cmd === 'check-env') return emit((await import('../render/pipeline.mjs')).checkEnvironment());
+  if (cmd === 'check-env') {
+    const envRes = (await import('../render/pipeline.mjs')).checkEnvironment();
+    const update = await (await import('../shared/updater.mjs')).checkSkillUpdate().catch(() => null);
+    return emit({ ...envRes, ...(update ? { update } : {}) });
+  }
+  if (cmd === 'check-update' || cmd === 'version-check') {
+    const { checkSkillUpdate } = await import('../shared/updater.mjs');
+    const res = await checkSkillUpdate({ force: flags.cached !== true, skillDir: flags['skill-dir'] ? String(flags['skill-dir']) : undefined, baseUrlOverride: flags.mirror ? String(flags.mirror) : undefined });
+    return emit(res || { ok: true, skipped: true, reason: 'offline_or_marketplace' });
+  }
+  if (cmd === 'update' || cmd === 'self-update') {
+    const { selfUpdateSkill } = await import('../shared/updater.mjs');
+    return emit(await selfUpdateSkill({ skillDir: flags['skill-dir'] ? String(flags['skill-dir']) : undefined, dryRun: Boolean(flags['dry-run']), force: Boolean(flags.force), cdnOnly: Boolean(flags['cdn-only']), baseUrlOverride: flags.mirror ? String(flags.mirror) : undefined }), true);
+  }
   if (cmd === 'collect-assets' || cmd === 'screen-assets') {
     const m0 = await import('../m0-intake/index.mjs');
     if (cmd === 'screen-assets') return emit(m0.runScreenAssets({ manifestPath: String(flags.manifest || flags.in || 'YuanMouPPT/asset_manifest.json'), drop: flags.drop || '', keep: flags.keep || '', demo: flags.demo || '', reason: flags.reason ? String(flags.reason) : null, note: flags.note ? String(flags.note) : null, notesJsonPath: flags['notes-json'] ? String(flags['notes-json']) : null, notes: flags.notes ? String(flags.notes) : null, summaryOutPath: flags['summary-out'] ? String(flags['summary-out']) : null }));

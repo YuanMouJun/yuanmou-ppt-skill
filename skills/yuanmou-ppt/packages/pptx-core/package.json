@@ -1,6 +1,6 @@
 {
   "name": "@yuanmou/pptx-core",
-  "version": "1.0.9",
+  "version": "1.0.10",
   "description": "100% browser-isomorphic pure ESM OOXML/PPTX compiler kernel (Deck IR -> Resolved SceneGraph -> .pptx / SVG) with zero dependencies.",
   "type": "module",
   "license": "Apache-2.0",

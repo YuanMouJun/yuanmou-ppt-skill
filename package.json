@@ -1,7 +1,7 @@
 {
   "name": "@yuanmou/pptx-kit",
-  "version": "1.0.9",
-  "latestHighlights": "Fail-Closed pack & anti-cheat gates, --clean-pdf 16:9 export, PDF smask filter & shell recall | 整案 pack 默认 Fail-Closed（含 --draft 白名单与 copy_validation.json）、修复 mounted 指纹校验、三道零启发式反作弊硬门禁（禁克隆卡片/丢图/贴 refs 蓝图）、--public-trial / YUANMOU_PUBLIC_TRIAL=1 无损切公库与 checkHealth 探针、--clean-pdf 纯净 16:9 矢量 PDF 导出、M0 PDF smask 去噪与公库套壳召回校准，并合入 ADR-057（门禁瘦身、M2 幽灵枚举重推、--keep 保留候选、补零页码闭环与三层素材契约）",
+  "version": "1.0.10",
+  "latestHighlights": "Restore China-direct 24h auto update check & SHA-256 verified incremental self-update | 恢复国内直连 24h 无感版本检查（check-env / status / search-shells）与 SHA-256 验签增量自更新（deck_cli.mjs check-update / update），严格保护 *.local.mjs 私有配置，WorkBuddy 开放平台包自动离线桩托管",
   "description": "Agency-grade Editable PPTX Compiler, 1:1 Screenshot/PDF Layout Replica & Cross-Lingual ZH↔EN Deck Engine — 100% browser-isomorphic core, zero npm deps, zero Python",
   "keywords": [
     "ppt-generator",

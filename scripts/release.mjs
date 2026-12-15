@@ -360,7 +360,17 @@ async function main() {
 
   const targetVersion = pkg.version;
 
-  // 1) Sync dual packages into `skills/yuanmou-ppt/packages/` & regenerate `skill-manifest.json`
+  // 1) Sync sub-package versions first, mirror dual packages into `skills/yuanmou-ppt/packages/`, then seal `skill-manifest.json`
+  for (const subPkg of ["pptx-core", "pptx-cli"]) {
+    const subPkgPath = path.join(REPO_ROOT, "packages", subPkg, "package.json");
+    if (existsSync(subPkgPath)) {
+      const subPkgJson = JSON.parse(await fs.readFile(subPkgPath, "utf8"));
+      if (subPkgJson.version !== targetVersion) {
+        subPkgJson.version = targetVersion;
+        await fs.writeFile(subPkgPath, `${JSON.stringify(subPkgJson, null, 2)}\n`, "utf8");
+      }
+    }
+  }
   await syncSkillPackages();
   await generateSkillManifest({ purgeCdn: false });
 
