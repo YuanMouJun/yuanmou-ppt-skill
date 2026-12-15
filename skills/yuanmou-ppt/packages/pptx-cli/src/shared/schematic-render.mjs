@@ -10,6 +10,8 @@ import {
   linkCapsulesWithMasterTemplate,
   renderSlideToSvg,
   parseXml,
+  serializeXml,
+  el,
   findAll,
   getTextContent,
   sha256Hex,
@@ -287,8 +289,48 @@ function tryRasterizeSvgWithHeadlessChrome(svgPath, outPngPath, widthPx = 1280, 
   }
 }
 
+/**
+ * Materialize dynamic `<a:fld type="slidenum">` fields into static `<a:r>` runs using pure XML AST
+ * ONLY inside ephemeral single-slide micro-PPTX previews (ADR-053).
+ * LibreOffice headless ignores `<p:presentation firstSlideNum="N">` and evaluates `<a:fld type="slidenum">`
+ * as `"1"` on 1-slide decks; the persisted `capsule.slideXml` and final packed `.pptx` stay untouched.
+ */
+export function materializeSlidenumForSinglePreview(slideXml, slideNum) {
+  if (!slideXml || typeof slideXml !== 'string' || !slideXml.includes('slidenum')) return slideXml;
+  const num = Number(slideNum) > 0 ? Math.trunc(Number(slideNum)) : 1;
+  let doc;
+  try {
+    doc = parseXml(slideXml);
+  } catch {
+    return slideXml;
+  }
+  if (!doc?.root) return slideXml;
+  let changed = false;
+  const visit = (node) => {
+    if (!node || !Array.isArray(node.children)) return;
+    for (let i = 0; i < node.children.length; i++) {
+      const child = node.children[i];
+      if (child?.type !== 'element') continue;
+      if (child.name === 'a:fld' && String(child.attrs?.type || '').toLowerCase() === 'slidenum') {
+        const origText = getTextContent(child).trim();
+        const label = (/^0\d+$/.test(origText) && num < 10 ** (origText.length - 1))
+          ? String(num).padStart(origText.length, '0')
+          : String(num);
+        const rPr = child.children.find((c) => c?.type === 'element' && c.name === 'a:rPr') || null;
+        node.children[i] = el('a:r', {}, [...(rPr ? [rPr] : []), el('a:t', {}, [label])]);
+        changed = true;
+      } else {
+        visit(child);
+      }
+    }
+  };
+  visit(doc.root);
+  return changed ? serializeXml(doc) : slideXml;
+}
+
 export async function renderSingleCapsuleMicroPptx(capsule, {
   slideWorkDir,
+  slideIndex = null,
   palette = {},
   theme = {},
   fonts = null,
@@ -309,11 +351,14 @@ export async function renderSingleCapsuleMicroPptx(capsule, {
   const hashPath = path.join(absDir, 'rendered.sha256');
   const svgPath = path.join(absDir, 'slide.svg');
 
+  const effectiveSlideNum = Number(slideIndex) > 0
+    ? Math.trunc(Number(slideIndex))
+    : (Number(capsule?.resolvedSlideMeta?.slideIndex) > 0 ? Math.trunc(Number(capsule.resolvedSlideMeta.slideIndex)) : 1);
   const mediaSig = (capsule.media || []).map((m) => m.hash || '').join(',');
   const chartsSig = (capsule.charts || []).map((c) => sha256Hex(c.chartXml || '')).join(',');
   const masterSig = masterPptxBytes ? sha256Hex(masterPptxBytes).slice(0, 12) : '';
   const capsuleHash = sha256Hex(
-    `${capsule.slideXml || ''}|${capsule.relsXml || ''}|${mediaSig}|${chartsSig}|${brandLabel || ''}|${masterSig}|${JSON.stringify(palette || {})}|${JSON.stringify(theme || {})}|${JSON.stringify(fonts || {})}`,
+    `${capsule.slideXml || ''}|${capsule.relsXml || ''}|${mediaSig}|${chartsSig}|${brandLabel || ''}|${masterSig}|${effectiveSlideNum}|${JSON.stringify(palette || {})}|${JSON.stringify(theme || {})}|${JSON.stringify(fonts || {})}`,
   );
 
   if (!force && existsSync(renderedPngPath) && existsSync(hashPath)) {
@@ -329,16 +374,19 @@ export async function renderSingleCapsuleMicroPptx(capsule, {
     }
   }
 
+  const previewSlideXml = materializeSlidenumForSinglePreview(capsule.slideXml, effectiveSlideNum);
+  const previewCapsule = previewSlideXml === capsule.slideXml ? capsule : { ...capsule, slideXml: previewSlideXml };
+
   let microPptxBytes;
   if (masterPptxBytes) {
-    const linked = await linkCapsulesWithMasterTemplate([capsule], masterPptxBytes, {
+    const linked = await linkCapsulesWithMasterTemplate([previewCapsule], masterPptxBytes, {
       masterTemplate: masterTemplate || {},
       brandLabel,
       appendixNumbering: false,
     });
     microPptxBytes = linked.pptxBytes;
   } else {
-    microPptxBytes = await linkCapsulesToPptx([capsule], {
+    microPptxBytes = await linkCapsulesToPptx([previewCapsule], {
       palette,
       theme,
       fonts,
@@ -347,6 +395,8 @@ export async function renderSingleCapsuleMicroPptx(capsule, {
       heightPx,
       widthEmu,
       heightEmu,
+      firstSlideNum: effectiveSlideNum,
+      previewStaticSlideNum: effectiveSlideNum,
     });
   }
 

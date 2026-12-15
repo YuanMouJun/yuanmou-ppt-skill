@@ -28,7 +28,7 @@ import {
   pickRestrainedContrastColor,
 } from '../color/eval.mjs';
 import { FontRegistry, layoutParagraphs } from '../font/metrics.mjs';
-import { parseSvgPathToCommands, buildRoundedTrapezoidPath, rotatedBoundingBox } from '../geometry.mjs';
+import { parseSvgPathToCommands, buildRoundedTrapezoidPath, rotatedBoundingBox, normalizeShapePreset } from '../geometry.mjs';
 import { computeImagePlacementAndCrop } from '../media.mjs';
 import { getCommercialIconPath } from '../icons/catalog.mjs';
 import { FORBIDDEN_REPEAT_STYLE_KEYS, validateRepeatItemPayload } from '../ir/validator.mjs';
@@ -490,7 +490,9 @@ function instantiateRepeatItem(repeatNode, itemIndex, itemData, variantCycle, fo
  * @returns {{ wFactor: number, hFactor: number, yShiftRatio: number, shapeClass: string, isAngled: boolean }}
  */
 export function getInscribedShapeFactors(node) {
-  const preset = String(node.geometry || node.preset || 'rect').toLowerCase();
+  const preset = normalizeShapePreset(node.geometry || node.preset || node.shape, {
+    hasRadius: (node.radiusPx ?? node.borderRadius ?? 0) > 0,
+  }).toLowerCase();
   if (preset.includes('triangle')) {
     return { wFactor: 0.48, hFactor: 0.62, yShiftRatio: 0.14, shapeClass: 'triangle', isAngled: true };
   }
@@ -719,7 +721,7 @@ function normalizeSurfaceGrammar(rawSg) {
  * Convert Deck IR stroke spec into `ResolvedStroke`.
  */
 function resolveStroke(stroke, themeMap, recolorMap, useThemeScheme = false) {
-  if (!stroke || stroke.width === 0) return undefined;
+  if (!stroke || stroke === 'none' || stroke === false || stroke.width === 0) return undefined;
   const rawColor = remapColorString(stroke.color || '#CBD5E1', recolorMap);
   const schemeClr = useThemeScheme ? extractSchemeClr(rawColor) : undefined;
   const color = resolveColorToRGBA(rawColor, themeMap, stroke.alpha);
@@ -1543,8 +1545,9 @@ function solveNode(node, parentRect, ctx, outNodes, zCounter, deferredAnchors, d
         const dummyBox = makeResolvedBox(inner.x, inner.y, Math.max(8, chCrossW), Math.max(16, totalMain), 0);
         const chInscribed = isTb ? null : getInscribedShapeFactors({
           kind: 'shape',
-          preset: ch.geometry || ch.preset || (ch.radius || ch.borderRadius ? 'roundRect' : 'rect'),
+          preset: normalizeShapePreset(ch.geometry || ch.preset || ch.shape, { hasRadius: Boolean(ch.radius || ch.borderRadius) }),
           geometry: ch.geometry,
+          shape: ch.shape,
           radiusPx: ch.radius ?? ch.borderRadius ?? 0,
           borderRadius: ch.borderRadius,
           hasTrapezoid: Boolean(ch.trapezoid),
@@ -1623,12 +1626,14 @@ function solveNode(node, parentRect, ctx, outNodes, zCounter, deferredAnchors, d
     } else if (Array.isArray(node.customPath) && node.customPath.length > 0) {
       customPath = node.customPath;
     }
-    const preset = node.geometry || node.preset || (node.radius || node.borderRadius ? 'roundRect' : 'rect');
+    const rawShapeSpec = node.geometry || node.preset || node.shape;
+    const preset = normalizeShapePreset(rawShapeSpec, { hasRadius: Boolean(node.radius || node.borderRadius) });
     const radiusPx = node.radius ?? node.borderRadius ?? 0;
     const inscribed = getInscribedShapeFactors({
       kind: 'shape',
       preset,
       geometry: node.geometry,
+      shape: node.shape,
       radiusPx,
       borderRadius: node.borderRadius,
       adjustmentList: node.adjustmentList,
@@ -1637,10 +1642,10 @@ function solveNode(node, parentRect, ctx, outNodes, zCounter, deferredAnchors, d
     });
     const sg = (node.role === 'card' || node.surface === 'card') ? normalizeSurfaceGrammar(ctx.contract?.surfaceGrammar) : null;
     const fillSpec = node.fill;
-    const strokeSpec = node.stroke ?? sg?.stroke;
+    const strokeSpec = node.stroke !== undefined ? node.stroke : sg?.stroke;
     const shadowSpec = node.shadow !== undefined ? node.shadow : sg?.shadow;
     const effRadiusPx = radiusPx || sg?.radiusPx || 0;
-    const effPreset = (!node.geometry && !node.preset && effRadiusPx > 0) ? 'roundRect' : preset;
+    let effPreset = (!rawShapeSpec && effRadiusPx > 0) ? 'roundRect' : preset;
     const remappedFill = applyRecolorToFillSpec(fillSpec, ctx.recolorMap);
     const fillSchemeClr = ctx.useThemeScheme
       ? (typeof remappedFill === 'string'
@@ -1649,6 +1654,12 @@ function solveNode(node, parentRect, ctx, outNodes, zCounter, deferredAnchors, d
       : undefined;
     const resolvedFill = resolveFillSpec(remappedFill, ctx.themeMap);
     const fillWithScheme = resolvedFill && fillSchemeClr ? Object.freeze({ ...resolvedFill, schemeClr: fillSchemeClr }) : resolvedFill;
+    const resolvedStroke = resolveStroke(strokeSpec, ctx.themeMap, ctx.recolorMap, ctx.useThemeScheme);
+    // Filled hairline safety (ADR-053): `<a:prstGeom prst="line">` ignores `<a:solidFill>` in OOXML,
+    // so a filled rule `{ shape: "line", fill: "#...", stroke: "none" }` renders as a crisp `rect`.
+    if (effPreset === 'line' && !resolvedStroke && fillWithScheme && fillWithScheme.type !== 'none') {
+      effPreset = 'rect';
+    }
     const grp = ctx.activeGroup;
     const effShapeVAlign = (binding && typeof binding === 'object' && !Array.isArray(binding) ? (binding.vAlign ?? binding.valign) : undefined)
       ?? node.vAlign ?? node.valign ?? 'middle';
@@ -1672,7 +1683,7 @@ function solveNode(node, parentRect, ctx, outNodes, zCounter, deferredAnchors, d
       inscribed,
       customPath,
       fill: fillWithScheme,
-      stroke: resolveStroke(strokeSpec, ctx.themeMap, ctx.recolorMap, ctx.useThemeScheme),
+      stroke: resolvedStroke,
       text: resolveText(paras, box, node.padding, effShapeVAlign, ctx, inscribed, false),
     }));
     return;

@@ -467,8 +467,8 @@ export function autoFuseOverlayText(nodes, canvasArea = 1280 * 720, fontRegistry
 
   const shapeInscribedFactors = (shape) => {
     if (shape.inscribed && typeof shape.inscribed.wFactor === 'number') return shape.inscribed;
-    const g = String(shape.geometry || shape.preset || 'rect');
-    if (g === 'ellipse' || g === 'oval') return { wFactor: 0.78, hFactor: 0.78 };
+    const g = String(shape.geometry || shape.preset || shape.shape || 'rect');
+    if (g === 'ellipse' || g === 'oval' || g === 'circle') return { wFactor: 0.78, hFactor: 0.78 };
     if (g === 'diamond' || g === 'triangle' || g === 'hexagon' || g === 'chevron' || g === 'homePlate') {
       return { wFactor: 0.80, hFactor: 0.85 };
     }

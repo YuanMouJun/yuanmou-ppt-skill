@@ -71,6 +71,30 @@ const GEOMETRY_ALIASES = Object.freeze({
   pill: "roundRect",
 });
 
+const PRESET_BY_LOWER = new Map(
+  Array.from(PRESET_GEOMETRIES).map((name) => [name.toLowerCase(), name]),
+);
+
+/**
+ * Normalize a shape preset/geometry/shape token (e.g. `node.geometry || node.preset || node.shape`)
+ * to a canonical ECMA-376 `<a:prstGeom prst="...">` preset name (ADR-053).
+ *
+ * @param {string | null | undefined} raw
+ * @param {{ hasRadius?: boolean }} [opts]
+ * @returns {string}
+ */
+export function normalizeShapePreset(raw, { hasRadius = false } = {}) {
+  const trimmed = typeof raw === "string" ? raw.trim() : "";
+  if (!trimmed || trimmed.toLowerCase() === "custom") {
+    return hasRadius ? "roundRect" : "rect";
+  }
+  const lower = trimmed.toLowerCase();
+  const aliased = GEOMETRY_ALIASES[lower] || PRESET_BY_LOWER.get(lower);
+  const prst = aliased || (PRESET_GEOMETRIES.has(trimmed) ? trimmed : "rect");
+  if (prst === "rect" && hasRadius) return "roundRect";
+  return prst;
+}
+
 /**
  * Convert an SVG elliptical arc segment `(x1,y1) -> (x2,y2)` into 1..4 cubic Bezier segments
  * strictly following W3C SVG 1.1 Implementation Notes F.6.5 & F.6.6.

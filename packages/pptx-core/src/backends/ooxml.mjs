@@ -1068,15 +1068,29 @@ function buildContentSlideLayoutXml(deckMeta = {}) {
           el('a:lstStyle'),
           el('a:p', {}, [
             el('a:pPr', { algn: 'r' }),
-            el('a:fld', { id: '{B6F15528-F159-4107-2D24-88A38E4C1B2A}', type: 'slidenum' }, [
-              el('a:rPr', { lang: 'zh-CN', sz: '900', dirty: '0' }, [
-                el('a:solidFill', {}, [el('a:srgbClr', { val: footerColor })]),
-                el('a:latin', { typeface: latinFont }),
-                el('a:ea', { typeface: eaFont }),
-                el('a:cs', { typeface: latinFont }),
-              ]),
-              el('a:t', {}, ['‹#›']),
-            ]),
+            ...(Number(deckMeta.previewStaticSlideNum) > 0
+              ? [
+                  el('a:r', {}, [
+                    el('a:rPr', { lang: 'zh-CN', sz: '900', dirty: '0' }, [
+                      el('a:solidFill', {}, [el('a:srgbClr', { val: footerColor })]),
+                      el('a:latin', { typeface: latinFont }),
+                      el('a:ea', { typeface: eaFont }),
+                      el('a:cs', { typeface: latinFont }),
+                    ]),
+                    el('a:t', {}, [String(Math.trunc(Number(deckMeta.previewStaticSlideNum)))]),
+                  ]),
+                ]
+              : [
+                  el('a:fld', { id: '{B6F15528-F159-4107-2D24-88A38E4C1B2A}', type: 'slidenum' }, [
+                    el('a:rPr', { lang: 'zh-CN', sz: '900', dirty: '0' }, [
+                      el('a:solidFill', {}, [el('a:srgbClr', { val: footerColor })]),
+                      el('a:latin', { typeface: latinFont }),
+                      el('a:ea', { typeface: eaFont }),
+                      el('a:cs', { typeface: latinFont }),
+                    ]),
+                    el('a:t', {}, ['‹#›']),
+                  ]),
+                ]),
           ]),
         ]),
       ]),
@@ -1627,9 +1641,15 @@ export async function linkCapsulesToPptx(capsules, deckMeta = {}) {
   const secExtLst = buildSectionExtLst(sections, assignedSlideIds);
   if (secExtLst) presChildren.push(secExtLst);
 
+  const presAttrs = {
+    'xmlns:a': NS.a,
+    'xmlns:r': NS.r,
+    'xmlns:p': NS.p,
+    ...(Number(deckMeta.firstSlideNum) > 1 ? { firstSlideNum: String(Math.trunc(Number(deckMeta.firstSlideNum))) } : {}),
+  };
   pkg.set(
     'ppt/presentation.xml',
-    docXml(el('p:presentation', { 'xmlns:a': NS.a, 'xmlns:r': NS.r, 'xmlns:p': NS.p }, presChildren)),
+    docXml(el('p:presentation', presAttrs, presChildren)),
   );
   pkg.set(
     'ppt/_rels/presentation.xml.rels',

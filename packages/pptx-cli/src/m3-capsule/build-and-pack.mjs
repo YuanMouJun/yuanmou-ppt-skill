@@ -395,6 +395,7 @@ export async function runLockLayout({
     const slideWorkDir = path.dirname(absLayoutPath);
     const rendered = await renderSingleCapsuleMicroPptx(capsule, {
       slideWorkDir,
+      slideIndex: resolvedSlide.slideIndex,
       palette: contract.palette || {},
       theme: contract.theme || {},
       fonts: contract.fonts || null,
@@ -762,6 +763,7 @@ export async function runBuildSlide({
 
     const rendered = await renderSingleCapsuleMicroPptx(capsule, {
       slideWorkDir,
+      slideIndex: resolvedSlide.slideIndex,
       palette: contract.palette || {},
       theme: contract.theme || {},
       fonts: contract.fonts || null,
@@ -1136,7 +1138,7 @@ export async function runPackCapsules({
         const i = rCur++;
         const cap = capsules[i];
         const rendered = await renderSingleCapsuleMicroPptx(cap, {
-          slideWorkDir: capsuleDirs[i], palette: mergedConfig.palette || {}, theme: mergedConfig.theme || {},
+          slideWorkDir: capsuleDirs[i], slideIndex: i + 1, palette: mergedConfig.palette || {}, theme: mergedConfig.theme || {},
           fonts: mergedConfig.fonts || null, brandLabel: mergedConfig.brandLabel || '',
           widthPx: mergedConfig.canvas?.widthPx ?? 1280, heightPx: mergedConfig.canvas?.heightPx ?? 720,
           masterPptxBytes, masterTemplate: mergedConfig.masterTemplate || null,

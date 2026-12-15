@@ -1,7 +1,7 @@
 {
   "name": "@yuanmou/pptx-kit",
-  "version": "1.0.4",
-  "latestHighlights": "重构案级场景占比精准选版、修复本地化素材表传递与并发热更新锁，并实现真中英双语对客产物",
+  "version": "1.0.5",
+  "latestHighlights": "ADR-053: Fix node.shape preset degradation & stroke:none gray outline in pptx-core, fix single-slide micro-PPTX preview slidenum via XML AST (keeping final PPTX slidenum dynamic), eliminate concurrent LibreOffice profile races, and harden M4 image/copy & M5 anti-rubber-stamp QA rules",
   "description": "Agency-grade Editable PPTX Compiler, 1:1 Screenshot/PDF Layout Replica & Cross-Lingual ZH↔EN Deck Engine — 100% browser-isomorphic core, zero npm deps, zero Python",
   "keywords": [
     "ppt-generator",

@@ -31,9 +31,9 @@
 
 ## 2. 精确属性语法速查
 - **`fill`**：`"#RRGGBB"` | `"theme:accent1"` | `"none"` | `{ "type": "solid", "color": "#0F172A", "alpha": 0.85 }` | `{ "type": "linear"|"radial", "angle": 90, "stops": [{ "pos": 0, "color": "#8B111C" }, { "pos": 1, "color": "#C8102E", "alpha": 0.9 }] }`
-- **`stroke`**：`{ "color": "#CBD5E1", "width": 1.5, "alpha": 1, "dash": "solid"|"dash"|"sysDash"|"dot"|"sysDot"|"dashDot"|"lgDash", "lineCap": "flat"|"rnd"|"sq", "lineJoin": "round"|"bevel"|"miter" }`
+- **`stroke`**：`"none"` | `{ "color": "#CBD5E1", "width": 1.5, "alpha": 1, "dash": "solid"|"dash"|"sysDash"|"dot"|"sysDot"|"dashDot"|"lgDash", "lineCap": "flat"|"rnd"|"sq", "lineJoin": "round"|"bevel"|"miter" }`
 - **`shadow`**：`"none"` | `"soft"` | `"elevated"` | `{ "blurPx": 12, "distPx": 4, "angleDeg": 90, "alpha": 0.12, "color": "#0F172A" }`
-- **`shape`**：`rect` | `roundRect`（`radius` px）| `ellipse` | `triangle` | `chevron` | `homePlate`（左平右尖五边形箭头）| `trapezoid` | `line` | `custom`（`svgPath` 支持 `M/L/H/V/C/Q/Z`，局部 `0..w,0..h` 坐标；支持 `flipH`/`flipV`/`adjustmentList`）
+- **`shape`（同义键 `preset` / `geometry`）**：`rect` | `roundRect`（`radius` px）| `ellipse`（别名 `circle`/`oval`）| `triangle` | `chevron` | `homePlate`（左平右尖五边形箭头）| `trapezoid` | `line` | `custom`（`svgPath` 支持 `M/L/H/V/C/Q/Z`，局部 `0..w,0..h` 坐标；支持 `flipH`/`flipV`/`adjustmentList`）
 - **`textbox` 与完整排版基因**：纯文字用 `textbox`（带底色/边框卡片或胶囊优先用 `shape`）；支持 `padding`、`vAlign`/`valign`（`"top"|"middle"|"bottom"`）、`inlineStyles`、`color: "auto"`、`peerSyncGroup`；run 支持 `fontSize`、`fontWeight`（`300..900`）、`bold`、`italic`、`underline`、`strike`（`true|"dblStrike"`）、`cap`（`"all"|"small"`）、`highlight`（原生 `<a:highlight>` 底色）、`letterSpacing`；段落支持 `align`、`lineHeight`、`spaceBefore`、`spaceAfter`、`bullet: { "kind": "char"|"autoNum" }`；`typeScale`：`title`=26pt、`h1`=22pt、`h2`=18pt、`h3`=15pt、`body`=13pt、`badge`=11.5pt、`caption`=10.5pt
 - **`image`**：`fit: "cover"|"contain"|"fill"`、`radius` px；仅模板有相框时用 `frameStyle: "phone"|"browser"|"card"`
 - **布局与平行弹性模块**：`stack`/纵向 `flex`（支持 `align`/`alignItems`）子项支持 `height: "auto"`；`group`；**`repeat`**（`layout: "grid"|"row"|"column"` + 可选阶梯错落 `staggerY` / `staggerMode: "step"|"grow-up"` + `itemTemplate` + `variantCycle` + `groupCards: true`，3B 增删项自动在 `rect` 内重排锁风格）；`connector`（`from/to: { nodeId, port }`, `tailEnd: "triangle"`）；`anchorTo`（`top-left-straddle|top-center-straddle|top-right-badge|right-center`）

@@ -14,6 +14,7 @@
  */
 
 import { execFileSync } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -245,7 +246,7 @@ export function renderPptxToPngsTier1(pptxPath, outDir, opts = {}) {
 
   const dpi = opts.dpi || 150;
   const timeoutMs = opts.timeoutMs || 120_000;
-  const isolatedProfile = path.join(os.tmpdir(), `yuanmou-lo-${process.pid}-${Date.now()}`);
+  const isolatedProfile = path.join(os.tmpdir(), `yuanmou-lo-${process.pid}-${Date.now()}-${randomBytes(4).toString('hex')}`);
   mkdirSync(isolatedProfile, { recursive: true });
 
   try {

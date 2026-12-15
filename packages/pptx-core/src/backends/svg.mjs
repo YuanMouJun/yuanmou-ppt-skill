@@ -215,6 +215,18 @@ export function renderSlideToSvg(slide, opts) {
       } else if (pLower === 'triangle') {
         const pts = `${b.xPx + b.wPx / 2},${b.yPx} ${b.xPx + b.wPx},${b.yPx + b.hPx} ${b.xPx},${b.yPx + b.hPx}`;
         body.push(`<polygon points="${pts}" fill="${fill}" ${st}/>`);
+      } else if (pLower === 'trapezoid') {
+        const inset = b.wPx * 0.16;
+        const pts = `${b.xPx + inset},${b.yPx} ${b.xPx + b.wPx - inset},${b.yPx} ${b.xPx + b.wPx},${b.yPx + b.hPx} ${b.xPx},${b.yPx + b.hPx}`;
+        body.push(`<polygon points="${pts}" fill="${fill}" ${st}/>`);
+      } else if (pLower === 'line') {
+        const yMid = b.yPx + b.hPx / 2;
+        const xMid = b.xPx + b.wPx / 2;
+        if (b.hPx <= b.wPx) {
+          body.push(`<line x1="${b.xPx}" y1="${yMid}" x2="${b.xPx + b.wPx}" y2="${yMid}" ${st}/>`);
+        } else {
+          body.push(`<line x1="${xMid}" y1="${b.yPx}" x2="${xMid}" y2="${b.yPx + b.hPx}" ${st}/>`);
+        }
       } else if (pLower === 'diamond') {
         const pts = `${b.xPx + b.wPx / 2},${b.yPx} ${b.xPx + b.wPx},${b.yPx + b.hPx / 2} ${b.xPx + b.wPx / 2},${b.yPx + b.hPx} ${b.xPx},${b.yPx + b.hPx / 2}`;
         body.push(`<polygon points="${pts}" fill="${fill}" ${st}/>`);
