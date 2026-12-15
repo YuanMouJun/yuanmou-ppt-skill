@@ -337,10 +337,11 @@ export async function runProviderCli(argv = process.argv.slice(2)) {
     return printProviderCliHelp(cmd);
   }
   const cacheDir = String(flags['cache-dir'] || defaultCacheDir());
-  const customProvider = await loadCustomProvider(flags['custom-provider'] ? String(flags['custom-provider']) : undefined);
-  const dbInfo = resolveDefaultDbPath({ explicitDb: flags.db ? String(flags.db) : null, hasCustomProvider: Boolean(customProvider) });
+  const forcePublicTrial = flags['public-trial'] === true;
+  const customProvider = forcePublicTrial ? null : await loadCustomProvider(flags['custom-provider'] ? String(flags['custom-provider']) : undefined);
+  const dbInfo = resolveDefaultDbPath({ explicitDb: flags.db ? String(flags.db) : null, hasCustomProvider: Boolean(customProvider), forcePublicTrial });
   const dbPath = dbInfo.dbPath;
-  const usePublicTrial = !customProvider && !isPublicTrialDisabled() && (dbInfo.isPublicTrial || flags['public-trial'] === true || Boolean(process.env.YUANMOU_TRIAL_URL));
+  const usePublicTrial = !customProvider && !isPublicTrialDisabled() && (dbInfo.isPublicTrial || forcePublicTrial || Boolean(process.env.YUANMOU_TRIAL_URL));
   const activeProvider = customProvider || (usePublicTrial ? createPublicTrialProvider() : null);
   const previewDlOpts = {
     prefetch: typeof activeProvider?.prefetchPreviews === 'function' ? activeProvider.prefetchPreviews.bind(activeProvider) : undefined,
@@ -493,7 +494,7 @@ export async function runProviderCli(argv = process.argv.slice(2)) {
     mkdirSync(outDir, { recursive: true });
 
     const fetchLimit = (flags['no-previews'] !== true && explicitDecks.length === 0)
-      ? Math.min(18, limit + (usePublicTrial ? 1 : 4))
+      ? Math.min(18, limit + (usePublicTrial ? 2 : 4))
       : limit;
     const res = existsSync(dbPath)
       ? (explicitDecks.length > 0
@@ -503,6 +504,8 @@ export async function runProviderCli(argv = process.argv.slice(2)) {
 
     let shells = res.shells || [];
     let previewsReady = 0;
+    let missingPreviewSlides = 0;
+    let previewWarning = null;
     const trioRows = [];
 
     if (flags['no-previews'] !== true && shells.length > 0) {
@@ -536,6 +539,9 @@ export async function runProviderCli(argv = process.argv.slice(2)) {
           const core = ['cover', 'section', 'ending'].map((k) => resolveLocalPreview(sh.slides?.[k]));
           return core.every(Boolean);
         });
+        if (validShells.length === 0 && shells.length > 0) {
+          previewWarning = 'ALL_PREVIEWS_FAILED: 0 complete shell previews downloaded — verify DB/provider match or network.';
+        }
         const letters = ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J', 'K', 'L'];
         shells = (validShells.length > 0 ? validShells : shells).slice(0, limit).map((sh, idx) => ({
           ...sh,
@@ -557,7 +563,7 @@ export async function runProviderCli(argv = process.argv.slice(2)) {
             const dest = path.join(assetsDir, `${sl.slideId}.png`);
             copyFileSync(localPath, dest);
             sl.localPreviewPath = dest;
-          }
+          } else missingPreviewSlides++;
           rowItems.push({ label: `${i + 1}-${colIdx + 1}`, path: sl.localPreviewPath || null });
         });
         const stripPath = path.join(outDir, `shell_${sh.shellLabel}.png`);
@@ -588,6 +594,8 @@ export async function runProviderCli(argv = process.argv.slice(2)) {
       styleQuery: res.styleQuery || styleQuery || null,
       totalEligibleDecks: res.totalEligibleDecks || 0,
       previewsReady,
+      ...(missingPreviewSlides > 0 ? { missingPreviewSlides } : {}),
+      ...(previewWarning ? { previewWarning } : {}),
       trioPngPath: trioSheet?.outPath || null,
       outPath: outJson,
       shells,

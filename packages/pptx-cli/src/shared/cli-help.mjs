@@ -21,6 +21,7 @@ export const DECK_CLI_HELP = Object.freeze({
       '--extract-outline    Also emit YuanMouPPT/prev_deck_outline.json (slide titles, media & external video link warnings)',
       '--contact-sheet      Generate 4x4 labeled PNG contact sheets (YuanMouPPT/asset_contact_sheet_N.png) for 1-glance dirty-image screening',
       '--out <path>         Output manifest path (default: YuanMouPPT/asset_manifest.json; auto-writes sibling assets_summary.md)',
+      '--summary-out <path> Optional localized Markdown asset summary path (e.g. YuanMouPPT/可用素材清单.md)',
     ],
     example: 'node scripts/deck_cli.mjs collect-assets --dir inputs/photos --pptx old.pptx --extract-outline --contact-sheet --out YuanMouPPT/asset_manifest.json',
   },
@@ -33,6 +34,7 @@ export const DECK_CLI_HELP = Object.freeze({
       '--keep <ids/names>       Comma-separated asset IDs or filenames to restore usable=true',
       '--reason <text>          Optional dropReason tag for dropped assets',
       '--note <text>            Optional sceneNote tag for kept assets',
+      '--summary-out <path>     Optional localized asset summary output path (auto-inherits manifest.assetsSummaryPath)',
     ],
     example: 'node scripts/deck_cli.mjs screen-assets --manifest YuanMouPPT/asset_manifest.json --drop asset_03,watermark.jpg --reason text_overlay',
   },
@@ -75,6 +77,7 @@ export const DECK_CLI_HELP = Object.freeze({
     usage: 'deck_cli.mjs validate-plan --plan <YuanMouPPT/pages.json> [--min-ref-decks 3] [--offline]',
     flags: [
       '--plan <path>        Path to pages.json (default: YuanMouPPT/pages.json; auto-writes sibling outline.md with chapter skeleton)',
+      '--outline-out <path> Optional localized Markdown outline output path (e.g. YuanMouPPT/方案大纲.md)',
       '--min-ref-decks <n>  Minimum distinct borrowedDecks required for full decks >=6 pages (default: 3)',
       '--offline            Explicitly exempt offline/no-DB plans from >=3 reference deck & structurePlan gates',
     ],
@@ -88,6 +91,7 @@ export const DECK_CLI_HELP = Object.freeze({
       '--assets <path>      Path to asset_manifest.json (default: YuanMouPPT/asset_manifest.json)',
       '--out <path>         JSON report path (default: YuanMouPPT/gaps_report.json)',
       '--md-out <path>      Optional human-readable Markdown gap feedback checklist',
+      '--summary-out <path> Optional localized asset summary path (auto-inherits manifest.assetsSummaryPath)',
     ],
     example: 'node scripts/deck_cli.mjs audit-gaps --plan YuanMouPPT/pages.json --assets YuanMouPPT/asset_manifest.json --out YuanMouPPT/gaps_report.json --md-out YuanMouPPT/gaps_feedback.md',
   },
@@ -275,7 +279,11 @@ export const PROVIDER_CLI_HELP = Object.freeze({
   status: {
     summary: '[M2 Art Director] Check local SQLite index path, FTS5 capabilities, custom provider, and prune expired (2h TTL) preview cache.',
     usage: 'provider_cli.mjs status [--db <sqlite>] [--cache-dir <dir>]',
-    flags: ['--db <sqlite>        SQLite index path (default: ~/.yuanmou-ppt/index/ppt-index-v2.db)', '--cache-dir <dir>    Preview cache directory (2h TTL preserved)'],
+    flags: [
+      '--db <sqlite>        SQLite index path (defaults to public trial cache unless private provider mounted)',
+      '--public-trial       Force zero-login public trial library & preview CDN',
+      '--cache-dir <dir>    Preview cache directory (2h TTL preserved)',
+    ],
     example: 'node scripts/provider_cli.mjs status',
   },
   'build-fts': {

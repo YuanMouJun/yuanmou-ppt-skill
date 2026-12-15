@@ -118,7 +118,7 @@ export function buildHumanOutlineMarkdown(plan) {
   return `${lines.join('\n')}\n`;
 }
 
-export function runValidatePlan({ planPath, minRefDecks = 3, allowFewRefs = false }) {
+export function runValidatePlan({ planPath, minRefDecks = 3, allowFewRefs = false, outlineOutPath = null }) {
   const raw = readFileSync(planPath, 'utf8');
   const plan = JSON.parse(raw);
   const res = validatePagesPlan(plan);
@@ -227,8 +227,10 @@ export function runValidatePlan({ planPath, minRefDecks = 3, allowFewRefs = fals
     }
   }
 
-  // ADR-030 + ADR-043: Auto-render human-readable `outline.md` (with chapter skeleton) next to `pages.json`; no separate `ref_decks_summary.md`
-  const outlineMdPath = path.join(path.dirname(path.resolve(planPath)), 'outline.md');
+  // ADR-030 + ADR-043 + ADR-050: Auto-render human-readable outline (supports localized `--outline-out`)
+  const outlineMdPath = outlineOutPath
+    ? path.resolve(String(outlineOutPath))
+    : path.join(path.dirname(path.resolve(planPath)), 'outline.md');
   mkdirSync(path.dirname(outlineMdPath), { recursive: true });
   writeFileSync(outlineMdPath, buildHumanOutlineMarkdown(plan), 'utf8');
 
@@ -277,7 +279,7 @@ function buildGapFeedbackMarkdown({ dataGaps, imageGaps, availableAssetsCount, s
   return lines.join('\n');
 }
 
-export function runAuditGaps({ planPath, assetsPath, outPath, mdOutPath = null }) {
+export function runAuditGaps({ planPath, assetsPath, outPath, mdOutPath = null, summaryOutPath = null }) {
   const rawPlanText = readFileSync(planPath, 'utf8');
   const plan = JSON.parse(rawPlanText);
   const planSha256 = createHash('sha256').update(rawPlanText).digest('hex');
@@ -376,10 +378,12 @@ export function runAuditGaps({ planPath, assetsPath, outPath, mdOutPath = null }
     totalPages: (plan.pages || []).length,
   });
 
-  // ADR-030 / ADR-042: Keep sibling `assets_summary.md` synced via single-source writer
+  // ADR-030 / ADR-042 / ADR-050: Keep sibling asset summary synced (preserving localized `manifest.assetsSummaryPath`)
   let assetsSummaryPath = null;
   if (assetsPath && manifest) {
-    assetsSummaryPath = writeAssetsSummaryMarkdown(rawAssets, path.dirname(path.resolve(assetsPath)));
+    assetsSummaryPath = writeAssetsSummaryMarkdown(rawAssets, path.dirname(path.resolve(assetsPath)), {
+      summaryOutPath: summaryOutPath || manifest.assetsSummaryPath || null,
+    });
   }
 
   const report = {

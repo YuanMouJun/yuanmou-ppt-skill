@@ -47,8 +47,8 @@ export async function runCli(argv = process.argv.slice(2)) {
   if (cmd === 'check-env') return emit((await import('../render/pipeline.mjs')).checkEnvironment());
   if (cmd === 'collect-assets' || cmd === 'screen-assets') {
     const m0 = await import('../m0-intake/index.mjs');
-    if (cmd === 'screen-assets') return emit(m0.runScreenAssets({ manifestPath: String(flags.manifest || flags.in || 'YuanMouPPT/asset_manifest.json'), drop: flags.drop || '', keep: flags.keep || '', reason: flags.reason ? String(flags.reason) : null, note: flags.note ? String(flags.note) : null, notesJsonPath: flags['notes-json'] ? String(flags['notes-json']) : null, notes: flags.notes ? String(flags.notes) : null }));
-    return emit(await m0.runCollectAssets({ dirs: [...(multi.dir || []), ...(multi.in || [])], docxFiles: multi.docx || [], pptxFiles: multi.pptx || [], outPath: flags.out ? String(flags.out) : 'YuanMouPPT/asset_manifest.json', extractOutline: Boolean(flags['extract-outline']), outlineOutPath: flags['outline-out'] ? String(flags['outline-out']) : null, contactSheet: Boolean(flags['contact-sheet']) }));
+    if (cmd === 'screen-assets') return emit(m0.runScreenAssets({ manifestPath: String(flags.manifest || flags.in || 'YuanMouPPT/asset_manifest.json'), drop: flags.drop || '', keep: flags.keep || '', reason: flags.reason ? String(flags.reason) : null, note: flags.note ? String(flags.note) : null, notesJsonPath: flags['notes-json'] ? String(flags['notes-json']) : null, notes: flags.notes ? String(flags.notes) : null, summaryOutPath: flags['summary-out'] ? String(flags['summary-out']) : null }));
+    return emit(await m0.runCollectAssets({ dirs: [...(multi.dir || []), ...(multi.in || [])], docxFiles: multi.docx || [], pptxFiles: multi.pptx || [], outPath: flags.out ? String(flags.out) : 'YuanMouPPT/asset_manifest.json', extractOutline: Boolean(flags['extract-outline']), outlineOutPath: flags['outline-out'] ? String(flags['outline-out']) : null, summaryOutPath: flags['summary-out'] ? String(flags['summary-out']) : null, contactSheet: Boolean(flags['contact-sheet']) }));
   }
   if (cmd === 'search-ref-decks' || cmd === 'ref-deck-outline' || cmd === 'fetch-ref-source') {
     const m1 = await import('../m1-strategy/index.mjs');
@@ -62,11 +62,11 @@ export async function runCli(argv = process.argv.slice(2)) {
   }
   if (cmd === 'validate-plan') {
     const { runValidatePlan } = await import('../m1-strategy/index.mjs');
-    return emit(runValidatePlan({ planPath: String(flags.plan || 'YuanMouPPT/pages.json'), minRefDecks: flags['min-ref-decks'] ? Number(flags['min-ref-decks']) : 3, allowFewRefs: Boolean(flags.offline || flags['allow-few-refs']) }), true);
+    return emit(runValidatePlan({ planPath: String(flags.plan || 'YuanMouPPT/pages.json'), minRefDecks: flags['min-ref-decks'] ? Number(flags['min-ref-decks']) : 3, allowFewRefs: Boolean(flags.offline || flags['allow-few-refs']), outlineOutPath: flags['outline-out'] ? String(flags['outline-out']) : null }), true);
   }
   if (cmd === 'audit-gaps') {
     const { runAuditGaps } = await import('../m1-strategy/index.mjs');
-    return emit(runAuditGaps({ planPath: String(flags.plan || 'YuanMouPPT/pages.json'), assetsPath: flags.assets ? String(flags.assets) : 'YuanMouPPT/asset_manifest.json', outPath: flags.out ? String(flags.out) : 'YuanMouPPT/gaps_report.json', mdOutPath: flags['md-out'] ? String(flags['md-out']) : null }));
+    return emit(runAuditGaps({ planPath: String(flags.plan || 'YuanMouPPT/pages.json'), assetsPath: flags.assets ? String(flags.assets) : 'YuanMouPPT/asset_manifest.json', outPath: flags.out ? String(flags.out) : 'YuanMouPPT/gaps_report.json', mdOutPath: flags['md-out'] ? String(flags['md-out']) : null, summaryOutPath: flags['summary-out'] ? String(flags['summary-out']) : null }));
   }
   if (cmd === 'plan-workers') {
     const { runPlanWorkers } = await import('../m3-capsule/workers.mjs');

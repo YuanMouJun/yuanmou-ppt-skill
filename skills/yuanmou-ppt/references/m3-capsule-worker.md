@@ -8,7 +8,7 @@
   2. **有 `.pptx` 源件先一键并发抽物理骨架 + 两级底图复用（最高还原度通道，ADR-037 / ADR-043）**：
      - 全案阶段**优先直接跑一次 `extract-pptx-layout --from-worker-plan YuanMouPPT/worker_plan.json --deck YuanMouPPT/deck.json --recolor-accent`**（自动跳过已预热 `layoutPreseeded` 页、按源件去重并 4 路并发 1:1 抽离坐标、自定义路径、色块、原生表、空白文字槽，**并自动将全幅 `.jpg/.png` 背景图无损直拷为 `isBackdrop: true` 记录于 `extract_report.json` `backdrops`**）；
      - **一级底图（无损直拷，0 重绘）**：目视确认 `.pptx` 拷出的全幅底图纯净无旧字/旧 Logo/错生肖后**直接原样沿用**；纯色/双色渐变底仍用原生矢量 `background`，不调生图；
-     - **二级底图（AI 擦字抽纯底）**：遇到 `.pdf` 源件、用户模板截图，或 `.pptx` 拷出的复杂高质感底图上焊死了旧大字 / 他人 Logo / 前景图 / 错生肖时，将原图交 `image-generator` 执行纯净底图提取（「严格保留原图材质、纹理、光影与构图，彻底抹除全部文字、Logo、前景图与特定主题元素，自然补全背景纹理，输出 16:9 纯净无字底图」），存至 `YuanMouPPT/shared_assets/bg_<kind>_clean.png` 并设 `isBackdrop: true`，**同套封面/章节/封底共享复用**（全案通常只需 1–3 张，零重复生图，上面正常叠可编辑框线与文字）；无生图工具环境自动降级矢量底纹；
+     - **二级底图（AI 擦字抽纯底）**：遇到 `.pdf` 源件、用户模板截图，或 `.pptx` 拷出的复杂高质感底图上焊死了旧大字 / 他人 Logo / 前景图 / 错生肖时，将原图交宿主可用的生图/修图工具执行纯净底图提取（「严格保留原图材质、纹理、光影与构图，彻底抹除全部文字、Logo、前景图与特定主题元素，自然补全背景纹理，输出 16:9 纯净无字底图」），存至 `YuanMouPPT/shared_assets/bg_<kind>_clean.png` 并设 `isBackdrop: true`，**同套封面/章节/封底共享复用**（全案通常只需 1–3 张，零重复生图，上面正常叠可编辑框线与文字）；无生图工具环境自动降级矢量底纹；
      - 仅对返回 `SOURCE_IS_PDF`（或纯截图无源件）的剩余页面走 `pdf-extract-layout` 或 `inspect-ref` + 手绘 1:1 `layout.json`。
   3. **纯视觉 1:1 复刻铁律（零加戏、零主观文案指导）**：
      - 严格忠实还原参考图的构图比例、阶梯错落（阶梯递进用 `repeat.staggerY` + `staggerMode`，左平右尖箭条用 `preset: "homePlate"`）、无框留白或实底色块、以及中性黑/白字体基色；**绝不凭空新增参考图没有的红横线、白圆角卡、斑马纹或白色页脚垫条**（`chrome.footer.color: "auto"` 自动反色）；
@@ -48,7 +48,7 @@
      --layout YuanMouPPT/slides/<pageId>/layout.json \
      --page <pageId> --compare --ref YuanMouPPT/refs/<pageId>.png
    ```
-   - 用 `read_file` 核对 `YuanMouPPT/qa/compare_skeleton_<pageId>.png` 确认 1:1 骨架还原达标后，交阿康派发 **M4 文案指导**！
+   - 直接查看 `YuanMouPPT/qa/compare_skeleton_<pageId>.png` 确认 1:1 骨架还原达标后，交阿康派发 **M4 文案指导**！
 4. **Stage 3B 完稿后：一键并发验锁编译（严禁手写 `node -e` 批处理脚本）**：
    ```bash
    # 全案 / 定点多页推荐：按 worker_plan.json 4 路并发验锁编译（纯改文案时阿康也可直接跑，无需惊动 M3）
@@ -61,7 +61,7 @@
      --data YuanMouPPT/slides/<pageId>/data.json --page <pageId> --require-lock --compare [--replica]
    ```
    - 若某页在填词时暴露骨架确实选错或需调大框架，由 M3 显式修改 `layout.json` 并重跑 `lock-layout`（严禁私自绕锁）。
-5. **两步打包交接 M5 质检总监**：
+5. **两步打包交接 M5 质检总监（按项目语言命名最终 `.pptx` / `.pdf`：中文 `<项目名>_提案方案.pptx` + `<项目名>_成稿对照.pdf`，英文 `<Project>_Deck.pptx` + `<Project>_Compare.pdf`）**：
    - **Step 5.1 备审封包**（产出 `output/compare.pdf`、`compare_sheet_*.png`、高清 `renderedPngPath` 与 64 位 `renderSha256`）：
      ```bash
      node <SKILL_DIR>/scripts/deck_cli.mjs pack --deck YuanMouPPT/deck.json --out output/final.pptx --prepare-audit --pdf output/compare.pdf [--ref-dir YuanMouPPT/refs]

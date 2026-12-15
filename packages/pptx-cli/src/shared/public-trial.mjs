@@ -25,6 +25,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
+import { fileURLToPath } from 'node:url';
 import { createGunzip } from 'node:zlib';
 
 export const DEFAULT_PUBLIC_TRIAL_BASE_URL = 'https://ppt-trial.resourcehub.dpdns.org';
@@ -72,14 +73,32 @@ export function findColocatedLocalDb(localDir = process.env.YUANMOU_LOCAL_DIR) {
 }
 
 /**
- * Single-source DB path resolution across M1 strategy search & M2 provider CLI:
- *   1. Explicit `--db <path>`
- *   2. `YUANMOU_PPT_INDEX_DB` (if present on disk)
- *   3. `YUANMOU_LOCAL_DIR` colocated SQLite DB (100% offline local library)
- *   4. Mounted `custom-providers.local.mjs` OR existing `~/.yuanmou-ppt/index/ppt-index-*.db`
- *   5. Default zero-login public trial cache `~/.cache/yuanmou-ppt/trial/ppt-index-trial.db`
+ * Pure filesystem check (zero `node:sqlite`) for whether a local private provider
+ * (`custom-providers.local.mjs`) is mounted next to this runtime.
  */
-export function resolveDefaultDbPath({ explicitDb = null, hasCustomProvider = false } = {}) {
+export function hasMountedCustomProvider(fromMetaUrl = import.meta.url) {
+  if (process.env.YUANMOU_LOCAL_PROVIDER_PATH && existsSync(process.env.YUANMOU_LOCAL_PROVIDER_PATH)) {
+    return true;
+  }
+  const here = path.dirname(fileURLToPath(fromMetaUrl));
+  return [
+    path.resolve(here, '..', 'm2-provider', 'custom-providers.local.mjs'),
+    path.resolve(here, '..', 'providers', 'custom-providers.local.mjs'),
+    path.resolve(here, 'custom-providers.local.mjs'),
+  ].some((p) => existsSync(p));
+}
+
+/**
+ * Single-source DB path resolution across M1 strategy search & M2 provider CLI (ADR-048 / ADR-050):
+ *   1. Explicit `--db <path>`
+ *   2. Explicit `--public-trial` (`forcePublicTrial: true`) -> always `~/.cache/yuanmou-ppt/trial/ppt-index-trial.db`
+ *   3. `YUANMOU_PPT_INDEX_DB` (if present on disk)
+ *   4. `YUANMOU_LOCAL_DIR` colocated SQLite DB (100% offline local library)
+ *   5. Mounted `custom-providers.local.mjs` (`hasCustomProvider: true`) -> `~/.yuanmou-ppt/index/ppt-index-*.db`
+ *   6. Default zero-login public trial cache `~/.cache/yuanmou-ppt/trial/ppt-index-trial.db`
+ *      (NEVER silently hijacks `~/.yuanmou-ppt/index/` without a mounted private provider, preventing 404 black boxes!)
+ */
+export function resolveDefaultDbPath({ explicitDb = null, hasCustomProvider = false, forcePublicTrial = false } = {}) {
   const rawExplicit = explicitDb && String(explicitDb).trim() ? path.resolve(String(explicitDb).trim()) : null;
   if (rawExplicit) {
     const isTrialPath = rawExplicit === path.resolve(getDefaultTrialDbPath());
@@ -87,6 +106,13 @@ export function resolveDefaultDbPath({ explicitDb = null, hasCustomProvider = fa
       dbPath: rawExplicit,
       source: isTrialPath ? 'public-trial' : 'explicit',
       isPublicTrial: isTrialPath,
+    };
+  }
+  if (forcePublicTrial) {
+    return {
+      dbPath: getDefaultTrialDbPath(),
+      source: 'public-trial',
+      isPublicTrial: true,
     };
   }
   if (process.env.YUANMOU_PPT_INDEX_DB && existsSync(process.env.YUANMOU_PPT_INDEX_DB)) {
@@ -97,15 +123,15 @@ export function resolveDefaultDbPath({ explicitDb = null, hasCustomProvider = fa
   if (colocated) {
     return { dbPath: colocated, source: 'local-dir', isPublicTrial: false };
   }
-  const privateDir = path.join(os.homedir(), '.yuanmou-ppt', 'index');
   if (hasCustomProvider) {
-    return { dbPath: path.join(privateDir, 'ppt-index-v2.db'), source: 'private-provider', isPublicTrial: false };
-  }
-  for (const name of PRIVATE_INDEX_DB_NAMES) {
-    const cand = path.join(privateDir, name);
-    if (existsSync(cand)) {
-      return { dbPath: cand, source: 'private-local', isPublicTrial: false };
+    const privateDir = path.join(os.homedir(), '.yuanmou-ppt', 'index');
+    for (const name of PRIVATE_INDEX_DB_NAMES) {
+      const cand = path.join(privateDir, name);
+      if (existsSync(cand)) {
+        return { dbPath: cand, source: 'private-provider', isPublicTrial: false };
+      }
     }
+    return { dbPath: path.join(privateDir, 'ppt-index-v2.db'), source: 'private-provider', isPublicTrial: false };
   }
   return {
     dbPath: getDefaultTrialDbPath(),

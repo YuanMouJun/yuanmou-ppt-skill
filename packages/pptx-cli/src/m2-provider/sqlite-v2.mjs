@@ -1342,6 +1342,7 @@ export function searchVisualShellsV2(dbPath, opts = {}) {
     const deckAggSql = `
       SELECT ${dhCol} AS deck_hash,
              ${caps.hasFileName ? 'MAX(file_name) AS file_name' : "'' AS file_name"},
+             ${caps.hasBusinessTopic ? 'GROUP_CONCAT(DISTINCT business_topic) AS deck_topics' : "'' AS deck_topics"},
              COUNT(*) AS total_pages,
              SUM(CASE WHEN page_type IN ('封面','cover') THEN 1 ELSE 0 END) AS cov_cnt,
              SUM(CASE WHEN page_type IN ('章节页','过渡页','section') THEN 1 ELSE 0 END) AS sec_cnt,
@@ -1405,7 +1406,7 @@ export function searchVisualShellsV2(dbPath, opts = {}) {
       if (!cover || !section || !ending) continue;
 
       const shellVisualBlob = [
-        d.file_name,
+        d.file_name, d.deck_topics,
         cover.visual_traits, cover.background, cover.raw_visual, cover.tone_chrome, cover.business_topic,
         section.visual_traits, section.background, section.raw_visual,
         ending.visual_traits, ending.background,

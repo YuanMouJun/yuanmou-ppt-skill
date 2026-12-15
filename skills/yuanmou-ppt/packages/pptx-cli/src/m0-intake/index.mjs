@@ -324,6 +324,7 @@ export async function runCollectAssets({
   outPath,
   extractOutline = false,
   outlineOutPath = null,
+  summaryOutPath = null,
   contactSheet = false,
 }) {
   const inputList = [
@@ -526,10 +527,12 @@ export async function runCollectAssets({
   }
 
   let assetsSummaryPath = null;
-  if (outPath) {
-    assetsSummaryPath = writeAssetsSummaryMarkdown(assets, path.dirname(path.resolve(outPath)), {
+  if (outPath || summaryOutPath) {
+    const sumDir = outPath ? path.dirname(path.resolve(outPath)) : path.dirname(path.resolve(summaryOutPath));
+    assetsSummaryPath = writeAssetsSummaryMarkdown(assets, sumDir, {
       duplicatesSkipped,
       corruptCount: corruptAssets.length,
+      summaryOutPath,
     });
   }
 
@@ -586,6 +589,7 @@ export function runScreenAssets({
   note = null,
   notesJsonPath = null,
   notes = null,
+  summaryOutPath = null,
 }) {
   const absManifest = path.resolve(manifestPath);
   if (!existsSync(absManifest)) {
@@ -681,6 +685,7 @@ export function runScreenAssets({
   const assetsSummaryPath = writeAssetsSummaryMarkdown(assets, outDir, {
     duplicatesSkipped: manifest.duplicatesSkipped ?? 0,
     corruptCount: manifest.corruptCount ?? 0,
+    summaryOutPath: summaryOutPath || manifest.assetsSummaryPath || null,
   });
   manifest.assetsSummaryPath = assetsSummaryPath;
   writeFileSync(absManifest, JSON.stringify(manifest, null, 2), 'utf8');

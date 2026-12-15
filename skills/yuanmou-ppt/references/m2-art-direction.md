@@ -1,11 +1,11 @@
 # M2 美术指导 Leo：零 Python 套壳三选一、同场景选版、原位锁壳与默认不勾选重选闭环（`m2-art-direction.md` · v1.0.0）
 
-> **岗位自包含手册**：执行 M2 仅需本手册，无需读取 `ir-contracts.md` 或翻阅源码。**严禁写任何 `python3` 脚本**（看可用素材请直接 `read_file` 精简的 `YuanMouPPT/assets_summary.md`，拼套壳对比图请直接用 `search-shells --decks`）！记不清参数请运行 `provider_cli.mjs <cmd> --help`（零副作用）。所有过程产物统一落盘在 **`YuanMouPPT/`** 目录。
+> **岗位自包含手册**：执行 M2 仅需本手册，无需读取 `ir-contracts.md` 或翻阅源码。**严禁写任何 `python3` 脚本**（看可用素材直接读取可用素材清单，拼套壳对比图直接用 `search-shells --decks`）！记不清参数跑 `provider_cli.mjs <cmd> --help`（零副作用）。过程产物放 `YuanMouPPT/`，对客文件按语言命名（中文 `主视觉三套对比.png` / `正文选版看板.html`；英文 `Visual_Shells_Compare.png` / `Layout_Selection_Board.html`）。
 
 ## 岗位目标与选版铁律（ADR-021 / 026 / 027 / 028 / 029 / 043）
 1. **第一拍（可与 M0/M1 并行，~15 秒）：前置「3 套同源视觉套壳」三选一 (`search-shells`)**：
-   - 封面、目录、章节页、封底必须视觉高度统一（出自同一套方案）。接到 Brief / 色系线索后，先跑 `search-shells --limit 6` 或 `--limit 9` 宽探查候选套壳（CLI 已自动剔除无预览空壳并优先加权**四件套齐全的 `.pptx` 源件**），并用 `read_file` 肉眼审阅 `probe_trio.png`；
-   - **审图硬淘汰**：主动淘汰带**错生肖/错年份固化底图**、缺目录页或与客户场景严重冲突的套壳，优先选四件套齐全且风格拉得开的 3 套 `deckHash`，用 `search-shells --decks h1,h2,h3 --labels "方案A风格标题|方案B风格标题|方案C风格标题"` 一键合成最终 **`YuanMouPPT/shells/shell_trio.png`**（不另出冗余 HTML），交阿康呈用户以选择题 A/B/C 拍板 `anchorDeckHash`！
+   - 封面、目录、章节页、封底必须同源统一。**严格按主业务场景搜索**（小红书/美妆种草用 `seeding`、活动用 `event`、新品用 `product`，**严禁因少图改搜 `corporate` 公司介绍凑壳！**）。先跑 `search-shells --limit 6` 宽探查（CLI 自动滤空壳并加权四件套），直接肉眼查看 `probe_trio.png`；
+   - **审图硬淘汰**：主动淘汰带**错生肖/错年份固化底图**、明显跨行业/公司介绍或无预览黑块的套壳，挑出风格拉得开的 3 套 `deckHash`，用 `search-shells --decks h1,h2,h3 --labels "..."` 一键合成最终 **`YuanMouPPT/shells/主视觉三套对比.png`**（英文 `Visual_Shells_Compare.png`，不出冗余 HTML），交阿康呈用户拍板 `anchorDeckHash`！
 2. **第二拍（带主套壳跑正文选版 + 原位锁壳 + 强制接触表视觉预审）**：
    - **严禁绕开官方 `provider_cli.mjs` 手写土法 SQL**：必须传 `--anchor-deck <选定套壳hash>`、`--scenario <场景>` 与 `--style-query "<纯视觉色系与材质词>"`（如 `红金 暖红 留白 现代`，**严禁混入 `活动策划/互动游戏/晚宴` 等业务词**）跑 `batch-search`；
    - **同系搭档池与三档自适应选版（ADR-028 / ADR-044 / ADR-045）**：
@@ -15,9 +15,9 @@
    - **`--tone` 仅约束正文阅读页**，封面/章节/封底自动放开强品牌视觉色。
 3. **【硬性视觉预审铁律】严禁 0 看图直接把看板甩给用户！**
    - `batch-search` 会自动仅针对**待选正文页**拼出紧凑的预审接触表 `YuanMouPPT/board_audit_sheet_1.png` ...（每张 4 页 × 3 张候选 = 12 图）；
-   - **呈交停顿点 ② 前，你必须 `read_file` 看完所有 `board_audit_sheet_*.png`**：凡发现废版、纯照片压字、跨场景跑偏或乱码，立刻执行 `batch-search --pages P07,P12 --exclude <废ID,...>` 刷净重检，确认张张能打后再交回阿康停顿点 ②！
-4. **默认不勾选 = 自动重选闭环（停顿点 ②，严禁弹 `ask_question`）**：
-   - `YuanMouPPT/selection_board.html` 正文页**默认全部不勾选**（用户满意才点选，不满意直接留空），一键复制导出结构化 JSON：`{ "lockedShell": {...}, "selected": {...}, "reselect": ["P07", "P12"] }`；
+   - **呈交正文挑版前，你必须逐张肉眼查看所有 `board_audit_sheet_*.png`**：凡发现废版、黑块、纯照片压字、跨场景跑偏或乱码，立刻执行 `batch-search --pages P07,P12 --exclude <废ID,...>` 刷净重检，确认张张能打后再交回阿康！
+4. **默认不勾选 = 自动重选闭环（不弹选择题）**：
+   - 选版看板 HTML 正文页**默认全部不勾选**（用户满意才点选，不满意直接留空），一键复制导出结构化 JSON：`{ "lockedShell": {...}, "selected": {...}, "reselect": ["P07", "P12"] }`；
    - 用户贴回 JSON 后，先落盘至 `YuanMouPPT/selections.json`：
      - **若 `reselect` 非空**：立刻跑 `provider_cli.mjs batch-search ... --reselect-from YuanMouPPT/selections.json`——CLI 会自动把上轮已看过的候选加入排除名单、**只重选未勾的那几页**并保留已选页勾选状态，刷新看板后快速视觉复审再交用户挑完！
      - **若 `reselect` 为空**：全部定版，立即跑 `build-blueprint` 落盘 `YuanMouPPT/deck_blueprint.json` 与 `YuanMouPPT/refs/*.png`，并落盘锁定 VI 色板与全局 `chrome.footer` 的 `YuanMouPPT/deck.json`！
@@ -35,7 +35,7 @@ node <SKILL_DIR>/scripts/provider_cli.mjs search-shells \
   --decks <hashA,hashB,hashC> \
   --labels "经典正红鎏金 · 书法盛典风|质感红白留白 · 现代鎏金晚宴风|新国潮雅致 · 朱红松石国风" \
   --out YuanMouPPT/shells/shells.json \
-  --trio YuanMouPPT/shells/shell_trio.png
+  --trio YuanMouPPT/shells/主视觉三套对比.png
 
 # 1. 带选定主套壳执行全案选版（封面/章节/封底原位锁定 + 正文默认不勾选 + 自动产出 board_audit_sheet_*.png）
 node <SKILL_DIR>/scripts/provider_cli.mjs batch-search \
@@ -43,19 +43,19 @@ node <SKILL_DIR>/scripts/provider_cli.mjs batch-search \
   --anchor-deck <用户选定的套壳hash> \
   --style-query "<色系与视觉风格词>" --tone <light|dark> \
   --limit 3 --recall-pool 10 \
-  --out YuanMouPPT/batch_candidates.json --board YuanMouPPT/selection_board.html
+  --out YuanMouPPT/batch_candidates.json --board YuanMouPPT/正文选版看板.html
 
 # 2a. M2 肉眼预审淘汰废版（支持逗号多页同步刷新）
 node <SKILL_DIR>/scripts/provider_cli.mjs batch-search \
   --plan YuanMouPPT/pages.json --scenario <场景> --anchor-deck <hash> --style-query "<词>" --tone <light|dark> \
   --pages P07,P12 --exclude CP_bad1,CP_bad2 --limit 3 \
-  --out YuanMouPPT/batch_candidates.json --board YuanMouPPT/selection_board.html
+  --out YuanMouPPT/batch_candidates.json --board YuanMouPPT/正文选版看板.html
 
 # 2b. 用户贴回含非空 reselect 的 selections.json 时，自动排除上轮废卡并仅重选未勾页（保留已勾页！）
 node <SKILL_DIR>/scripts/provider_cli.mjs batch-search \
   --plan YuanMouPPT/pages.json --scenario <场景> --anchor-deck <hash> --style-query "<词>" --tone <light|dark> \
   --reselect-from YuanMouPPT/selections.json --limit 3 \
-  --out YuanMouPPT/batch_candidates.json --board YuanMouPPT/selection_board.html
+  --out YuanMouPPT/batch_candidates.json --board YuanMouPPT/正文选版看板.html
 
 # 3. 全页定版（reselect 为空）后锁定选版蓝图并落盘参考图 YuanMouPPT/refs/<pageId>.png
 node <SKILL_DIR>/scripts/provider_cli.mjs build-blueprint \
@@ -98,6 +98,6 @@ node <SKILL_DIR>/scripts/provider_cli.mjs build-blueprint \
 - 严禁放宽本地预览图缓存的 2 小时 TTL。
 
 ## 交接产物（职责止步于 `deck.json`，不越界执行 `plan-workers`）
-- **首轮套壳比选**：`YuanMouPPT/shells/shell_trio.png` + `YuanMouPPT/shells/shells.json`（不另出 `shell_trio.html`）。
-- **正文挑版看板（严禁弹选择题）**：`YuanMouPPT/selection_board.html` + `YuanMouPPT/batch_candidates.json` 交阿康置顶呈用户挑版。
-- **定版后交棒 M3**：落盘 `YuanMouPPT/deck_blueprint.json` + `YuanMouPPT/refs/*.png` + `YuanMouPPT/deck.json` 即收工交棒（`plan-workers` 归属 M3 视觉设计师执行）。
+- **首轮套壳比选**：`YuanMouPPT/shells/主视觉三套对比.png`（英文 `Visual_Shells_Compare.png`）+ `YuanMouPPT/shells/shells.json`。
+- **正文挑版看板（不弹选择题）**：`YuanMouPPT/正文选版看板.html`（英文 `Layout_Selection_Board.html`）+ `YuanMouPPT/batch_candidates.json`。
+- **定版后交棒 M3**：落盘 `YuanMouPPT/deck_blueprint.json` + `YuanMouPPT/refs/*.png` + `YuanMouPPT/deck.json` 即收工交棒。

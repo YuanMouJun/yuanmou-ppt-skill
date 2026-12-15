@@ -7,8 +7,10 @@ import { mkdirSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 
 export function writeAssetsSummaryMarkdown(assets, outDir, stats = {}) {
-  mkdirSync(outDir, { recursive: true });
-  const assetsSummaryPath = path.join(outDir, 'assets_summary.md');
+  const assetsSummaryPath = stats.summaryOutPath
+    ? path.resolve(String(stats.summaryOutPath))
+    : path.join(outDir, 'assets_summary.md');
+  mkdirSync(path.dirname(assetsSummaryPath), { recursive: true });
   const rawList = Array.isArray(assets) ? assets : [];
   const usableAssets = rawList.filter((a) => a && a.usable !== false);
   const screenedOut = rawList.length - usableAssets.length;
@@ -20,7 +22,7 @@ export function writeAssetsSummaryMarkdown(assets, outDir, stats = {}) {
     ...(typeof stats.corruptCount === 'number' ? [`损坏：${stats.corruptCount} 张`] : []),
   ];
   const mdLines = [
-    '# 可用图片素材速查表 (`assets_summary.md`)',
+    `# 可用图片素材速查表 (${path.basename(assetsSummaryPath)})`,
     '',
     `- ${metaBits.join('｜')}`,
     '',

@@ -26,6 +26,7 @@ export const SCENARIO_TAXONOMY = Object.freeze({
     keywords: [
       '种草', '小红书', '抖音', '快手', 'b站', '哔哩哔哩', '达人', 'kol', 'koc', 'kfs',
       '笔记', '爆文', '买手', '直播', '带货', '电商', '大促', '双11', '双十一', '618', '投放',
+      '投流', '媒介', '内容选题', '种草方案', '达人矩阵', '美妆', '护肤', '彩妆', '成分党', '测评', '口碑',
       '信息流', '聚光', '蒲公英', '人群包', '灵犀', '千川', '内容营销', '私域', '小程序',
       '用户运营', '社群运营', '会员运营', '京东', '天猫', '代运营', 'seeding',
     ],
@@ -47,8 +48,9 @@ export const SCENARIO_TAXONOMY = Object.freeze({
     styleProfile: 'corporate',
     midStarHeavy: true,
     keywords: [
-      '公司介绍', '企业介绍', '品牌简介', '机构介绍', '融资', '商业计划书', '招商',
-      '公司概况', '发展历程', '核心优势', '业务布局', '团队介绍', 'bp', 'corporate', 'profile',
+      '公司介绍', '企业介绍', '企业简介', '品牌简介', '机构介绍', '公司与资质', '资质', '公司实力',
+      '融资', '商业计划书', '招商', '公司概况', '发展历程', '核心优势', '业务布局', '团队介绍',
+      'bp', 'corporate', 'profile',
     ],
   },
   editorial: {
@@ -143,6 +145,8 @@ export function detectScenario(hintText = '', explicitScenario = null) {
 
   let best = null;
   let bestScore = 0;
+  let bestSpecific = null;
+  let bestSpecificScore = 0;
   for (const spec of Object.values(SCENARIO_TAXONOMY)) {
     const hits = [];
     let score = 0;
@@ -153,10 +157,20 @@ export function detectScenario(hintText = '', explicitScenario = null) {
         score += kw.length >= 3 ? 2.0 : 1.2;
       }
     }
+    const cand = { ...spec, confidence: Math.min(1, score / 4), matchedTerms: hits.slice(0, 8) };
     if (score > bestScore) {
       bestScore = score;
-      best = { ...spec, confidence: Math.min(1, score / 4), matchedTerms: hits.slice(0, 8) };
+      best = cand;
     }
+    if (spec.id !== 'pitch' && score > bestSpecificScore) {
+      bestSpecificScore = score;
+      bestSpecific = cand;
+    }
+  }
+  // ADR-050: Concrete domain scenarios (seeding/event/product/data/training/editorial) outrank generic
+  // wrapper "pitch" ("竞标/比稿/提案") unless pitch overwhelmingly dominates (>2x, e.g. pure IMC pitch).
+  if (best?.id === 'pitch' && bestSpecific && bestSpecificScore >= 2.0 && bestScore <= bestSpecificScore * 2.0) {
+    return bestSpecific;
   }
   return best;
 }

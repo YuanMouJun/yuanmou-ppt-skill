@@ -698,7 +698,16 @@ async function gate13AntiHairballGuard(root) {
     }
   }
 
-  // 13c/d for role manuals: each manual <= 9,500 B & zero real test-case phrase leaks
+  // 13c/d/e for role manuals & SKILL.md: byte caps, zero real test-case leaks & host-neutral prompts (ADR-050)
+  const HOST_PRIVATE_PROMPT_RE = /\b(?:ask_question|read_file|send_message|define_subagent|invoke_subagent|image-generator)\b|file:\/\//;
+  const skillMdPath = path.join(root, 'skills', 'yuanmou-ppt', 'SKILL.md');
+  if (existsSync(skillMdPath)) {
+    const skillTxt = await fs.readFile(skillMdPath, 'utf8');
+    const hostHit = skillTxt.match(HOST_PRIVATE_PROMPT_RE);
+    if (hostHit) {
+      issues.push(`G13e host-specific prompt leak "${hostHit[0]}" in skills/yuanmou-ppt/SKILL.md (open-source manuals must stay host-agnostic)`);
+    }
+  }
   const refDir = path.join(root, 'skills', 'yuanmou-ppt', 'references');
   if (existsSync(refDir)) {
     for (const name of await fs.readdir(refDir)) {
@@ -712,6 +721,10 @@ async function gate13AntiHairballGuard(root) {
       const leakHit = txt.match(TEST_CASE_LEAK_RE);
       if (leakHit) {
         issues.push(`G13d real test-case phrase "${leakHit[0]}" leaked into skills/yuanmou-ppt/references/${name}`);
+      }
+      const hostHit = txt.match(HOST_PRIVATE_PROMPT_RE);
+      if (hostHit) {
+        issues.push(`G13e host-specific prompt leak "${hostHit[0]}" in skills/yuanmou-ppt/references/${name} (open-source manuals must stay host-agnostic)`);
       }
     }
   }
