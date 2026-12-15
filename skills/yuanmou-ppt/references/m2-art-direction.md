@@ -73,7 +73,7 @@ node <SKILL_DIR>/scripts/provider_cli.mjs build-blueprint \
   "colorLock": "srgb",
   "chrome": {
     "footer": {
-      "text": "项目名称 · 汇报单位",
+      "text": "",
       "showPageNumber": true,
       "fontSize": 9.5,
       "color": "auto",
@@ -93,6 +93,7 @@ node <SKILL_DIR>/scripts/provider_cli.mjs build-blueprint \
   "sections": [{ "name": "核心策略", "pageIds": ["p02_agenda"] }]
 }
 ```
+- 默认 `chrome.footer.text` 留空仅显动态页码；正式 B2B/咨询长报告或客户 VI 明确要求时再填页脚文字。
 - 务必把 M1 `borrowedDecks` 中的旧方案品牌词加入 `forbiddenTerms`；若客户提供 `.pptx` 母版，增加 `"masterTemplate": { "path": "./inputs/master.pptx" }`。
 - 严禁放宽本地预览图缓存的 2 小时 TTL。
 

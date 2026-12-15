@@ -853,6 +853,7 @@ export async function runPackCapsules({
   blindAuditHostUnsupported = false,
   sanitize = false,
   dropHidden = false,
+  stripNotes = false,
   dbPath = null,
   pagesPath = null,
 }) {
@@ -940,12 +941,16 @@ export async function runPackCapsules({
       isAppendix: rawCap.isAppendix ?? pagePlanMeta.isAppendix,
     });
 
+    const slideLines = slideTxt.split('\n').map((l) => l.trim()).filter(Boolean);
+    const actualTitle = slideLines.find((l) => /[\u4e00-\u9fff]{2,}/.test(l))
+      || slideLines.find((l) => /[a-zA-Z]{3,}/.test(l.replace(/^(?:part|section|chapter)\b/i, '')))
+      || slideLines[0] || '';
     crossAuditSlides.push({
       pageId: rawCap.pageId || pageId,
       pageType,
       isAppendix: appendixFlag,
-      title: pagePlanMeta.title || slideTxt.slice(0, 60),
-      text: `${pagePlanMeta.title || ''}\n${slideTxt}`,
+      title: actualTitle.slice(0, 80),
+      text: slideTxt,
     });
 
     rawCapsulesMeta.push({
@@ -1072,19 +1077,20 @@ export async function runPackCapsules({
     ? mergedConfig.forbiddenTerms
     : (Array.isArray(pagesDoc?.forbiddenTerms) ? pagesDoc.forbiddenTerms : []);
 
-  if (effectiveSanitize || forbiddenTerms.length > 0 || dropHidden) {
+  if (effectiveSanitize || forbiddenTerms.length > 0 || dropHidden || stripNotes) {
     const zipEntries = await readZip(pptxBytes);
-    if (effectiveSanitize || dropHidden) {
+    if (effectiveSanitize || dropHidden || stripNotes) {
       sanitizeReport = sanitizePptxFilesAst(zipEntries, {
         sanitizeComments: effectiveSanitize,
         dropHidden: Boolean(dropHidden),
+        stripNotes: Boolean(stripNotes),
         brandLabel: mergedConfig.brandLabel || 'Yuanmou PPT',
       });
     }
     if (forbiddenTerms.length > 0) {
       forbiddenTermLeaks = scanForbiddenTermsInPptxFiles(zipEntries, forbiddenTerms).matches;
     }
-    if (effectiveSanitize || dropHidden) {
+    if (effectiveSanitize || dropHidden || stripNotes) {
       const entries = [...zipEntries.entries()]
         .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
         .map(([name, data]) => ({ name, data: typeof data === 'string' ? utf8Encode(data) : data }));

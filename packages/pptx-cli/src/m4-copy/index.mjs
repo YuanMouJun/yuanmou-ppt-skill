@@ -427,10 +427,10 @@ export function runValidateCopy({
             !isTableCell &&
             typeof budgetObj?.origCharCount === 'number' &&
             budgetObj.origCharCount >= 20 &&
-            plain.length > Math.max(Math.round(budgetObj.origCharCount * 2.2), 110)
+            plain.length > Math.max(Math.round(budgetObj.origCharCount * 2.2), 180)
           ) {
             warnings.push(
-              `${pageId} slot "${slotLabel}": DENSITY_OVER_TEMPLATE — ${plain.length} chars vs template baseline ~${budgetObj.origCharCount} chars (>2.2x); compress to template rhythm & push detail into speakerNotes`,
+              `${pageId} slot "${slotLabel}": DENSITY_OVER_TEMPLATE — ${plain.length} chars vs template baseline ~${budgetObj.origCharCount} chars (>2.2x); tighten phrasing to preserve visual breathing room`,
             );
           }
           const wrapRes = measureCopyFitAgainstBudget(plain, budgetObj, rawSlotVal, fontRegistry);
@@ -445,7 +445,7 @@ export function runValidateCopy({
             return;
           }
           if (typeof budgetObj?.maxCjkChars === 'number' && plain.length > Math.ceil(budgetObj.maxCjkChars * 1.35) && plain.length >= 16) {
-            const msg = `${pageId}: slot "${slotLabel}" length ${plain.length} chars exceeds locked budget ~${budgetObj.maxCjkChars} chars (trim copy or push detail into speakerNotes)`;
+            const msg = `${pageId}: slot "${slotLabel}" length ${plain.length} chars exceeds locked budget ~${budgetObj.maxCjkChars} chars (tighten copy to keep clean visual fit)`;
             if (strictBudgets) errors.push(msg);
             else warnings.push(msg);
           }
@@ -623,7 +623,11 @@ export function runValidateCopy({
       mdLines.push(`- *演讲备注*：${String(data.speakerNotes).trim()}`);
     }
 
-    const resolvedTitle = stripSemanticMarkup(flattenSlotText(normSlotMap.get('title'))).trim() || String(p.title || '');
+    const titleSlotKey = ['title', 'sectionTitle', 'heading', 'chTitle', 'chapterTitle', 'mainTitle', 'subtitle']
+      .find((k) => stripSemanticMarkup(flattenSlotText(normSlotMap.get(k))).trim());
+    const resolvedTitle = (titleSlotKey ? stripSemanticMarkup(flattenSlotText(normSlotMap.get(titleSlotKey))).trim() : '')
+      || pageTexts.find((t) => /[\u4e00-\u9fff]{2,}|[a-zA-Z]{3,}/.test(t.replace(/^(?:part|section|chapter|0?\d+)\b/i, '')))
+      || String(p.title || '');
     auditSlides.push({
       pageId,
       pageType: p.pageType || 'content',

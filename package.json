@@ -1,7 +1,7 @@
 {
   "name": "@yuanmou/pptx-kit",
-  "version": "1.0.0",
-  "latestHighlights": "4A 6-role physically-isolated PPTX engine, zero-login curated public trial library (13.4K v3.0-audited slides / 1,004 anonymous clusters / 183 visual shells), pure-JS vector PDF extractor & frozen PPTX mount | 4A 六岗物理隔离可编辑 PPTX 引擎、零登录去劣新版公共版式体验库（13,473 页真实 v3.0 星级 / 1,004 套匿名案簇 / 183 套视觉套壳）、纯 JS 矢量 PDF 提取与既有 PPTX 冻结挂载精修",
+  "version": "1.0.1",
+  "latestHighlights": "阅读态提案文案更完整自洽、PowerPoint 动态页码、默认清爽页脚与按需清空备注（--strip-notes）",
   "description": "Agency-grade Editable PPTX Compiler, 1:1 Screenshot/PDF Layout Replica & Cross-Lingual ZH↔EN Deck Engine — 100% browser-isomorphic core, zero npm deps, zero Python",
   "keywords": [
     "ppt-generator",

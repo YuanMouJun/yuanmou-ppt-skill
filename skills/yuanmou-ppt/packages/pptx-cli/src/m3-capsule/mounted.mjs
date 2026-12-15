@@ -151,6 +151,7 @@ export async function runApplyMountedSlide({
   comparePdfOut = null,
   sanitize = false,
   dropHidden = false,
+  stripNotes = false,
   brandLabel = '',
   forbiddenTerms = [],
   strictFinal = false,
@@ -183,6 +184,7 @@ export async function runApplyMountedSlide({
     runGc: Boolean(dropHidden),
     sanitize: Boolean(sanitize),
     dropHidden: Boolean(dropHidden),
+    stripNotes: Boolean(stripNotes),
     brandLabel: brandLabel || 'Yuanmou PPT',
     forbiddenTerms,
     strictFinal: Boolean(strictFinal),
@@ -288,6 +290,7 @@ export async function runRemoveMountedSlide({ workDir, page, outPptx }) {
     writeFileSync(state.workingPptx, packed.pptxBytes);
   }
   state.slideOrder = mounted.slideOrder;
+  state.pageNumberAudit = mounted.pageNumberAudit;
   state.hiddenSlides = computeHiddenSlideIndices(mounted);
   writeFileSync(statePath, JSON.stringify(state, null, 2), 'utf8');
   return { ok: true, outPath: targetOut, ...rem, gcRemoved: packed.gcRemoved };
@@ -304,6 +307,7 @@ export async function runMoveMountedSlide({ workDir, page, toIndex, outPptx }) {
     writeFileSync(state.workingPptx, packed.pptxBytes);
   }
   state.slideOrder = mounted.slideOrder;
+  state.pageNumberAudit = mounted.pageNumberAudit;
   state.hiddenSlides = computeHiddenSlideIndices(mounted);
   writeFileSync(statePath, JSON.stringify(state, null, 2), 'utf8');
   return { ok: true, outPath: targetOut, ...mv };
@@ -340,6 +344,7 @@ export async function runMountedCli(cmd, flags) {
       comparePdfOut: flags['compare-pdf'] ? String(flags['compare-pdf']) : null,
       sanitize: Boolean(flags.sanitize),
       dropHidden: Boolean(flags['drop-hidden']),
+      stripNotes: Boolean(flags['strip-notes']),
       brandLabel: flags['brand-label'] ? String(flags['brand-label']) : String(deckCfg?.brandLabel || ''),
       forbiddenTerms: [...new Set([...(Array.isArray(deckCfg?.forbiddenTerms) ? deckCfg.forbiddenTerms : []), ...cliForbidden])],
       strictFinal: Boolean(flags['strict-final']),

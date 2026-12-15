@@ -283,6 +283,9 @@ function txBodyEl(textLayout, box, tagName = 'p:txBody') {
       return rPr;
     };
 
+    if (r.fieldType === 'slidenum') {
+      return [el('a:fld', { id: '{B6F15528-F159-4107-2D24-88A38E4C1B2A}', type: 'slidenum' }, [makeRPr(), el('a:t', {}, [String(r.text ?? '')])])];
+    }
     const parts = String(r.text ?? '').split('\n');
     const nodes = [];
     for (let i = 0; i < parts.length; i++) {

@@ -1071,6 +1071,7 @@ function resolveText(paragraphs, box, paddingInput, vAlign, ctx, shapeInscribed 
         ...(isAuto ? { autoColor: true } : {}),
         letterSpacingPx: typeof r.letterSpacing === 'number' ? r.letterSpacing : 0,
         ...(spcVal !== undefined ? { spcHundredthsPt: spcVal } : {}),
+        ...(r.fieldType ? { fieldType: r.fieldType } : {}),
       };
     }),
   }));
@@ -2731,7 +2732,7 @@ export function resolveDeckToSceneGraph({ contract, slides, fontRegistry = new F
       const fBottom = typeof footerSpec.bottomPx === 'number' ? footerSpec.bottomPx : 8;
       const fY = Math.max(0, heightPx - fBottom - fHeight);
       const fSize = typeof footerSpec.fontSize === 'number' ? footerSpec.fontSize : 9.5;
-      const fText = String(footerSpec.text ?? contract?.brandLabel ?? '').trim();
+      const fText = String(footerSpec.text ?? '').trim();
 
       // ADR-032 / ADR-041: Single-source multi-point surface sampling + true WCAG dual-ladder chrome color
       const canvasBoxRef = { xPx: 0, yPx: 0, wPx: widthPx, hPx: heightPx };
@@ -2794,7 +2795,8 @@ export function resolveDeckToSceneGraph({ contract, slides, fontRegistry = new F
       const unifiedFooter = adaptChromeColor(baseColor, jointSurfaces.length > 0 ? jointSurfaces : textSample.surfaces, jointOverImage);
 
       const lineRect = { x: fLeft, y: Math.max(0, fY - 3), w: Math.max(40, widthPx - fLeft - fRight), h: 1 };
-      if (footerSpec.borderTopColor && footerSpec.borderTopColor !== 'none') {
+      const hasChromeContent = Boolean(fText || (footerSpec.showPageNumber !== false && slide.slideIndex != null));
+      if (hasChromeContent && footerSpec.borderTopColor && footerSpec.borderTopColor !== 'none') {
         const lineSample = sampleRectSurfaces({ x: fLeft, y: fY, w: Math.max(40, widthPx - fLeft - fRight), h: fHeight });
         const avgLineL = lineSample.surfaces.reduce((acc, s) => acc + relativeLuminance(s), 0) / Math.max(1, lineSample.surfaces.length);
         const isAutoBorder = String(footerSpec.borderTopColor).trim().toLowerCase() === 'auto';
@@ -2831,7 +2833,7 @@ export function resolveDeckToSceneGraph({ contract, slides, fontRegistry = new F
           role: 'pageNum',
           rect: pageRect,
           vAlign: 'middle',
-          paragraphs: [{ align: 'right', runs: [{ text: pageLabel, fontSize: fSize, bold: Boolean(footerSpec.boldPageNumber), color: effPage.color, ...(effPage.autoColor ? { autoColor: true } : {}) }] }],
+          paragraphs: [{ align: 'right', runs: [{ text: pageLabel, ...(!slide.isAppendix ? { fieldType: 'slidenum' } : {}), fontSize: fSize, bold: Boolean(footerSpec.boldPageNumber), color: effPage.color, ...(effPage.autoColor ? { autoColor: true } : {}) }] }],
         });
       }
       for (const fn of footerNodes) {

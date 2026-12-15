@@ -192,8 +192,8 @@ test('Round 12 (ADR-046): scenario-safe craft warnings (CLICHE_REPETITION >=3 vs
   const cleanRes = runValidateCopy({ planPath, slidesDir: path.join(workDir, 'slides') });
   assert.equal(cleanRes.warnings.some((w) => w.includes('CLICHE_REPETITION')), false, '1x legitimate skincare 丝滑 must not warn');
 
-  // 3x "丝滑" + parenthetical meta note + 2x 【...】 + 140-char text wall over 45-char template
-  const denseWall = '【设计亮点】红金主视觉方案（承接官方邀请函）【落地细节】现场分区导览动线清晰，入口设置合影打卡区、签到签语墙与轻互动体验角，主厅预留充足舞台前互动空间并配置专业灯光音响与主持流程协同，确保全员参与顺畅，且全程体验丝滑流畅。';
+  // 3x "丝滑" + parenthetical meta note + 2x 【...】 + >180-char text wall over 45-char template (ADR-049 raised floor 110 -> 180)
+  const denseWall = '【设计亮点】红金主视觉方案（承接官方邀请函）【落地细节】现场分区导览动线清晰，入口设置合影打卡区、签到签语墙与轻互动体验角，主厅预留充足舞台前互动空间并配置专业灯光音响与主持流程协同，同时配备专职导览人员与应急备品保障包，确保入场签到、互动打卡、晚宴开场及抽奖领奖各环节衔接顺畅，全员参与无障碍，且全程体验丝滑流畅，让每位来宾都能轻松融入现场氛围并留下完整纪念回忆。';
   writeFileSync(path.join(workDir, 'slides', 'P01', 'data.json'), JSON.stringify({ schemaVersion: '2.3', pageId: 'P01', slots: { body: denseWall } }), 'utf8');
   writeFileSync(path.join(workDir, 'slides', 'P02', 'data.json'), JSON.stringify({ schemaVersion: '2.3', pageId: 'P02', slots: { body: '签到通道 30 秒丝滑通行。' } }), 'utf8');
   writeFileSync(path.join(workDir, 'slides', 'P03', 'data.json'), JSON.stringify({ schemaVersion: '2.3', pageId: 'P03', slots: { body: '晚宴转场节奏丝滑衔接。' } }), 'utf8');

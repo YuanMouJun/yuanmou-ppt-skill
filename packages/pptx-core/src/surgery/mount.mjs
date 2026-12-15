@@ -752,8 +752,9 @@ export function removeSlideFromMountedPackage(mounted, pageIdOrIndex) {
   files.set('ppt/presentation.xml', utf8Encode(serializeXml(presDoc)));
   files.set('ppt/_rels/presentation.xml.rels', utf8Encode(serializeXml(presRelsDoc)));
   updateAppXmlSlideCount(files, mounted.slideOrder.length);
+  mounted.pageNumberAudit = auditPageNumbers(files, mounted.slideOrder.map((s) => s.slidePart));
 
-  return { removedPageId: entry.pageId, remainingCount: mounted.slideOrder.length };
+  return { removedPageId: entry.pageId, remainingCount: mounted.slideOrder.length, pageNumberAudit: mounted.pageNumberAudit };
 }
 
 /**
@@ -802,8 +803,9 @@ export function moveSlideInMountedPackage(mounted, pageIdOrIndex, targetOneBased
   }
 
   mounted.files.set('ppt/presentation.xml', utf8Encode(serializeXml(presDoc)));
+  mounted.pageNumberAudit = auditPageNumbers(mounted.files, mounted.slideOrder.map((s) => s.slidePart));
 
-  return { pageId: entry.pageId, newSlideIndex: toIdx + 1 };
+  return { pageId: entry.pageId, newSlideIndex: toIdx + 1, pageNumberAudit: mounted.pageNumberAudit };
 }
 
 /**
@@ -900,9 +902,11 @@ export function injectAppendixBadgeAst(slideDoc, badgeText, emuScale = 1) {
 export function sanitizePptxFilesAst(files, {
   sanitizeComments = true,
   dropHidden = false,
+  stripNotes = false,
   brandLabel = 'Yuanmou PPT',
 } = {}) {
   let commentsRemovedCount = 0;
+  let notesRemovedCount = 0;
   const hiddenSlidesDropped = [];
   let coreMetadataReset = false;
   let gcRemoved = [];
@@ -1056,7 +1060,33 @@ export function sanitizePptxFilesAst(files, {
     }
   }
 
-  return { commentsRemovedCount, hiddenSlidesDropped, coreMetadataReset, gcRemoved };
+  if (stripNotes) {
+    for (const part of Array.from(files.keys())) {
+      if (part.startsWith('ppt/notesSlides/')) {
+        files.delete(part);
+        if (!part.includes('/_rels/')) notesRemovedCount++;
+      }
+    }
+    for (const part of Array.from(files.keys())) {
+      if (!part.endsWith('.rels')) continue;
+      const rDoc = parseXml(utf8Decode(files.get(part)));
+      if (!rDoc.root) continue;
+      const before = rDoc.root.children.length;
+      rDoc.root.children = rDoc.root.children.filter((c) => c.type !== 'element' || c.name !== 'Relationship' || (!String(c.attrs.Type || '').toLowerCase().includes('notesslide') && !String(c.attrs.Target || '').toLowerCase().includes('notesslide')));
+      if (rDoc.root.children.length !== before) files.set(part, utf8Encode(serializeXml(rDoc)));
+    }
+    const ctNotesBytes = files.get('[Content_Types].xml');
+    if (ctNotesBytes) {
+      const ctDoc = parseXml(utf8Decode(ctNotesBytes));
+      if (ctDoc.root) {
+        const before = ctDoc.root.children.length;
+        ctDoc.root.children = ctDoc.root.children.filter((c) => c.type !== 'element' || c.name !== 'Override' || !String(c.attrs.PartName || '').toLowerCase().includes('/notesslides/'));
+        if (ctDoc.root.children.length !== before) files.set('[Content_Types].xml', utf8Encode(serializeXml(ctDoc)));
+      }
+    }
+  }
+
+  return { commentsRemovedCount, notesRemovedCount, hiddenSlidesDropped, coreMetadataReset, gcRemoved };
 }
 
 /**
@@ -1475,10 +1505,11 @@ export async function linkCapsulesWithMasterTemplate(capsules, masterPptxBytes, 
   // Prune orphaned media/notes/charts left behind by removed sample slides while preserving masters/layouts/theme
   pruneUnreachableOpcParts(files);
 
-  if (deckMeta.sanitize) {
+  if (deckMeta.sanitize || deckMeta.stripNotes) {
     sanitizePptxFilesAst(files, {
-      sanitizeComments: true,
+      sanitizeComments: Boolean(deckMeta.sanitize),
       dropHidden: Boolean(deckMeta.dropHidden),
+      stripNotes: Boolean(deckMeta.stripNotes),
       brandLabel: deckMeta.brandLabel || 'Yuanmou PPT',
     });
   }
@@ -1505,15 +1536,17 @@ export async function packMountedPackage(mounted, {
   runGc = false,
   sanitize = false,
   dropHidden = false,
+  stripNotes = false,
   brandLabel = 'Yuanmou PPT',
   forbiddenTerms = [],
   strictFinal = false,
 } = {}) {
   let sanitization = null;
-  if (sanitize || dropHidden) {
+  if (sanitize || dropHidden || stripNotes) {
     sanitization = sanitizePptxFilesAst(mounted.files, {
       sanitizeComments: Boolean(sanitize),
       dropHidden: Boolean(dropHidden),
+      stripNotes: Boolean(stripNotes),
       brandLabel,
     });
     if (sanitization.hiddenSlidesDropped.length > 0) {
