@@ -120,7 +120,37 @@ function extractFontsToVerify(patch) {
   return [...out];
 }
 
-export async function runMountPptx({ inPptx, workDir }) {
+function writeMountedDeckOutlineMarkdown(mounted, outPath, sourcePptx) {
+  const slideMetaByPart = new Map((mounted.meta?.slides || []).map((s) => [s.partPath, s]));
+  const lines = [
+    `# Mounted Deck Full-Text & Visual Inventory (${mounted.slideOrder.length} slides)`,
+    '',
+    `> Source: \`${path.basename(sourcePptx)}\` · Canvas: ${mounted.canvas?.proportionalWidthPx ?? 1280}×720 · Read this full outline + \`snapshots/before_overview_sheet_*.png\` before editing ANY slide so narrative, timestamps, figures & photos stay 100% coherent across the whole deck.`,
+    '',
+  ];
+  for (const entry of mounted.slideOrder || []) {
+    const meta = slideMetaByPart.get(entry.slidePart) || { textAnchors: [], tableAnchors: [], imageAnchors: [], comments: [], hidden: false };
+    const texts = (meta.textAnchors || []).map((t) => String(t.text || '').replace(/\s+/g, ' ').trim()).filter(Boolean);
+    const title = texts[0] ? texts[0].slice(0, 70) : '(Untitled / Visual Slide)';
+    lines.push(`## ${entry.pageId} (Slide ${String(entry.slideIndex).padStart(2, '0')})${meta.hidden ? ' [HIDDEN]' : ''} — ${title}`);
+    for (const t of texts.slice(1, 7)) lines.push(`- ${t.length > 140 ? `${t.slice(0, 140)}…` : t}`);
+    for (const tbl of meta.tableAnchors || []) {
+      const hdr = Array.isArray(tbl.cells?.[0]) ? tbl.cells[0].join(' | ') : '';
+      lines.push(`- [Table #${tbl.id} ${tbl.rowCount}×${tbl.colCount}] ${hdr}`);
+      for (const row of (tbl.cells || []).slice(1, 4)) lines.push(`  - ${row.join(' | ')}`);
+    }
+    if ((meta.imageAnchors || []).length > 0) {
+      const imgDesc = meta.imageAnchors.map((im) => `#${im.id}${im.rect ? `(${im.rect.w}×${im.rect.h}@${im.rect.x},${im.rect.y})` : ''}`).join(', ');
+      lines.push(`- [Images (${meta.imageAnchors.length})] ${imgDesc}`);
+    }
+    for (const cm of meta.comments || []) lines.push(`- [Comment · ${cm.author}] ${cm.text}`);
+    lines.push('');
+  }
+  writeFileSync(outPath, lines.join('\n'), 'utf8');
+  return outPath;
+}
+
+export async function runMountPptx({ inPptx, workDir, renderOverview = true }) {
   const absIn = path.resolve(inPptx);
   const absWork = path.resolve(workDir);
   return withMountLock(absWork, async () => {
@@ -132,7 +162,7 @@ export async function runMountPptx({ inPptx, workDir }) {
     const sourceSha256 = sha256Hex(bytes);
     const mounted = await mountPptxToCapsules(bytes);
 
-    // ADR-055: Extract visual skin (`skin_deck.json`) + optional shared full-bleed backdrop
+    // ADR-055 / ADR-056: Extract visual skin (`skin_deck.json`) + full-deck outline (`deck_outline.md`)
     const skinInfo = extractMountedSkin(mounted);
     let sharedBackdropPath = null;
     if (skinInfo.sharedBackdrop?.bytes) {
@@ -142,6 +172,47 @@ export async function runMountPptx({ inPptx, workDir }) {
     }
     const skinDeckPath = path.join(absWork, 'skin_deck.json');
     writeFileSync(skinDeckPath, JSON.stringify(skinInfo.skinDeck, null, 2), 'utf8');
+    const deckOutlinePath = writeMountedDeckOutlineMarkdown(mounted, path.join(absWork, 'deck_outline.md'), absIn);
+
+    // ADR-056: Single-pass whole-deck render -> `snapshots/<pageId>_before.png` + 4-slides/sheet `before_overview_sheet_*.png`
+    let beforeOverviewSheets = [];
+    let beforeRenderTier = 'skipped';
+    if (renderOverview && mounted.slideOrder.length > 0) {
+      const snapDir = path.join(absWork, 'snapshots');
+      const tmpRenderDir = path.join(snapDir, '.mount_render_tmp');
+      mkdirSync(snapDir, { recursive: true });
+      const slidePngPaths = new Array(mounted.slideOrder.length);
+      beforeRenderTier = 'tier2-schematic-png';
+      try {
+        const env = checkEnvironment();
+        if (env.renderTier === 'tier1-libreoffice') {
+          const res = renderPptxToPngsTier1(frozenCopy, tmpRenderDir, { expectedSlideCount: mounted.slideOrder.length });
+          if (res.pngPaths?.length === mounted.slideOrder.length) {
+            for (let i = 0; i < res.pngPaths.length; i++) slidePngPaths[i] = res.pngPaths[i];
+            beforeRenderTier = 'tier1-libreoffice';
+          }
+        }
+      } catch { /* fallback to schematic PNGs below */ }
+      const overviewInputs = [];
+      for (let i = 0; i < mounted.slideOrder.length; i++) {
+        const entry = mounted.slideOrder[i];
+        const dstPng = path.join(snapDir, `${entry.pageId}_before.png`);
+        if (slidePngPaths[i] && existsSync(slidePngPaths[i])) {
+          copyFileSync(slidePngPaths[i], dstPng);
+        } else {
+          const xmlBytes = mounted.files.get(entry.slidePart);
+          const xmlStr = xmlBytes ? new TextDecoder().decode(xmlBytes) : '';
+          writeFileSync(dstPng, renderSlideXmlToSchematicPng(xmlStr, mounted.canvas?.proportionalWidthPx ?? 1280, 720));
+        }
+        overviewInputs.push({ pageId: entry.pageId, slideIndex: i + 1, renderedPngPath: dstPng, refPngPath: null });
+      }
+      try { rmSync(tmpRenderDir, { recursive: true, force: true }); } catch { /* ignore */ }
+      beforeOverviewSheets = buildQaOverviewSheets({
+        compareSheets: overviewInputs,
+        outDir: snapDir,
+        filePrefix: 'before_overview_sheet',
+      });
+    }
 
     const state = {
       schemaVersion: '2.3',
@@ -149,8 +220,11 @@ export async function runMountPptx({ inPptx, workDir }) {
       sourceSha256,
       workingPptx: frozenCopy,
       skinDeckPath,
+      deckOutlinePath,
       sharedBackdropPath,
       transparentOverMaster: skinInfo.transparentOverMaster,
+      beforeRenderTier,
+      beforeOverviewSheets,
       canvas: mounted.canvas,
       slideOrder: mounted.slideOrder,
       embeddedFonts: mounted.embeddedFonts,
@@ -196,20 +270,28 @@ async function renderMountedSingleSlidePng(mounted, pageId, slideXml, outPngPath
   return tier;
 }
 
-export async function runCheckoutPptx({ workDir, page, outPath }) {
-  const { mounted } = await hydrateMountedFromState(workDir);
+export async function runCheckoutPptx({ workDir, page, outPath, forceRender = false, noRender = false }) {
+  const { state, mounted } = await hydrateMountedFromState(workDir);
   const co = checkoutMountedSlide(mounted, page);
 
   const snapDir = path.join(path.resolve(workDir), 'snapshots');
   mkdirSync(snapDir, { recursive: true });
   const beforeSnapshotPath = path.join(snapDir, `${co.pageId}_before.png`);
-  const renderTier = await renderMountedSingleSlidePng(mounted, co.pageId, co.slideXml, beforeSnapshotPath, snapDir);
+  let renderTier = state.beforeRenderTier || 'reused';
+  let reusedBeforeSnapshot = false;
+  if (!noRender && (forceRender || !existsSync(beforeSnapshotPath))) {
+    renderTier = await renderMountedSingleSlidePng(mounted, co.pageId, co.slideXml, beforeSnapshotPath, snapDir);
+  } else if (existsSync(beforeSnapshotPath)) {
+    reusedBeforeSnapshot = true;
+  } else {
+    renderTier = 'skipped';
+  }
 
   if (outPath) {
     mkdirSync(path.dirname(path.resolve(outPath)), { recursive: true });
-    writeFileSync(outPath, JSON.stringify({ ...co, beforeSnapshotPath, renderTier }, null, 2), 'utf8');
+    writeFileSync(outPath, JSON.stringify({ ...co, beforeSnapshotPath: existsSync(beforeSnapshotPath) ? beforeSnapshotPath : null, renderTier, reusedBeforeSnapshot }, null, 2), 'utf8');
   }
-  return { ok: true, ...co, beforeSnapshotPath, renderTier };
+  return { ok: true, ...co, beforeSnapshotPath: existsSync(beforeSnapshotPath) ? beforeSnapshotPath : null, renderTier, reusedBeforeSnapshot };
 }
 
 export async function runApplyMountedSlide({
@@ -709,10 +791,10 @@ export async function runMountedCli(cmd, flags) {
   if (cmd === 'mount') {
     const inPptx = String(flags.in || flags.pptx || '');
     if (!inPptx) throw new Error('mount requires --in <source.pptx> --work <dir>');
-    return runMountPptx({ inPptx, workDir });
+    return runMountPptx({ inPptx, workDir, renderOverview: !flags['no-render'] });
   }
   if (cmd === 'checkout') {
-    return runCheckoutPptx({ workDir, page: flags.page ? String(flags.page) : '1', outPath: flags.out ? String(flags.out) : undefined });
+    return runCheckoutPptx({ workDir, page: flags.page ? String(flags.page) : '1', outPath: flags.out ? String(flags.out) : undefined, forceRender: Boolean(flags['force-render']), noRender: Boolean(flags['no-render']) });
   }
   if (cmd === 'apply') {
     const patchPath = String(flags.patch || flags.in || '');

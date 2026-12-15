@@ -1043,7 +1043,7 @@ export function buildLabeledRowGridPng({ rows = [], outPath, cellW = 320, cellH 
  * ADR-047: Stitch 4 slides per HD QA overview contact sheet (`qa_overview_sheet_NN.png`, 640x360/cell)
  * reusing `buildLabeledRowGridPng`, cutting M5 image reads on 25-slide decks from 25-33 PNGs down to 7 sheets.
  */
-export function buildQaOverviewSheets({ compareSheets = [], outDir, slidesPerSheet = 4, cellW = 640, cellH = 360 }) {
+export function buildQaOverviewSheets({ compareSheets = [], outDir, slidesPerSheet = 4, cellW = 640, cellH = 360, filePrefix = 'qa_overview_sheet' }) {
   if (!Array.isArray(compareSheets) || compareSheets.length === 0) return [];
   const perSheet = Math.max(1, Math.min(6, Number(slidesPerSheet) || 4));
   const sheets = [];
@@ -1069,7 +1069,7 @@ export function buildQaOverviewSheets({ compareSheets = [], outDir, slidesPerShe
             path: s.renderedPngPath && existsSync(s.renderedPngPath) ? s.renderedPngPath : null,
           })),
         }));
-    const outPath = path.resolve(outDir, `qa_overview_sheet_${String(sheetIdx).padStart(2, '0')}.png`);
+    const outPath = path.resolve(outDir, `${filePrefix}_${String(sheetIdx).padStart(2, '0')}.png`);
     const built = buildLabeledRowGridPng({ rows, outPath, cellW, cellH });
     if (built) sheets.push({ sheetIndex: sheetIdx, path: built.outPath, width: built.width, height: built.height, mode: hasAnyRef ? 'ref_vs_rendered' : 'rendered_grid', pageIds: chunk.map((s) => s.pageId) });
   }

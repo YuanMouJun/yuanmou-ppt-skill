@@ -1,7 +1,7 @@
 {
   "name": "@yuanmou/pptx-kit",
-  "version": "1.0.7",
-  "latestHighlights": "Human-first existing PPTX revision architecture (ADR-055): in-place apply with cells/rect/fontSwap+real font renderability gate, skin_deck+transparent master inheritance, lock-verified insert --capsule --replace closing raw hand-draw backdoors, .mount.lock mutex & pack --mounted cold-start M5 blind audit. | 既有 PPTX 改稿人类直觉三步架构升级（ADR-055）：保版式原位 apply 补齐表内容/图坐标与跨平台真字体验真、重做页走原稿视觉皮肤+透明母版继承与锁骨 insert --capsule --replace 彻底堵死裸手绘后门、全案换字体/跨页改词/边缘校页码归阿康串行执行、并接通 pack --mounted 冷启动 M5 盲审闭环。",
+  "version": "1.0.8",
+  "latestHighlights": "Fix duplicate <?xml declaration causing blank slides on insert --capsule, upgrade mount with single-pass whole-deck before_overview_sheet_*.png + deck_outline.md (18x faster & full cross-slide awareness), require customer layout board approval for any >=1 redone/new slide & enforce in-place photo/copy sync. | 修复 insert --capsule 双 XML 声明导致的合包白屏 Bug，升级 mount 一次整包渲染全案原稿总览拼板与 deck_outline.md（提速 18 倍并确保哪怕改 1 页也通览全案上下文与旧图），取消重做选版页数门槛（凡重做/新增 >=1 页一律先呈选版看板），并强化原位改文案同步核换冲突旧图与防标题溢框。",
   "description": "Agency-grade Editable PPTX Compiler, 1:1 Screenshot/PDF Layout Replica & Cross-Lingual ZH↔EN Deck Engine — 100% browser-isomorphic core, zero npm deps, zero Python",
   "keywords": [
     "ppt-generator",

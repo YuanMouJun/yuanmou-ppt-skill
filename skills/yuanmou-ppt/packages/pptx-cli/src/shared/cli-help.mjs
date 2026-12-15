@@ -222,15 +222,15 @@ export const DECK_CLI_HELP = Object.freeze({
     example: 'node scripts/deck_cli.mjs pdf-extract-layout --in ref.pdf --out YuanMouPPT/pdf-vector --pages 1-3',
   },
   mount: {
-    summary: '[Nelson Mounted Edit] Mount existing .pptx into frozen workspace, exporting sourceSha256 & visual skin_deck.json.',
-    usage: 'deck_cli.mjs mount --in <source.pptx> --work <YuanMouPPT/mounted>',
-    flags: ['--in, --pptx <file>  Source .pptx (required)', '--work, --out <dir>  Mount workspace dir (default: YuanMouPPT/mounted)'],
+    summary: '[Nelson Mounted Edit] Mount existing .pptx into frozen workspace, exporting sourceSha256, skin_deck.json, full deck_outline.md & single-pass before_overview_sheet_*.png.',
+    usage: 'deck_cli.mjs mount --in <source.pptx> --work <YuanMouPPT/mounted> [--no-render]',
+    flags: ['--in, --pptx <file>  Source .pptx (required)', '--work, --out <dir>  Mount workspace dir (default: YuanMouPPT/mounted)', '--no-render          Skip single-pass whole-deck before-overview render'],
     example: 'node scripts/deck_cli.mjs mount --in client.pptx --work YuanMouPPT/mounted',
   },
   checkout: {
-    summary: '[Nelson Mounted Edit] Export editable textAnchors, tableAnchors (with cells), imageAnchors (with rect) & comments for one slide.',
-    usage: 'deck_cli.mjs checkout --work <YuanMouPPT/mounted> --page <pageId> [--out slide.json]',
-    flags: ['--work <dir>         Mounted workspace dir', '--page <id>          Stable pageId (e.g. p03) or 1-based index', '--out <path>         Optional JSON output file'],
+    summary: '[Nelson Mounted Edit] Export editable textAnchors, tableAnchors (with cells), imageAnchors (with rect) & comments for one slide (reuses mount snapshot instantly).',
+    usage: 'deck_cli.mjs checkout --work <YuanMouPPT/mounted> --page <pageId> [--out slide.json] [--force-render]',
+    flags: ['--work <dir>         Mounted workspace dir', '--page <id>          Stable pageId (e.g. p03) or 1-based index', '--out <path>         Optional JSON output file', '--force-render       Re-render before snapshot even if already cached by mount'],
     example: 'node scripts/deck_cli.mjs checkout --work YuanMouPPT/mounted --page p03 --out YuanMouPPT/mounted/p03.json',
   },
   apply: {

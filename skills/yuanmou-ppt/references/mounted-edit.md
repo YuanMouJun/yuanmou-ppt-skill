@@ -1,4 +1,4 @@
-# 既有 `.pptx` 改稿手册（阿康 Nelson 按需懒加载 · `mounted-edit.md` · v1.0.7）
+# 既有 `.pptx` 改稿手册（阿康 Nelson 按需懒加载 · `mounted-edit.md` · v1.0.8）
 
 > **核心分工红线（人类改 PPT 思维总则 H0）**：
 > - **保版式原位改（文字/图/表）、全局换字体、跨页改口径、删移页、单口串行写盘** -> 全部由 **Nelson** 直接执行（文字大改可先让 **Nora** 出定稿），**物理禁止叫 M3 视觉设计师 Luna 碰「要保留原版式」的页**！
@@ -8,29 +8,31 @@
 
 ## 五步自然改稿流程
 
-### 1. 接稿验真与分篮（绝不冲掉用户手改）
+### 1. 接稿验真、全案通览与分篮（绝不冲掉用户手改，改 1 页也必看全案）
 - 先比对目标 `.pptx` SHA-256 与同目录上次交付回执（`*.pptx.receipt.json`）：
   - **完全一致（未在 WPS/PowerPoint 外改）**：直接复改原 `YuanMouPPT/` 工程（纯改文案/换字体由 Nelson 改后直编封包，免惊动 Luna）；
   - **不一致或外部来稿**：必须冻结挂载，**严禁回写过时 `YuanMouPPT/` 冲掉用户手改**：
     ```bash
     node <SKILL_DIR>/scripts/deck_cli.mjs mount --in <target.pptx> --work YuanMouPPT/mounted
     ```
-    自动输出 `sourceSha256`、`YuanMouPPT/mounted/skin_deck.json`（含原稿色板、主字体、`transparentOverMaster` 或导出的共享底图 `skin_backdrop.*` 与页脚）及稳定 `pageId`（`p01`, `p02`...）。
+    自动一次整包输出：`sourceSha256`、`YuanMouPPT/mounted/skin_deck.json`（含色板、主字体、`transparentOverMaster` 或共享底图 `skin_backdrop.*`、页脚与 `zeroPaddedPageNum` 风格）、**全案文字/表格/配图总览 `YuanMouPPT/mounted/deck_outline.md`**、以及整包 1 次渲染生成的 **4 页/张原稿总览拼板 `YuanMouPPT/mounted/snapshots/before_overview_sheet_*.png`**（含单页 `snapshots/pXX_before.png`，后续 `checkout` 直接秒级复用）。
+- **接稿必看全案上下文（防前后断层与旧图漏换）**：哪怕只改 1 页，Nelson 必须先通读 `deck_outline.md` 并浏览 `snapshots/before_overview_sheet_*.png`，摸清全案时间线/数字口径与每页原配图，再把客户反馈拆入三篮：**① 保版式原位改页 / ② 换版型重做或新增页 / ③ 全局换字体、跨页替换词与删移页**。
 - 若客户附带新参考图文件夹，先派 **Echo** 跑 `collect-assets --contact-sheet` 筛掉水印/脏图。
-- 将客户反馈拆入三篮：**① 保版式原位改页 / ② 换版型重做或新增页 / ③ 全局换字体、跨页替换词与删移页**。
 
 ### 2. 若需全局换字体：先验真再写入 `skin_deck.json`
 - `apply` 的 `fontSwap` 会自动调用跨平台字体验真（拦截未安装字体及 macOS `MobileAsset .ttc` 白块险情，如 `Yuanti SC`）。确认可用新字体后，先更新 `YuanMouPPT/mounted/skin_deck.json` 的 `fonts`，让重做页直接带新字体编译。
 
 ### 3. 备料并行（严禁多方并发写 `mounted.pptx`！）
-- **篮 ①（保版式页）**：Nelson 逐页 `checkout`（现已含 `tableAnchors.cells` 与 `imageAnchors.rect`）并备好单页 `patch.json`：
+- **篮 ①（保版式页 · 改文案必同步查旧图与标题长度）**：Nelson 逐页 `checkout`（自动秒级复用 `mount` 的 `before.png`，含 `tableAnchors.cells` 与 `imageAnchors.rect`）并备好单页 `patch.json`：
   ```bash
   node <SKILL_DIR>/scripts/deck_cli.mjs checkout --work YuanMouPPT/mounted --page p08 --out YuanMouPPT/mounted/p08.json
   ```
-- **篮 ②（重做/新增页）**：
-  - **M2 Leo** 读 `YuanMouPPT/mounted/skin_deck.json` 锁原稿色系与明暗选版（**重做 `>= 3` 页先呈选版看板给客户确认**）；
-  - **M3 Luna** 3A 锁骨（若 `mountedSkin.transparentOverMaster: true`，单页设 `background: "transparent"` 透出原母版；若 `hasSharedBackdrop: true`，复用 `skin_backdrop.*`）；
-  - **M4 Nora** 3B 填词 → `build-slide --deck YuanMouPPT/mounted/skin_deck.json --require-lock` 产出 `lockVerified: true && health.ok: true` 的 `capsule.json`。
+  - **图文一致性硬检**：凡改写某页玩法/场景/主题文案，必须对照 `before_overview_sheet_*.png` / `pXX_before.png` 核查同页旧图；若旧图残留已删除玩法词、旧案文字或矛盾场景（如文案改“不走红毯”但旧图在走红毯），**必须在同一 `patch.json` 的 `imagePatches` 同步换图，严禁只改字不换旧图**；
+  - **单行标题防溢框**：原位替换单行标题或窄卡片文字时，字符数严控不超过原文本长度（或微调字号），杜绝折行压框。
+- **篮 ②（重做/新增页 · 凡新增或重做 `>= 1` 页一律先给客户选版）**：
+  - **M2 Leo** 读 `YuanMouPPT/mounted/skin_deck.json` 锁原稿色系与明暗选版，审完候选接触表后**一律将选版看板原生呈递给客户挑版确认**（哪怕仅重做/新增 1 页也必须先经客户选版，除非客户明确授权免选）；
+  - 客户定版后交 **M3 Luna** 3A 锁骨（若 `mountedSkin.transparentOverMaster: true` 设 `background: "transparent"` 透出原母版；若 `hasSharedBackdrop: true` 复用 `skin_backdrop.*`；按 `zeroPaddedPageNum` 对齐个位页码前导零）；
+  - **M4 Nora** 3B 填词（对照 `deck_outline.md` 保证全案时间/数字口径前后咬合）→ `build-slide --deck YuanMouPPT/mounted/skin_deck.json --require-lock` 产出 `lockVerified: true && health.ok: true` 的 `capsule.json`。
 
 ### 4. Nelson 单口串行写入（锁死稳定 `pageId`，禁传数字页码！）
 严格按以下 **4 步安全顺序**串行提交（引擎内置 `.mount.lock` 防并发损坏）：

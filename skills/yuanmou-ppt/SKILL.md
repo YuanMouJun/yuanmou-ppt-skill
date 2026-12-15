@@ -1,6 +1,6 @@
 ---
 name: yuanmou-ppt
-version: 1.0.7
+version: 1.0.8
 description: All-in-One Editable PPTX Compiler, 1:1 Screenshot/PDF Layout Replica & 4A Agency 6-Role Deck Engine (v1.0.0) — Mother Agent (AE) + 6 Physically-Isolated Roles (M0 Intern / M1 Strategy Director / M2 Art Director / M3 Visual Designer 3A Skeleton Lock / M4 Copy Director 3B Clean-Context Copy Polish / M5 QA Director) with Cryptographic Layout Lock & Full Typography Gene Inheritance, Pure-Text >=3 Reference-Deck Borrowing, Dual-Layer True Lazy Loading, Full-Library CJK Bigram FTS5 + Within-Scenario 4-Factor RecSys, Pure-JS Vector PDF Extractor, 6 Commercial Vector Macros, Client VI Master Grafting & Unified deck.json. Pure Node.js >=22.5 ESM, 0 npm deps, 0 Python.
 ---
 
@@ -45,7 +45,7 @@ description: All-in-One Editable PPTX Compiler, 1:1 Screenshot/PDF Layout Replic
 2. **只做某几页（1–5 页局部或既有 `.pptx` 补页）** -> 轻量快车道：已给清文字跳过 M1 直进 `M2` -> `M3(3A)` -> `M4(3B)` -> `M3` 编译 -> `M5`；补页用 `M3` `mount / insert / apply`。
 3. **用户丢来好模板截图 + 新内容** -> 跳过 M0/M1/M2：1 句确认「沿用截图配色还是换品牌 VI 色」-> `M3`（3A `inspect-ref` + `lock-layout`）-> `M4`（3B 纯文本填槽洗净旧字）-> `M3` `build-slide --replica --require-lock` -> `M5` 对比盲审。
 4. **`.pdf` 文件** -> 作内容素材（走场景 1）或作 1:1 复刻标杆（矢量 PDF 直进 `M3` `pdf-extract-layout`，严禁 LibreOffice 中转；扫描 PDF 按场景 3）。
-5. **既有 `.pptx` 文件** -> ① 素颜整案重排（M0 -> 场景 1/2）；② 借客户母版（`deck.json` `masterTemplate`）；③ 局部/混合改稿（**懒加载 `references/mounted-edit.md`**）：Nelson 先验 SHA-256 判真分篮，**禁 Luna 碰保版式页**；保版式原位 `apply`、全局换字体/改词/删移页归 Nelson 单口串行提交；重做页读 `skin_deck.json` 走 **Leo 选版（`>=3` 页先给客户选）-> Luna 3A 锁骨 -> Nora 3B -> `insert --capsule --replace`**；改 `>=3` 页或含重做走 `pack --mounted` + 冷启动 Max 盲审。
+5. **既有 `.pptx` 文件** -> ① 素颜重排（M0 -> 场景 1/2）；② 借客户母版（`masterTemplate`）；③ 局部/混合改稿（**懒加载 `references/mounted-edit.md`**）：Nelson 验 SHA-256 并通览 `deck_outline.md` 与原稿拼板，**禁 Luna 碰保版式页**；保版式 `apply`（同步核换旧图）、全案换字/删移页归 Nelson 串行提交；凡重做/新增（`>=1` 页）必走 **Leo 选版看板确认 -> Luna 3A -> Nora 3B -> `insert --capsule --replace`**；改 `>=3` 页或含重做进冷启动 Max 盲审。
 
 ## 4. 不可违背全局底线
 - **两段物理锁骨与权责边界**：3A 只做 1:1 视觉外框与空白槽位锁死 `layout.lock.json`（优先 `extract-pptx-layout` 源件提取）；3B `data.json` 物理禁改外框几何/底色/边框/字体族，放开框内文本排版控制（缺省自动继承模板基线），靠 `repeat` / `table.rows` 弹性增删平行模块。

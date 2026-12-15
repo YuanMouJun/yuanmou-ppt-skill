@@ -162,6 +162,8 @@ export function extractMountedSkin(mounted) {
   const latinCounts = new Map();
   const footerCounts = new Map();
   const backdropCounts = new Map();
+  let zeroPaddedHits = 0;
+  let unpaddedSingleDigitHits = 0;
 
   for (const entry of sampleEntries) {
     const sBytes = files.get(entry.slidePart);
@@ -187,7 +189,9 @@ export function extractMountedSkin(mounted) {
       const hRatio = Number(ext.attrs.cy || 0) / heightEmu;
       if (yRatio <= 0.85 || hRatio >= 0.09) continue;
       const txt = findAll(sp, 'a:t').map((t) => getTextContent(t)).join('').trim();
-      if (txt && txt.length >= 4 && !/^\d{1,3}$/.test(txt)) {
+      if (/^0[1-9]$/.test(txt)) zeroPaddedHits++;
+      else if (/^[1-9]$/.test(txt)) unpaddedSingleDigitHits++;
+      else if (txt && txt.length >= 4 && !/^\d{1,3}$/.test(txt)) {
         footerCounts.set(txt, (footerCounts.get(txt) || 0) + 1);
       }
     }
@@ -268,6 +272,7 @@ export function extractMountedSkin(mounted) {
       recommendedSlideBackground: transparentOverMaster ? 'transparent' : bgHex,
       hasSharedBackdrop: Boolean(sharedBackdrop),
       sharedBackdropPath: null,
+      zeroPaddedPageNum: zeroPaddedHits > unpaddedSingleDigitHits,
     },
     chrome: {
       footer: {
@@ -698,7 +703,8 @@ export async function insertCapsuleIntoMountedPackage(
       }
     }
     enforceChildOrder(sDoc.root);
-    slideXmlStr = `${XML_DECL}${serializeXml(sDoc)}`;
+    const serialized = serializeXml(sDoc);
+    slideXmlStr = serialized.startsWith('<?xml') ? serialized : `${XML_DECL}${serialized}`;
   }
 
   const newSlidePart = `ppt/slides/slide${nextSlideNum}.xml`;

@@ -203,17 +203,25 @@ test('ADR-055.4: End-to-end mounted revision (skin_deck + checkout cells/rect + 
     const { pptxPath, imgPath } = await buildSampleMountedPptx(tmp);
     const workDir = path.join(tmp, 'YuanMouPPT', 'mounted');
 
-    // 1. Mount exports sourceSha256 + skin_deck.json (with heightPx locked to 720)
+    // 1. Mount exports sourceSha256 + skin_deck.json (heightPx=720 + zeroPaddedPageNum) + full deck_outline.md + single-pass before_overview_sheet_*.png
     const mRes = await runMountPptx({ inPptx: pptxPath, workDir });
     assert.equal(mRes.ok, true);
     assert.match(mRes.sourceSha256, /^[0-9a-f]{64}$/);
     assert.equal(fs.existsSync(mRes.skinDeckPath), true);
+    assert.equal(fs.existsSync(mRes.deckOutlinePath), true);
+    const outlineMd = fs.readFileSync(mRes.deckOutlinePath, 'utf8');
+    assert.ok(outlineMd.includes('旧表述首屏标题') && outlineMd.includes('第二页 旧表述 详情') && outlineMd.includes('第三页 旧表述 收尾'));
+    assert.ok(Array.isArray(mRes.beforeOverviewSheets) && mRes.beforeOverviewSheets.length >= 1);
+    assert.equal(fs.existsSync(mRes.beforeOverviewSheets[0].path), true);
+    assert.equal(fs.existsSync(path.join(workDir, 'snapshots', 'p02_before.png')), true);
     const skinDeck = JSON.parse(fs.readFileSync(mRes.skinDeckPath, 'utf8'));
     assert.equal(skinDeck.canvas.heightPx, 720);
+    assert.equal(skinDeck.mountedSkin.zeroPaddedPageNum, true);
 
-    // 2. Checkout returns enriched tableAnchors.cells & imageAnchors.rect
+    // 2. Checkout returns enriched tableAnchors.cells & imageAnchors.rect and reuses mount's before snapshot instantly
     const co = await runCheckoutPptx({ workDir, page: 'p02' });
     assert.equal(co.ok, true);
+    assert.equal(co.reusedBeforeSnapshot, true);
     assert.equal(co.tableAnchors.length, 1);
     assert.deepEqual(co.tableAnchors[0].cells[0], ['栏目', '说明']);
     assert.equal(co.tableAnchors[0].cells[1][1], '旧表述内容A');
@@ -275,6 +283,11 @@ test('ADR-055.4: End-to-end mounted revision (skin_deck + checkout cells/rect + 
     assert.equal(repRes.replacedPageId, 'p02');
     assert.equal(repRes.pageId, 'p02');
     assert.equal(repRes.slideCount, 3);
+
+    // ADR-056 regression lock: replaced slideXml MUST contain strictly ONE <?xml declaration (never duplicate!)
+    const zAfterReplace = await readZip(new Uint8Array(fs.readFileSync(path.join(workDir, 'mounted.pptx'))));
+    const repXml = utf8Decode(zAfterReplace.get(repRes.slidePart));
+    assert.equal((repXml.match(/<\?xml\b/g) || []).length, 1, `Expected strictly 1 XML declaration in ${repRes.slidePart}, got:\n${repXml.slice(0, 160)}`);
 
     // 6. Deck-wide apply --page all: fontSwap (with theme1.xml Hans) + textReplacements (excluding p02) + edge-only renumberStatic
     const deckPatchPath = path.join(workDir, 'deck_patch.json');
