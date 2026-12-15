@@ -855,3 +855,13 @@
   - *Changing internal machine JSON filenames (`pages.json`, `deck.json`, `asset_manifest.json`) by locale*: would fragment CLI inter-role contracts across every subcommand for zero user benefit; only user-facing deliverables are localized.
   - *Adding platform-specific `if (host === ...)` branches into open-source `SKILL.md`*: bloats prompt budget and couples open-source skill to specific agent vendors.
 - **Anti-Regression Guardrails**: `G13e` host-neutrality guard in `scripts/dev_gate.mjs`, `tests/round16-host-neutral-and-public-trial-isolation.test.mjs`, live public-trial `search-shells --scenario seeding` verification, `npm run gate:push` (`G01`–`G13`), `node scripts/release.mjs --verify-only`, and lossless local/remote/WorkBuddy sync.
+
+### ADR-051: Activate Built-In 24h ETag Auto-Refresh on Public Trial Index Cache (`m2-provider/index.mjs`, `strategy-deck-search.mjs`)
+- **Context & Observed Evidence**: Although `syncPublicTrialIndex()` (`shared/public-trial.mjs`) already implements a zero-network `<24h` TTL fast-path plus `2.5s` `HEAD` ETag revalidation and atomic hot-swap with offline fallback, both callers (`m2-provider/index.mjs:351` and `strategy-deck-search.mjs:26`) guarded the call with `!existsSync(dbPath)`. Once a user cached `ppt-index-trial.db` on first run, subsequent M1/M2 commands never invoked `syncPublicTrialIndex()`, so cloud updates to `ppt-index-trial.db.gz` were never picked up automatically without manual `sync-index`.
+- **Decision & Rationale**:
+  - Remove the `!existsSync(...)` guard on both callers while tightening `m2-provider/index.mjs` to `usePublicTrial && dbInfo.isPublicTrial` (so explicit `--db <custom.db>` files are NEVER overwritten even if `YUANMOU_TRIAL_URL` is set).
+  - Within 24h, `syncPublicTrialIndex()` performs only a local `statSync` + metadata read (`0` HTTP requests, `<1ms`); after 24h, a single `2.5s` `HEAD` revalidates ETag and hot-swaps only when changed, falling back silently to the cached DB when offline.
+- **Explicitly Rejected Alternatives**:
+  - *Removing `dbInfo.isPublicTrial` check*: would risk overwriting an explicit caller `--db` path when `YUANMOU_TRIAL_URL` is set.
+  - *Checking remote ETag on every command (`ttlMs: 0`)*: adds unnecessary network latency to every search call.
+- **Anti-Regression Guardrails**: Add end-to-end expired-TTL ETag hot-swap test via `runProviderCli(['search-shells', ...])` in `tests/round16-host-neutral-and-public-trial-isolation.test.mjs`.

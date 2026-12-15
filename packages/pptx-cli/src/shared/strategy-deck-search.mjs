@@ -26,7 +26,7 @@ async function resolveStrategyDbPath(explicitPath) {
     explicitDb: explicitPath,
     hasCustomProvider: hasMountedCustomProvider(import.meta.url),
   });
-  if (info.isPublicTrial && !existsSync(info.dbPath) && !isPublicTrialDisabled()) {
+  if (info.isPublicTrial && !isPublicTrialDisabled()) {
     try {
       await syncPublicTrialIndex({ localDbPath: info.dbPath });
     } catch {

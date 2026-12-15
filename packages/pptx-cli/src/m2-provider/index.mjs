@@ -348,7 +348,7 @@ export async function runProviderCli(argv = process.argv.slice(2)) {
     downloader: typeof activeProvider?.downloadPreview === 'function' ? activeProvider.downloadPreview.bind(activeProvider) : undefined,
     ...(activeProvider?.previewConcurrency ? { concurrency: activeProvider.previewConcurrency } : {}),
   };
-  if (usePublicTrial && !existsSync(dbPath) && !['status', 'sync-index', 'feedback', 'build-blueprint'].includes(cmd)) {
+  if (usePublicTrial && dbInfo.isPublicTrial && !['status', 'sync-index', 'feedback', 'build-blueprint'].includes(cmd)) {
     try { await syncPublicTrialIndex({ localDbPath: dbPath }); } catch { /* graceful offline fallback */ }
   }
 

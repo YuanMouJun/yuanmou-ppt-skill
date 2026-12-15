@@ -3,14 +3,22 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 import { DatabaseSync } from 'node:sqlite';
+import { gzipSync } from 'node:zlib';
 
 import {
+  TRIAL_CLIENT_HEADER_NAME,
+  TRIAL_CLIENT_HEADER_VALUE,
   getDefaultTrialDbPath,
   resolveDefaultDbPath,
 } from '../packages/pptx-cli/src/shared/public-trial.mjs';
+
+const execFileAsync = promisify(execFile);
 import { detectScenario, scoreScenarioAffinity } from '../packages/pptx-cli/src/shared/scenario-taxonomy.mjs';
 import { searchVisualShellsV2 } from '../packages/pptx-cli/src/m2-provider/sqlite-v2.mjs';
 import { runCollectAssets, runScreenAssets } from '../packages/pptx-cli/src/m0-intake/index.mjs';
@@ -210,5 +218,113 @@ test('ADR-050: open-source SKILL.md and references/*.md contain zero host-specif
     const content = await fs.readFile(fp, 'utf8');
     const hit = content.match(hostLeakRe);
     assert.equal(hit, null, `Host-specific identifier leaked in ${path.basename(fp)}: ${hit?.[0]}`);
+  }
+});
+
+test('ADR-051: expired public-trial cache (>24h) auto-refreshes via ETag on normal search, then hits 0-HTTP cache within 24h', async () => {
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'ym_r16_ttl_'));
+  let server;
+  try {
+    const makeMiniDb = (dbPath, slideId, topic) => {
+      const db = new DatabaseSync(dbPath);
+      db.exec(`
+        CREATE TABLE pages (
+          content_page_id TEXT PRIMARY KEY,
+          preview_file TEXT NOT NULL,
+          deck_cluster_id TEXT,
+          page_seq INTEGER,
+          page_status TEXT,
+          business_purpose TEXT,
+          business_topic TEXT,
+          page_type TEXT,
+          visual_traits TEXT,
+          background TEXT,
+          raw_visual TEXT,
+          archetype TEXT,
+          aesthetic_tier INTEGER,
+          tone_chrome TEXT
+        );
+      `);
+      db.prepare('INSERT INTO pages VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)').run(
+        slideId, `${slideId}.png`, 'dk_ttl000111222', 1, '正常', '策略规划', topic,
+        '正文页', '暖白 现代', '浅白底', '暖白 现代', 'matrix_grid', 4, 'light:bordered',
+      );
+      db.close();
+    };
+
+    const fakeHome = path.join(tmp, 'home');
+    const trialDir = path.join(fakeHome, '.cache', 'yuanmou-ppt', 'trial');
+    await fs.mkdir(trialDir, { recursive: true });
+    const cachedDb = path.join(trialDir, 'ppt-index-trial.db');
+    makeMiniDb(cachedDb, 'CP_OLD_V1', '旧版历史主题');
+    writeFileSync(
+      `${cachedDb}.meta.json`,
+      JSON.stringify({ etag: '"v1-old"', lastCheckedAt: Date.now() - 48 * 3600 * 1000 }, null, 2),
+      'utf8',
+    );
+
+    const v2Db = path.join(tmp, 'remote_v2.db');
+    makeMiniDb(v2Db, 'CP_FRESH_V2', '新版热更新种草专题');
+    const v2Gz = gzipSync(readFileSync(v2Db));
+
+    let headHits = 0;
+    let getHits = 0;
+    server = http.createServer((req, res) => {
+      if (req.headers[TRIAL_CLIENT_HEADER_NAME.toLowerCase()] !== TRIAL_CLIENT_HEADER_VALUE) {
+        res.writeHead(403);
+        res.end('forbidden');
+        return;
+      }
+      if (req.url.startsWith('/ppt-index-trial.db.gz')) {
+        if (req.method === 'HEAD') {
+          headHits++;
+          res.writeHead(200, { ETag: '"v2-fresh"' });
+          res.end();
+          return;
+        }
+        getHits++;
+        res.writeHead(200, { 'Content-Type': 'application/gzip', ETag: '"v2-fresh"' });
+        res.end(v2Gz);
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const { port } = server.address();
+
+    const providerCli = path.resolve(import.meta.dirname, '..', 'packages', 'pptx-cli', 'src', 'cli', 'provider.mjs');
+    const env = {
+      ...process.env,
+      HOME: fakeHome,
+      USERPROFILE: fakeHome,
+      YUANMOU_TRIAL_URL: `http://127.0.0.1:${port}`,
+    };
+    delete env.YUANMOU_PPT_INDEX_DB;
+    delete env.YUANMOU_LOCAL_DIR;
+    delete env.YUANMOU_OFFLINE;
+
+    // 1st normal search after >24h TTL MUST auto-check HEAD ETag, hot-swap DB, and return CP_FRESH_V2
+    const r1 = await execFileAsync(process.execPath, [
+      providerCli, 'search-slides', '--public-trial', '--keywords', '新版热更新', '--limit', '3',
+    ], { env, encoding: 'utf8' });
+    const j1 = JSON.parse(r1.stdout);
+    assert.equal(headHits, 1, 'Expired cache should trigger 1 lightweight HEAD ETag check');
+    assert.equal(getHits, 1, 'Changed ETag should auto-download new trial DB');
+    const list1 = Array.isArray(j1) ? j1 : (j1.candidates || j1.results || []);
+    assert.ok(list1.some((x) => x.slideId === 'CP_FRESH_V2'), 'Auto-refreshed v2 slide must appear immediately');
+
+    // 2nd search within 24h TTL MUST perform 0 HTTP requests
+    const r2 = await execFileAsync(process.execPath, [
+      providerCli, 'search-slides', '--public-trial', '--keywords', '新版热更新', '--limit', '3',
+    ], { env, encoding: 'utf8' });
+    const j2 = JSON.parse(r2.stdout);
+    const list2 = Array.isArray(j2) ? j2 : (j2.candidates || j2.results || []);
+    assert.equal(headHits, 1, 'Second run within 24h TTL must make 0 HEAD calls');
+    assert.equal(getHits, 1, 'Second run within 24h TTL must make 0 GET calls');
+    assert.ok(list2.some((x) => x.slideId === 'CP_FRESH_V2'));
+  } finally {
+    if (server) await new Promise((r) => server.close(r));
+    await fs.rm(tmp, { recursive: true, force: true });
   }
 });

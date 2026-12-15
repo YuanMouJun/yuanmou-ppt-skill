@@ -1,7 +1,7 @@
 {
   "name": "@yuanmou/pptx-kit",
-  "version": "1.0.2",
-  "latestHighlights": "修复选版黑块、提升种草等细分场景选版准确度、全面去平台私有词并支持中英文交付物命名",
+  "version": "1.0.3",
+  "latestHighlights": "开启公开体验版式库 24 小时自动 ETag 热更新（云端更库后本地自动静默同步）",
   "description": "Agency-grade Editable PPTX Compiler, 1:1 Screenshot/PDF Layout Replica & Cross-Lingual ZH↔EN Deck Engine — 100% browser-isomorphic core, zero npm deps, zero Python",
   "keywords": [
     "ppt-generator",
