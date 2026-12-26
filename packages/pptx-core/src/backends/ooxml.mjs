@@ -425,21 +425,137 @@ export function buildChartXml(chartNode, xlsxRelId) {
     chartType,
     categories,
     series,
+    sliceColors,
     showLegend,
+    legendPos = 'b',
     showDataLabels,
+    showVal: showValProp,
+    showPercent: showPercentProp,
+    showCatName: showCatNameProp,
+    holeSize = 55,
+    labelFontSizePt = 9,
+    legendFontSizePt = 9,
     valueFormat = 'General',
     showGridlines = true,
   } = chartNode;
+  const isPieLike = chartType === 'pie' || chartType === 'doughnut';
   const lastRow = categories.length + 1;
+
+  const makeChartTxPr = (fontPt = 9, hex = '334155', bold = false) => {
+    const sz = String(Math.round(Math.max(6, Math.min(20, Number(fontPt) || 9)) * 100));
+    return el('c:txPr', {}, [
+      el('a:bodyPr', { wrap: 'none', lIns: '0', tIns: '0', rIns: '0', bIns: '0' }),
+      el('a:lstStyle'),
+      el('a:p', {}, [
+        el('a:pPr', {}, [
+          el('a:defRPr', { sz, b: bold ? '1' : '0' }, [
+            el('a:solidFill', {}, [el('a:srgbClr', { val: hex })]),
+            el('a:latin', { typeface: 'PingFang SC' }),
+            el('a:ea', { typeface: 'PingFang SC' }),
+          ]),
+        ]),
+        el('a:endParaRPr', { lang: 'zh-CN' }),
+      ]),
+    ]);
+  };
+
+  const effShowVal = showValProp !== undefined ? Boolean(showValProp) : (!isPieLike && Boolean(showDataLabels));
+  const effShowPercent = showPercentProp !== undefined ? Boolean(showPercentProp) : (isPieLike && showDataLabels !== false);
+  const effShowCatName = Boolean(showCatNameProp);
+  const hasAnyLabel = effShowVal || effShowPercent || effShowCatName;
+
+  // ADR-062 (P0-1): Authoritative <c:dLbls> lives inside each <c:ser> (after <c:dPt>/<c:spPr>, before <c:cat>)
+  // per ECMA-376 & native Office/WPS behavior. Placing per-point <c:dLbl> only at chart-level while omitting
+  // <c:ser><c:dLbls> causes WPS Presentation on open/save to wipe chart-level labels and synthesize a default
+  // <c:ser><c:dLbls> with all 6 show* flags flipped to 1 (exploding labels across the ring/bar).
+  const buildSeriesDLbls = (s) => {
+    if (!hasAnyLabel) {
+      return el('c:dLbls', {}, [el('c:delete', { val: '1' })]);
+    }
+    const kids = [];
+    if (isPieLike) {
+      // Per-slice WCAG contrast label color so dark slices get crisp white text
+      // and narrow dark slices whose label extends onto white canvas get a subtle white halo.
+      // LibreOffice resets omitted show* flags inside per-point <c:dLbl> to 1, so repeat all 6 flags explicitly.
+      const vals = (s?.values || []).map((v) => Math.max(0, Number(v) || 0));
+      const totalVal = vals.reduce((a, b) => a + b, 0) || 1;
+      const colors = Array.isArray(sliceColors) && sliceColors.length > 0 ? sliceColors : [s?.color].filter(Boolean);
+      const ptCount = Math.max(categories.length, vals.length);
+      for (let i = 0; i < ptCount; i++) {
+        const c = colors[i % colors.length];
+        if (!c) continue;
+        const lum = (0.2126 * (c.r ?? 0) + 0.7152 * (c.g ?? 0) + 0.0722 * (c.b ?? 0)) / 255;
+        const share = (vals[i] || 0) / totalVal;
+        if (lum < 0.38) {
+          const useWhiteText = share >= 0.16 && !(chartType === 'doughnut' && effShowCatName && share < 0.25);
+          const dLblKids = [el('c:idx', { val: String(i) })];
+          if (!useWhiteText) {
+            dLblKids.push(
+              el('c:spPr', {}, [
+                el('a:solidFill', {}, [el('a:srgbClr', { val: 'FFFFFF' }, [el('a:alpha', { val: '90000' })])]),
+              ]),
+            );
+          }
+          dLblKids.push(
+            makeChartTxPr(labelFontSizePt, useWhiteText ? 'FFFFFF' : '1E293B', true),
+            el('c:showLegendKey', { val: '0' }),
+            el('c:showVal', { val: effShowVal ? '1' : '0' }),
+            el('c:showCatName', { val: effShowCatName ? '1' : '0' }),
+            el('c:showSerName', { val: '0' }),
+            el('c:showPercent', { val: effShowPercent ? '1' : '0' }),
+            el('c:showBubbleSize', { val: '0' }),
+          );
+          if (effShowCatName && (effShowPercent || effShowVal)) {
+            dLblKids.push(el('c:separator', {}, [' ']));
+          }
+          kids.push(el('c:dLbl', {}, dLblKids));
+        }
+      }
+    }
+    if (valueFormat && valueFormat !== 'General') {
+      kids.push(el('c:numFmt', { formatCode: valueFormat, sourceLinked: '0' }));
+    }
+    kids.push(makeChartTxPr(labelFontSizePt, '1E293B', isPieLike));
+    if (chartType === 'pie') {
+      // ECMA-376 allows c:dLblPos on pieChart (not doughnutChart)
+      kids.push(el('c:dLblPos', { val: 'bestFit' }));
+    }
+    kids.push(
+      el('c:showLegendKey', { val: '0' }),
+      el('c:showVal', { val: effShowVal ? '1' : '0' }),
+      el('c:showCatName', { val: effShowCatName ? '1' : '0' }),
+      el('c:showSerName', { val: '0' }),
+      el('c:showPercent', { val: effShowPercent ? '1' : '0' }),
+      el('c:showBubbleSize', { val: '0' }),
+    );
+    if (isPieLike && effShowCatName && (effShowPercent || effShowVal)) {
+      kids.push(el('c:separator', {}, [' ']));
+    }
+    if (isPieLike) {
+      kids.push(el('c:showLeaderLines', { val: '1' }));
+    }
+    return el('c:dLbls', {}, kids);
+  };
+
+  // Chart-level <c:dLbls> holds only clean fallback boolean switches (zero per-point <c:dLbl> or <c:txPr>).
+  const chartLevelDLblsChildren = [
+    el('c:showLegendKey', { val: '0' }),
+    el('c:showVal', { val: effShowVal ? '1' : '0' }),
+    el('c:showCatName', { val: effShowCatName ? '1' : '0' }),
+    el('c:showSerName', { val: '0' }),
+    el('c:showPercent', { val: effShowPercent ? '1' : '0' }),
+    el('c:showBubbleSize', { val: '0' }),
+  ];
+  if (isPieLike && hasAnyLabel) {
+    chartLevelDLblsChildren.push(el('c:showLeaderLines', { val: '1' }));
+  }
+  const dLbls = el('c:dLbls', {}, chartLevelDLblsChildren);
 
   const makeSerEl = (s, idx, forLine = false) => {
     const col = colIndexToLetter(idx + 1);
     const catPts = categories.map((cat, i) => el('c:pt', { idx: String(i) }, [el('c:v', {}, [cat])]));
     const valPts = s.values.map((v, i) => el('c:pt', { idx: String(i) }, [el('c:v', {}, [String(v)])]));
-    const spPrChildren = forLine
-      ? [el('a:ln', { w: '25400' }, [el('a:solidFill', {}, [clrEl(s.color, s.schemeClr)])])]
-      : [el('a:solidFill', {}, [clrEl(s.color, s.schemeClr)])];
-    return el('c:ser', {}, [
+    const serChildren = [
       el('c:idx', { val: String(idx) }),
       el('c:order', { val: String(idx) }),
       el('c:tx', {}, [
@@ -448,7 +564,35 @@ export function buildChartXml(chartNode, xlsxRelId) {
           el('c:strCache', {}, [el('c:ptCount', { val: '1' }), el('c:pt', { idx: '0' }, [el('c:v', {}, [s.name])])]),
         ]),
       ]),
-      el('c:spPr', {}, spPrChildren),
+    ];
+
+    if (isPieLike) {
+      // Emit explicit per-slice <c:dPt> colors and NEVER set series-level <c:spPr> on pie/doughnut,
+      // preventing PowerPoint single-color collapse and LibreOffice off-brand green/orange theme fallback.
+      const ptCount = Math.max(categories.length, (s.values || []).length);
+      const colors = Array.isArray(sliceColors) && sliceColors.length > 0 ? sliceColors : [s.color];
+      for (let i = 0; i < ptCount; i++) {
+        const c = colors[i % colors.length] || s.color;
+        serChildren.push(
+          el('c:dPt', {}, [
+            el('c:idx', { val: String(i) }),
+            el('c:bubble3D', { val: '0' }),
+            el('c:spPr', {}, [
+              el('a:solidFill', {}, [clrEl(c)]),
+              el('a:ln', { w: '9525' }, [el('a:solidFill', {}, [el('a:srgbClr', { val: 'FFFFFF' })])]),
+            ]),
+          ]),
+        );
+      }
+    } else {
+      const spPrChildren = forLine
+        ? [el('a:ln', { w: '25400' }, [el('a:solidFill', {}, [clrEl(s.color, s.schemeClr)])])]
+        : [el('a:solidFill', {}, [clrEl(s.color, s.schemeClr)])];
+      serChildren.push(el('c:spPr', {}, spPrChildren));
+    }
+
+    serChildren.push(
+      buildSeriesDLbls(s),
       el('c:cat', {}, [
         el('c:strRef', {}, [
           el('c:f', {}, [`Sheet1!$A$2:$A$${lastRow}`]),
@@ -461,21 +605,9 @@ export function buildChartXml(chartNode, xlsxRelId) {
           el('c:numCache', {}, [el('c:formatCode', {}, [valueFormat]), el('c:ptCount', { val: String(s.values.length) }), ...valPts]),
         ]),
       ]),
-    ]);
+    );
+    return el('c:ser', {}, serChildren);
   };
-
-  const dLblsChildren = [];
-  if (valueFormat && valueFormat !== 'General') {
-    dLblsChildren.push(el('c:numFmt', { formatCode: valueFormat, sourceLinked: '0' }));
-  }
-  dLblsChildren.push(
-    el('c:showLegendKey', { val: '0' }),
-    el('c:showVal', { val: showDataLabels ? '1' : '0' }),
-    el('c:showCatName', { val: '0' }),
-    el('c:showSerName', { val: '0' }),
-    el('c:showPercent', { val: chartType === 'pie' || chartType === 'doughnut' ? '1' : '0' }),
-  );
-  const dLbls = el('c:dLbls', {}, dLblsChildren);
 
   const makeGridlines = () =>
     el('c:majorGridlines', {}, [
@@ -492,6 +624,7 @@ export function buildChartXml(chartNode, xlsxRelId) {
       el('c:axPos', { val: isHoriz ? 'l' : 'b' }),
       el('c:majorTickMark', { val: 'none' }),
       el('c:tickLblPos', { val: 'nextTo' }),
+      makeChartTxPr(labelFontSizePt, '334155', false),
       el('c:crossAx', { val: '2' }),
       el('c:crosses', { val: 'autoZero' }),
     ]);
@@ -508,6 +641,7 @@ export function buildChartXml(chartNode, xlsxRelId) {
     valAxChildren.push(
       el('c:majorTickMark', { val: 'none' }),
       el('c:tickLblPos', { val: 'nextTo' }),
+      makeChartTxPr(labelFontSizePt, '64748B', false),
       el('c:crossAx', { val: '1' }),
       el('c:crosses', { val: 'autoZero' }),
     );
@@ -516,11 +650,50 @@ export function buildChartXml(chartNode, xlsxRelId) {
   };
 
   let plotAreaChildren;
-  if (chartType === 'pie' || chartType === 'doughnut') {
+  if (isPieLike) {
     const serEls = series.map((s, i) => makeSerEl(s, i, false));
     const tag = chartType === 'doughnut' ? 'c:doughnutChart' : 'c:pieChart';
-    const extra = chartType === 'doughnut' ? [el('c:holeSize', { val: '55' })] : [];
-    plotAreaChildren = [el('c:layout'), el(tag, {}, [el('c:varyColors', { val: '1' }), ...serEls, dLbls, ...extra])];
+    const extra = chartType === 'doughnut'
+      ? [el('c:firstSliceAng', { val: '0' }), el('c:holeSize', { val: String(holeSize) })]
+      : [el('c:firstSliceAng', { val: '0' })];
+    const plotLayout = showLegend
+      ? (legendPos === 'r'
+          ? el('c:layout', {}, [
+              el('c:manualLayout', {}, [
+                el('c:layoutTarget', { val: 'inner' }),
+                el('c:xMode', { val: 'edge' }),
+                el('c:yMode', { val: 'edge' }),
+                el('c:x', { val: '0.03' }),
+                el('c:y', { val: '0.06' }),
+                el('c:w', { val: '0.56' }),
+                el('c:h', { val: '0.88' }),
+              ]),
+            ])
+          : legendPos === 'b'
+            ? el('c:layout', {}, [
+                el('c:manualLayout', {}, [
+                  el('c:layoutTarget', { val: 'inner' }),
+                  el('c:xMode', { val: 'edge' }),
+                  el('c:yMode', { val: 'edge' }),
+                  el('c:x', { val: '0.06' }),
+                  el('c:y', { val: '0.04' }),
+                  el('c:w', { val: '0.88' }),
+                  el('c:h', { val: '0.68' }),
+                ]),
+              ])
+            : el('c:layout'))
+      : el('c:layout', {}, [
+          el('c:manualLayout', {}, [
+            el('c:layoutTarget', { val: 'inner' }),
+            el('c:xMode', { val: 'edge' }),
+            el('c:yMode', { val: 'edge' }),
+            el('c:x', { val: '0.08' }),
+            el('c:y', { val: '0.06' }),
+            el('c:w', { val: '0.84' }),
+            el('c:h', { val: '0.88' }),
+          ]),
+        ]);
+    plotAreaChildren = [plotLayout, el(tag, {}, [el('c:varyColors', { val: '1' }), ...serEls, dLbls, ...extra])];
   } else if (chartType === 'radar') {
     const serEls = series.map((s, i) => makeSerEl(s, i, true));
     const radarEl = el('c:radarChart', {}, [
@@ -593,6 +766,7 @@ export function buildChartXml(chartNode, xlsxRelId) {
           el('c:axPos', { val: 'r' }),
           el('c:majorTickMark', { val: 'none' }),
           el('c:tickLblPos', { val: 'nextTo' }),
+          makeChartTxPr(labelFontSizePt, '64748B', false),
           el('c:crossAx', { val: '3' }),
           el('c:crosses', { val: 'max' }),
         ]),
@@ -613,9 +787,9 @@ export function buildChartXml(chartNode, xlsxRelId) {
         : el('c:barChart', {}, [
             el('c:barDir', { val: isHoriz ? 'bar' : 'col' }),
             el('c:grouping', { val: isPctStacked ? 'percentStacked' : isStacked ? 'stacked' : 'clustered' }),
-            ...(isStacked || isPctStacked ? [el('c:overlap', { val: '100' })] : []),
             ...serEls,
             dLbls,
+            ...(isStacked || isPctStacked ? [el('c:overlap', { val: '100' })] : []),
             el('c:axId', { val: '1' }),
             el('c:axId', { val: '2' }),
           ]);
@@ -625,7 +799,14 @@ export function buildChartXml(chartNode, xlsxRelId) {
 
   const chartChildren = [el('c:autoTitleDeleted', { val: '1' }), el('c:plotArea', {}, plotAreaChildren)];
   if (showLegend) {
-    chartChildren.push(el('c:legend', {}, [el('c:legendPos', { val: 'b' }), el('c:overlay', { val: '0' })]));
+    const posVal = ['r', 'b', 't', 'l'].includes(legendPos) ? legendPos : 'b';
+    chartChildren.push(
+      el('c:legend', {}, [
+        el('c:legendPos', { val: posVal }),
+        el('c:overlay', { val: '0' }),
+        makeChartTxPr(legendFontSizePt, '334155', false),
+      ]),
+    );
   }
 
   return docXml(

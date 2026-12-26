@@ -381,7 +381,8 @@ test('M3 v1.0.0: self-built pure-JS Vector PDF extractor (parseCairoSvgToSlideIr
   assert.equal(parsed.stats.textboxes, 1);
   const shapeNode = parsed.slideIr.nodes.find((n) => n.type === 'shape');
   assert.equal(shapeNode.preset, 'rect');
-  assert.equal(shapeNode.fill.type, 'linearGradient');
+  assert.equal(shapeNode.fill.type, 'linear');
+  assert.ok(Array.isArray(shapeNode.fill.stops) && shapeNode.fill.stops.length >= 2);
   assert.ok(shapeNode.stroke && shapeNode.stroke.color);
   const txtNode = parsed.slideIr.nodes.find((n) => n.type === 'textbox');
   assert.equal(txtNode.paragraphs[0].runs[0].text, '矢量图形提取测试');

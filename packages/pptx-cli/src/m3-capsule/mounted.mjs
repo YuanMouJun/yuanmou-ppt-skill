@@ -614,6 +614,17 @@ export async function runPackMountedPptx({
   brandLabel = '',
   forbiddenTerms = [],
 }) {
+  // ADR-060: Fail-fast guard preventing `--clean-pdf` from silently overwriting `--pdf`
+  if (pdfOut && cleanPdfOut && path.resolve(pdfOut) === path.resolve(cleanPdfOut)) {
+    return {
+      ok: false,
+      stage: 'pdf-output-path-gate',
+      errorCode: 'PDF_OUTPUT_PATH_COLLISION',
+      pdfPath: path.resolve(pdfOut),
+      cleanPdfPath: path.resolve(cleanPdfOut),
+      error: `--pdf (side-by-side comparison PDF) and --clean-pdf (clean 16:9 presentation PDF) must not target the same path: "${path.resolve(pdfOut)}". Use distinct names (e.g. <Project>_Compare.pdf vs <Project>_Deck.pdf).`,
+    };
+  }
   return withMountLock(workDir, async () => {
     const absWork = path.resolve(workDir);
     const { state, mounted } = await hydrateMountedFromState(absWork);

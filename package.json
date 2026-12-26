@@ -1,7 +1,7 @@
 {
   "name": "@yuanmou/pptx-kit",
-  "version": "1.0.10",
-  "latestHighlights": "Restore China-direct 24h auto update check & SHA-256 verified incremental self-update | 恢复国内直连 24h 无感版本检查（check-env / status / search-shells）与 SHA-256 验签增量自更新（deck_cli.mjs check-update / update），严格保护 *.local.mjs 私有配置，WorkBuddy 开放平台包自动离线桩托管",
+  "version": "1.0.11",
+  "latestHighlights": "Unified 1:1 .pptx & pure-Node vector .pdf replication, WPS chart <c:ser><c:dLbls> fix, --lift-repeats parallel scaling, borderless-first chrome gates, M1 7-col outline + 16KB strategy digest, reference_slots.json & QA telemetry | 统一 .pptx 与纯 Node 矢量 .pdf 1:1 复刻内核（SoftMask/段落合并/多色相重染色/Z-Order 保序）、根治 WPS 图表标签炸裂与堆叠柱图顺序、新增 --lift-repeats 平行模块原地升格与无框优先门禁（UNWARRANTED_BOX_CHROME）、升级 M2 意图召回与防重选版池、M0 --merge 增量入库与未登记资产硬拦、M1 7 列结构大纲与 16KB 策略摘要、reference_slots.json 闭环与 M5 遥测表",
   "description": "Agency-grade Editable PPTX Compiler, 1:1 Screenshot/PDF Layout Replica & Cross-Lingual ZH↔EN Deck Engine — 100% browser-isomorphic core, zero npm deps, zero Python",
   "keywords": [
     "ppt-generator",

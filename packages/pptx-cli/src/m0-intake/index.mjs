@@ -342,6 +342,7 @@ export async function runCollectAssets({
   pptxFiles = [],
   pdfFiles = [],
   outPath,
+  mergePath = null,
   extractOutline = false,
   outlineOutPath = null,
   summaryOutPath = null,
@@ -366,6 +367,34 @@ export async function runCollectAssets({
   const bySha = new Map();
   let duplicatesSkipped = 0;
 
+  // ADR-062 (P0-3): Incremental `--merge <manifest.json>` support — preserves all existing IDs,
+  // `usable` flags, `sceneNote`, `sceneCategory`, `assetRole`, `dropReason`, and SHA deduplication.
+  const effectiveMergePath = mergePath ? path.resolve(String(mergePath)) : null;
+  let mergedBaseCount = 0;
+  let maxExistingIdNum = 0;
+  const newlyAddedAssets = [];
+  if (effectiveMergePath && existsSync(effectiveMergePath)) {
+    try {
+      const prevManifest = JSON.parse(readFileSync(effectiveMergePath, 'utf8'));
+      for (const prevAsset of prevManifest.assets || []) {
+        if (!prevAsset || typeof prevAsset !== 'object') continue;
+        const clone = { ...prevAsset };
+        assets.push(clone);
+        if (clone.sha256) bySha.set(clone.sha256, clone);
+        const mId = String(clone.id || '').match(/(\d+)$/);
+        if (mId) maxExistingIdNum = Math.max(maxExistingIdNum, Number.parseInt(mId[1], 10));
+        mergedBaseCount++;
+      }
+      if (typeof prevManifest.duplicatesSkipped === 'number') {
+        duplicatesSkipped = prevManifest.duplicatesSkipped;
+      }
+    } catch {
+      // Ignore unreadable merge manifest and proceed cleanly
+    }
+  }
+  const effectiveOutPath = outPath || effectiveMergePath;
+  let nextIdNum = Math.max(maxExistingIdNum, assets.length);
+
   let scannedDir = uniqueInputs[0];
   const extractedFromPptx = [];
   const extractedFromDocx = [];
@@ -386,9 +415,15 @@ export async function runCollectAssets({
     const { corrupt: _c, ...clean } = inspected;
     const prev = bySha.get(clean.sha256);
     if (prev) {
+      // Idempotent self-merge: re-scanning the exact same file path must not pollute duplicateSources or inflate counters
+      if (path.resolve(clean.path) === path.resolve(prev.path)) {
+        return;
+      }
       duplicatesSkipped++;
       if (!Array.isArray(prev.duplicateSources)) prev.duplicateSources = [];
-      prev.duplicateSources.push(clean.path);
+      if (!prev.duplicateSources.some((p) => path.resolve(p) === path.resolve(clean.path))) {
+        prev.duplicateSources.push(clean.path);
+      }
       if (Array.isArray(clean.sourceSlideNumbers)) {
         const merged = new Set([...(prev.sourceSlideNumbers || []), ...clean.sourceSlideNumbers]);
         prev.sourceSlideNumbers = [...merged].sort((a, b) => a - b);
@@ -396,10 +431,12 @@ export async function runCollectAssets({
       }
       return;
     }
-    clean.id = `asset_${String(assets.length + 1).padStart(2, '0')}`;
+    nextIdNum++;
+    clean.id = `asset_${String(nextIdNum).padStart(2, '0')}`;
     clean.usable = true;
     bySha.set(clean.sha256, clean);
     assets.push(clean);
+    if (effectiveMergePath) newlyAddedAssets.push(clean);
   };
 
   for (let srcIdx = 0; srcIdx < uniqueInputs.length; srcIdx++) {
@@ -419,8 +456,8 @@ export async function runCollectAssets({
         : `${isDocx ? 'extracted_docx_media' : 'extracted_pptx_media'}_${srcIdx + 1}_${baseSlug}`;
       const raw = readFileSync(absInput);
       const zip = await readZip(new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength));
-      const extractDir = outPath
-        ? path.join(path.dirname(path.resolve(outPath)), extractFolderName)
+      const extractDir = effectiveOutPath
+        ? path.join(path.dirname(path.resolve(effectiveOutPath)), extractFolderName)
         : path.join(path.dirname(absInput), extractFolderName);
       mkdirSync(extractDir, { recursive: true });
       if (uniqueInputs.length === 1) scannedDir = extractDir;
@@ -506,8 +543,8 @@ export async function runCollectAssets({
         const extractFolderName = uniqueInputs.length === 1
           ? 'extracted_pdf_media'
           : `extracted_pdf_media_${srcIdx + 1}_${baseSlug}`;
-        const extractDir = outPath
-          ? path.join(path.dirname(path.resolve(outPath)), extractFolderName)
+        const extractDir = effectiveOutPath
+          ? path.join(path.dirname(path.resolve(effectiveOutPath)), extractFolderName)
           : path.join(path.dirname(absInput), extractFolderName);
         mkdirSync(extractDir, { recursive: true });
         if (uniqueInputs.length === 1) scannedDir = extractDir;
@@ -600,9 +637,18 @@ export async function runCollectAssets({
     }
   }
 
-  // ADR-058 (P1-1 Layer 2): Auto-filter tiny PDF fragments, decorative rules & repeating corner badges
-  // ONLY when a PDF yields >= 8 real images (keeps small single-image PDFs 100% untouched; recoverable via `screen-assets --keep`)
+  // ADR-058 (P1-1 Layer 2) + ADR-060: Auto-filter tiny PDF fragments, decorative rules & repeating corner badges,
+  // and semantically tag repeating full-bleed PDF master backdrops as `assetRole: 'page_backdrop'` (kept usable for hero/bg, demoted on content slides).
+  let pdfPageBackdropTagged = 0;
   if (pdfRealImageCount >= 8) {
+    let maxPdfSlideSeen = 0;
+    for (const a of assets) {
+      if (a.sourceType !== 'pdf') continue;
+      for (const sNum of a.sourceSlideNumbers || []) {
+        if (Number(sNum) > maxPdfSlideSeen) maxPdfSlideSeen = Number(sNum);
+      }
+      if (Number(a.sourceSlideIndex || 0) > maxPdfSlideSeen) maxPdfSlideSeen = Number(a.sourceSlideIndex);
+    }
     for (const a of assets) {
       if (a.sourceType !== 'pdf' || a.usable === false) continue;
       const w = Number(a.width || 0);
@@ -620,6 +666,18 @@ export async function runCollectAssets({
         a.usable = false;
         a.dropReason = 'pdf_auto_noise';
         pdfAutoNoiseFiltered++;
+        continue;
+      }
+      const isRepeatingFullBleedBackdrop = appearances >= 5
+        && (maxPdfSlideSeen <= 0 || (appearances / maxPdfSlideSeen) >= 0.3)
+        && w >= 960
+        && h >= 540
+        && w > h
+        && aspect >= 1.2
+        && aspect <= 2.3;
+      if (isRepeatingFullBleedBackdrop && !a.assetRole) {
+        a.assetRole = 'page_backdrop';
+        pdfPageBackdropTagged++;
       }
     }
   }
@@ -628,7 +686,7 @@ export async function runCollectAssets({
   if (extractOutline && pptxOutlines.length > 0) {
     const targetOutlinePath = outlineOutPath
       ? path.resolve(outlineOutPath)
-      : (outPath ? path.join(path.dirname(path.resolve(outPath)), 'prev_deck_outline.json') : path.resolve('YuanMouPPT/prev_deck_outline.json'));
+      : (effectiveOutPath ? path.join(path.dirname(path.resolve(effectiveOutPath)), 'prev_deck_outline.json') : path.resolve('YuanMouPPT/prev_deck_outline.json'));
     mkdirSync(path.dirname(targetOutlinePath), { recursive: true });
     writeFileSync(targetOutlinePath, JSON.stringify({
       schemaVersion: '2.3',
@@ -637,18 +695,32 @@ export async function runCollectAssets({
     outlineWrittenPath = targetOutlinePath;
   }
 
-  // ADR-058 (P1-1 Layer 3): Build contact sheets strictly from usable assets, upgrading to 5x5 grid when > 64 images
+  // ADR-058 (P1-1 Layer 3) + ADR-062 (P0-3): Build contact sheets from newly merged usable assets without overwriting prior sheets
   let contactSheets = [];
-  const usableSheetAssets = assets.filter((a) => a.usable !== false);
+  const usableSheetAssets = effectiveMergePath && newlyAddedAssets.length > 0
+    ? newlyAddedAssets.filter((a) => a.usable !== false)
+    : assets.filter((a) => a.usable !== false);
   if (contactSheet && usableSheetAssets.length > 0) {
-    const csDir = outPath ? path.dirname(path.resolve(outPath)) : path.resolve('YuanMouPPT');
-    const sheetOpts = usableSheetAssets.length > 64 ? { cols: 5, rows: 5, cellW: 300, cellH: 200 } : {};
+    const csDir = effectiveOutPath ? path.dirname(path.resolve(effectiveOutPath)) : path.resolve('YuanMouPPT');
+    let startIndex = 1;
+    if (effectiveMergePath && existsSync(csDir)) {
+      let maxIdx = 0;
+      for (const f of readdirSync(csDir)) {
+        const m = f.match(/^asset_contact_sheet_(\d+)\.png$/i);
+        if (m) maxIdx = Math.max(maxIdx, Number.parseInt(m[1], 10));
+      }
+      if (maxIdx > 0) startIndex = maxIdx + 1;
+    }
+    const sheetOpts = {
+      ...(usableSheetAssets.length > 64 ? { cols: 5, rows: 5, cellW: 300, cellH: 200 } : {}),
+      startIndex,
+    };
     contactSheets = buildAssetContactSheets(usableSheetAssets, csDir, sheetOpts);
   }
 
   let assetsSummaryPath = null;
-  if (outPath || summaryOutPath) {
-    const sumDir = outPath ? path.dirname(path.resolve(outPath)) : path.dirname(path.resolve(summaryOutPath));
+  if (effectiveOutPath || summaryOutPath) {
+    const sumDir = effectiveOutPath ? path.dirname(path.resolve(effectiveOutPath)) : path.dirname(path.resolve(summaryOutPath));
     assetsSummaryPath = writeAssetsSummaryMarkdown(assets, sumDir, {
       duplicatesSkipped,
       corruptCount: corruptAssets.length,
@@ -680,6 +752,7 @@ export async function runCollectAssets({
     ...(pdfAutoNoiseFiltered > 0 ? { pdfAutoNoiseFiltered } : {}),
     totalCount: assets.length,
     usableCount: assets.filter((a) => a.usable !== false).length,
+    ...(effectiveMergePath ? { mergedBaseCount, newlyAddedCount: newlyAddedAssets.length, newlyAddedIds: newlyAddedAssets.map((a) => a.id) } : {}),
     duplicatesSkipped,
     corruptCount: corruptAssets.length,
     ...(corruptAssets.length > 0 ? { corruptAssets } : {}),
@@ -697,9 +770,9 @@ export async function runCollectAssets({
     },
     assets,
   };
-  if (outPath) {
-    mkdirSync(path.dirname(path.resolve(outPath)), { recursive: true });
-    writeFileSync(outPath, JSON.stringify(summary, null, 2), 'utf8');
+  if (effectiveOutPath) {
+    mkdirSync(path.dirname(path.resolve(effectiveOutPath)), { recursive: true });
+    writeFileSync(effectiveOutPath, JSON.stringify(summary, null, 2), 'utf8');
   }
   return summary;
 }

@@ -75,6 +75,123 @@ export function parsePdfBboxLayoutXml(xhtml) {
 }
 
 /**
+ * ADR-062 (P0-2): Parse `pdftohtml -xml -nodrm -i` output via `@yuanmou/pptx-core` XML AST (`parseXml`),
+ * extracting exact per-span font size, bold/italic weight, family, color, and bounding box.
+ * Zero regex XML parsing; pure JS ESM.
+ * @param {string} xmlStr
+ */
+export function parsePdfToHtmlXml(xmlStr) {
+  if (!xmlStr || !String(xmlStr).trim()) return [];
+  const cleaned = String(xmlStr).replace(/<!DOCTYPE[^>]*>/i, '');
+  let rootDoc;
+  try {
+    rootDoc = parseXml(cleaned);
+  } catch {
+    return [];
+  }
+  const pageEls = findAll(rootDoc, 'page');
+  const globalFontSpecs = new Map();
+  for (const fsEl of findAll(rootDoc, 'fontspec')) {
+    const id = String(fsEl.attrs?.id ?? '');
+    if (!id) continue;
+    globalFontSpecs.set(id, {
+      id,
+      size: Number(fsEl.attrs?.size || 12),
+      family: String(fsEl.attrs?.family || ''),
+      color: String(fsEl.attrs?.color || '#000000').toUpperCase(),
+    });
+  }
+
+  const collectStyledRuns = (node, state, out) => {
+    if (!node) return;
+    if (typeof node === 'string') {
+      if (node.length > 0) out.push({ text: node, ...state });
+      return;
+    }
+    if (node.type === 'text') {
+      const val = node.value ?? node.text ?? '';
+      if (val.length > 0) out.push({ text: val, ...state });
+      return;
+    }
+    if (node.type === 'element') {
+      const tag = String(node.name || '').toLowerCase();
+      const nextState = {
+        ...state,
+        bold: state.bold || tag === 'b' || tag === 'strong',
+        italic: state.italic || tag === 'i' || tag === 'em',
+      };
+      for (const ch of node.children || []) {
+        collectStyledRuns(ch, nextState, out);
+      }
+    }
+  };
+
+  return pageEls.map((pageEl, idx) => {
+    const pageNumber = Number(pageEl.attrs?.number || (idx + 1));
+    const width = Number(pageEl.attrs?.width || 0);
+    const height = Number(pageEl.attrs?.height || 0);
+    const localFontSpecs = new Map(globalFontSpecs);
+    for (const fsEl of findAll(pageEl, 'fontspec')) {
+      const id = String(fsEl.attrs?.id ?? '');
+      if (!id) continue;
+      localFontSpecs.set(id, {
+        id,
+        size: Number(fsEl.attrs?.size || 12),
+        family: String(fsEl.attrs?.family || ''),
+        color: String(fsEl.attrs?.color || '#000000').toUpperCase(),
+      });
+    }
+
+    const spans = [];
+    for (const tEl of findAll(pageEl, 'text')) {
+      const top = Number(tEl.attrs?.top ?? 0);
+      const left = Number(tEl.attrs?.left ?? 0);
+      const w = Number(tEl.attrs?.width ?? 0);
+      const h = Number(tEl.attrs?.height ?? 0);
+      const fontId = String(tEl.attrs?.font ?? '');
+      const fSpec = localFontSpecs.get(fontId) || { size: 12, family: '', color: '#000000' };
+      const familyBold = /(?:bold|heavy|black|semibold|demibold|medium|\bBD\b)/i.test(fSpec.family);
+      const familyItalic = /(?:italic|oblique)/i.test(fSpec.family);
+      const runs = [];
+      for (const ch of tEl.children || []) {
+        collectStyledRuns(ch, {
+          bold: familyBold,
+          italic: familyItalic,
+          fontSizeRaw: fSpec.size,
+          color: /^#[0-9A-F]{6}$/i.test(fSpec.color) ? fSpec.color.toUpperCase() : '#0F172A',
+          family: fSpec.family,
+        }, runs);
+      }
+      const rawText = runs.map((r) => r.text).join('');
+      if (!rawText.trim()) continue;
+      spans.push({
+        xMin: left,
+        yMin: top,
+        xMax: left + Math.max(1, w),
+        yMax: top + Math.max(1, h),
+        width: Math.max(1, w),
+        height: Math.max(1, h),
+        fontId,
+        fontSizeRaw: fSpec.size,
+        family: fSpec.family,
+        color: /^#[0-9A-F]{6}$/i.test(fSpec.color) ? fSpec.color.toUpperCase() : '#0F172A',
+        bold: familyBold || runs.some((r) => r.bold),
+        italic: familyItalic || runs.some((r) => r.italic),
+        text: rawText,
+        runs,
+      });
+    }
+
+    return {
+      pageIndex: pageNumber,
+      width,
+      height,
+      spans,
+    };
+  });
+}
+
+/**
  * Parse `pdfimages -list` tabular stdout into structured records distinguishing `image` vs `smask`/`stencil`.
  * @param {string} stdout
  */

@@ -41,9 +41,9 @@ export async function runRefDeckOutline({ dbPath, deckHash, compact = true, forc
 /**
  * ADR-025: On-demand pure-text extraction of a reference deck source file (`.pptx`/`.pdf`) for thin-brief deep study.
  */
-export async function runFetchRefSource({ dbPath, deckHash, outDir = 'YuanMouPPT/refs_source', localFilePath = null, maxPages = 40, forcePublicTrial = false }) {
+export async function runFetchRefSource({ dbPath, deckHash, outDir = 'YuanMouPPT/refs_source', localFilePath = null, maxPages = 35, full = false, forcePublicTrial = false }) {
   const { fetchAndExtractReferenceDeckPureText } = await import('../shared/strategy-deck-search.mjs');
-  return fetchAndExtractReferenceDeckPureText({ dbPath, deckHash, outDir, localFilePath, maxPages, forcePublicTrial });
+  return fetchAndExtractReferenceDeckPureText({ dbPath, deckHash, outDir, localFilePath, maxPages, full, forcePublicTrial });
 }
 
 /**
@@ -94,6 +94,23 @@ export function buildHumanOutlineMarkdown(plan, { outlineOutPath = '', locale = 
       const srcCell = [deckLabel ? deckLabel.slice(0, 24) : null, srcChap || null].filter(Boolean).join(' · ').replace(/\|/g, '/') || (isEn ? 'Original section from Brief' : '按 Brief 原创章节');
       const adapt = String(ch?.adaptation || ch?.notes || '-').replace(/\|/g, '/').replace(/\n/g, ' ');
       lines.push(`| ${sec} | ${srcCell} | ${adapt} |`);
+    }
+  }
+
+  if (Array.isArray(plan?.briefDeliverables) && plan.briefDeliverables.length > 0) {
+    lines.push(
+      '',
+      isEn ? '## Brief Deliverables Coverage' : '## Brief 必交项核对表',
+      '',
+      isEn ? '| Brief Requirement | Mapped Slides / Status |' : '| Brief 明确要求模块 | 对应页码 / 处置说明 |',
+      '|---|---|',
+    );
+    for (const item of plan.briefDeliverables) {
+      const req = String(item?.requirement || item?.name || '-').replace(/\|/g, '/');
+      const mapped = Array.isArray(item?.mappedPageIds) && item.mappedPageIds.length > 0
+        ? item.mappedPageIds.join(', ')
+        : (item?.explicitlyRemovedReason ? `*(已确认裁剪：${String(item.explicitlyRemovedReason)})*` : '⚠️ 未映射');
+      lines.push(`| ${req} | ${mapped.replace(/\|/g, '/')} |`);
     }
   }
 
@@ -197,6 +214,13 @@ export function runValidatePlan({ planPath, minRefDecks = 3, allowFewRefs = fals
     }
     if (p.imageSlotsNeeded !== undefined && typeof p.imageSlotsNeeded !== 'number') {
       warnings.push(`NON_NUMERIC_IMAGE_SLOTS: ${pid} has non-numeric imageSlotsNeeded (${Array.isArray(p.imageSlotsNeeded) ? `array[${p.imageSlotsNeeded.length}]` : typeof p.imageSlotsNeeded}) — use a non-negative integer (0/1/2...) so M2 image-slot gating works accurately.`);
+    } else if (
+      p.topology?.usesTable === true &&
+      typeof p.imageSlotsNeeded === 'number' &&
+      p.imageSlotsNeeded >= 1 &&
+      (!Array.isArray(p.missingImages) || p.missingImages.length === 0)
+    ) {
+      warnings.push(`TABLE_IMAGE_SLOTS_INFLATED: ${pid} declares topology.usesTable=true with imageSlotsNeeded=${p.imageSlotsNeeded} (0 missingImages) — pure tables/schedules/budgets should set imageSlotsNeeded: 0 so M2 recalls clean multi-column tables without photo-slot penalty.`);
     }
     if (typeof p.speakerNotes === 'string' && p.speakerNotes.length > 600) {
       warnings.push(`${pid}: speakerNotes is bloated (${p.speakerNotes.length} chars > 600); keep concise talking bullets to avoid pages.json truncation`);
@@ -229,6 +253,25 @@ export function runValidatePlan({ planPath, minRefDecks = 3, allowFewRefs = fals
         const looksCodeIdent = /_/.test(key) || /[a-z][A-Z]/.test(key) || /^[a-zA-Z][a-zA-Z0-9.-]{4,}$/.test(key);
         if (looksCodeIdent) {
           warnings.push(`ASCII_METRICS_LEDGER_KEY: metricsLedger key "${key}" is an ASCII code identifier on a Chinese deck — rename to the exact Chinese prose label (e.g. "参会总人数" / "破冰时长") so cross-slide audit can match slide text.`);
+        }
+      }
+    }
+  }
+
+  // ADR-062 (P1-2): Validate optional `briefDeliverables[]` coverage so Brief mandatory modules never silently drop
+  if (Array.isArray(plan.briefDeliverables) && plan.briefDeliverables.length > 0) {
+    const validPageIdSet = new Set((plan.pages || []).map((p, idx) => String(p.pageId || `P${String(p.slideIndex ?? idx + 1).padStart(2, '0')}`)));
+    for (const item of plan.briefDeliverables) {
+      const reqName = String(item?.requirement || item?.name || '').trim();
+      if (!reqName) continue;
+      const mapped = Array.isArray(item?.mappedPageIds) ? item.mappedPageIds.map(String).filter(Boolean) : [];
+      const removedReason = String(item?.explicitlyRemovedReason || '').trim();
+      if (mapped.length === 0 && !removedReason) {
+        errors.push(`BRIEF_DELIVERABLE_UNMAPPED: Brief requirement "${reqName}" has neither mappedPageIds nor explicitlyRemovedReason — add slide(s) or record explicit client waiver.`);
+      } else {
+        const missingIds = mapped.filter((id) => !validPageIdSet.has(id));
+        if (missingIds.length > 0) {
+          errors.push(`BRIEF_DELIVERABLE_INVALID_PAGE: Brief requirement "${reqName}" references nonexistent pageId(s): ${missingIds.join(', ')}.`);
         }
       }
     }

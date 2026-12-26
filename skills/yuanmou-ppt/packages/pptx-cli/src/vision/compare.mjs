@@ -6,9 +6,9 @@
  * Permanently replaces `vision_kernel.py` (1,976L Python/Pillow) with zero npm deps.
  */
 
-import { spawnSync } from 'node:child_process';
+import { execFile, spawnSync } from 'node:child_process';
 import { deflateSync, inflateSync } from 'node:zlib';
-import { existsSync, readFileSync, writeFileSync, mkdirSync, unlinkSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { crc32 } from '../../../pptx-core/src/util/bytes.mjs';
@@ -281,7 +281,7 @@ function drawTickLabel(rgba, W, H, label, startX, startY) {
 /**
  * Decode PNG directly, or auto-transcode `.jpg/.jpeg/.webp/16-bit PNG` via macOS `sips`, `ffmpeg`, or `magick`.
  */
-function loadImageForInspect(imgPath, tmpDir) {
+export function loadImageForInspect(imgPath, tmpDir) {
   const raw = readFileSync(imgPath);
   const ext = path.extname(imgPath).toLowerCase();
   let transcoded = false;
@@ -941,6 +941,8 @@ export function buildAssetContactSheets(assets = [], outDir, opts = {}) {
   const gap = 12;
   const pad = 12;
 
+  const filePrefix = String(opts.filePrefix || 'asset_contact_sheet').replace(/[^a-zA-Z0-9_-]/g, '_');
+  const startIndex = Math.max(1, Number(opts.startIndex) || 1);
   mkdirSync(path.resolve(outDir), { recursive: true });
   const sheets = [];
 
@@ -997,11 +999,12 @@ export function buildAssetContactSheets(assets = [], outDir, opts = {}) {
       }
     }
 
-    const outPath = path.resolve(outDir, `asset_contact_sheet_${sheetIdx}.png`);
+    const num = startIndex + sheetIdx - 1;
+    const outPath = path.resolve(outDir, `${filePrefix}_${num}.png`);
     const bytes = encodePng(W, H, canvas);
     writeFileSync(outPath, bytes);
     sheets.push({
-      sheetIndex: sheetIdx,
+      sheetIndex: num,
       path: outPath,
       width: W,
       height: H,
@@ -1127,4 +1130,252 @@ export function buildQaOverviewSheets({ compareSheets = [], outDir, slidesPerShe
     if (built) sheets.push({ sheetIndex: sheetIdx, path: built.outPath, width: built.width, height: built.height, mode: hasAnyRef ? 'ref_vs_rendered' : 'rendered_grid', pageIds: chunk.map((s) => s.pageId) });
   }
   return sheets;
+}
+
+// ---------------------------------------------------------------------------
+// ADR-060: Progressive Single-File Selection Board Thumbnail Compressor
+//   Tier 1: macOS single-process batch `sips` -> 640px JPEG q=72 (<1s for 74 imgs)
+//   Tier 2: Cross-platform concurrent `ffmpeg` / `magick` -> 640px JPEG
+//   Tier 3: 100% pure-Node box-filtered RGB-Sub PNG (<=45: 420x236; >45: 320x180)
+// ---------------------------------------------------------------------------
+
+function boxDownsampleRgbaToRgb(img, dstW, dstH) {
+  const out = new Uint8Array(dstW * dstH * 3);
+  const scaleX = img.width / dstW;
+  const scaleY = img.height / dstH;
+  for (let y = 0; y < dstH; y++) {
+    const y0 = Math.floor(y * scaleY);
+    const y1 = Math.min(img.height, Math.max(y0 + 1, Math.ceil((y + 1) * scaleY)));
+    for (let x = 0; x < dstW; x++) {
+      const x0 = Math.floor(x * scaleX);
+      const x1 = Math.min(img.width, Math.max(x0 + 1, Math.ceil((x + 1) * scaleX)));
+      let r = 0;
+      let g = 0;
+      let b = 0;
+      let cnt = 0;
+      for (let sy = y0; sy < y1; sy++) {
+        let idx = (sy * img.width + x0) * 4;
+        for (let sx = x0; sx < x1; sx++) {
+          const a = img.rgba[idx + 3] / 255;
+          r += img.rgba[idx] * a + 255 * (1 - a);
+          g += img.rgba[idx + 1] * a + 255 * (1 - a);
+          b += img.rgba[idx + 2] * a + 255 * (1 - a);
+          cnt++;
+          idx += 4;
+        }
+      }
+      const di = (y * dstW + x) * 3;
+      out[di] = cnt > 0 ? Math.round(r / cnt) : 255;
+      out[di + 1] = cnt > 0 ? Math.round(g / cnt) : 255;
+      out[di + 2] = cnt > 0 ? Math.round(b / cnt) : 255;
+    }
+  }
+  return out;
+}
+
+/** Encode RGB buffer (`width * height * 3`) to compact PNG using Sub scanline filter (`filterType=1`). */
+export function encodeCompactRgbPng(width, height, rgb) {
+  const sig = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  const ihdr = new Uint8Array(13);
+  const iv = new DataView(ihdr.buffer);
+  iv.setUint32(0, width, false);
+  iv.setUint32(4, height, false);
+  ihdr[8] = 8; // bit depth
+  ihdr[9] = 2; // RGB (no alpha channel)
+  ihdr[10] = 0; ihdr[11] = 0; ihdr[12] = 0;
+
+  const stride = width * 3;
+  const raw = new Uint8Array(height * (1 + stride));
+  for (let y = 0; y < height; y++) {
+    const rowOff = y * (1 + stride);
+    const srcOff = y * stride;
+    raw[rowOff] = 1; // PNG Sub filter
+    for (let i = 0; i < stride; i++) {
+      const left = i >= 3 ? rgb[srcOff + i - 3] : 0;
+      raw[rowOff + 1 + i] = (rgb[srcOff + i] - left) & 0xff;
+    }
+  }
+  const compressed = deflateSync(raw, { level: 6 });
+  const c1 = pngChunk('IHDR', ihdr);
+  const c2 = pngChunk('IDAT', compressed);
+  const c3 = pngChunk('IEND', new Uint8Array(0));
+  const out = new Uint8Array(sig.byteLength + c1.byteLength + c2.byteLength + c3.byteLength);
+  let p = 0;
+  for (const part of [sig, c1, c2, c3]) {
+    out.set(part, p);
+    p += part.byteLength;
+  }
+  return out;
+}
+
+function detectMagicMime(buf) {
+  if (!buf || buf.length < 4) return null;
+  if (buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) return 'image/png';
+  if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return 'image/jpeg';
+  if (buf.length >= 12 && buf.toString('ascii', 0, 4) === 'RIFF' && buf.toString('ascii', 8, 12) === 'WEBP') return 'image/webp';
+  return null;
+}
+
+function compressSingleToPureNodeDataUri(filePath, targetW) {
+  try {
+    const raw = readFileSync(filePath);
+    const mime = detectMagicMime(raw);
+    if (!mime) return null;
+    if (mime !== 'image/png') {
+      // Already JPEG/WebP; inline directly without external re-encode
+      return `data:${mime};base64,${raw.toString('base64')}`;
+    }
+    const decoded = decodePng(raw);
+    if (!decoded?.width || !decoded?.height) return `data:image/png;base64,${raw.toString('base64')}`;
+    const dstW = Math.min(decoded.width, targetW);
+    const dstH = Math.max(1, Math.round((decoded.height / decoded.width) * dstW));
+    const rgb = boxDownsampleRgbaToRgb(decoded, dstW, dstH);
+    const pngBytes = encodeCompactRgbPng(dstW, dstH, rgb);
+    return `data:image/png;base64,${Buffer.from(pngBytes).toString('base64')}`;
+  } catch {
+    return null;
+  }
+}
+
+function batchCompressViaSipsSync(validItems, maxDim = 640, quality = 72) {
+  if (process.platform !== 'darwin' || !existsSync('/usr/bin/sips') || validItems.length === 0) return null;
+  const tmpRoot = path.join(os.tmpdir(), `ym_board_sips_${process.pid}_${Date.now()}`);
+  const inDir = path.join(tmpRoot, 'in');
+  const outDir = path.join(tmpRoot, 'out');
+  try {
+    mkdirSync(inDir, { recursive: true });
+    mkdirSync(outDir, { recursive: true });
+    const staged = [];
+    const outMap = new Map();
+    for (let i = 0; i < validItems.length; i++) {
+      const it = validItems[i];
+      const ext = path.extname(it.filePath) || '.png';
+      const stem = `t_${String(i).padStart(4, '0')}`;
+      const stagedPath = path.join(inDir, `${stem}${ext}`);
+      copyFileSync(it.filePath, stagedPath);
+      staged.push({ id: it.id, stem, stagedPath });
+    }
+    const res = spawnSync(
+      '/usr/bin/sips',
+      ['-s', 'format', 'jpeg', '-s', 'formatOptions', String(quality), '-Z', String(maxDim), ...staged.map((s) => s.stagedPath), '--out', outDir],
+      { stdio: 'pipe', timeout: 30_000 },
+    );
+    if (res.status !== 0) return null;
+    for (const s of staged) {
+      const jpgPath = path.join(outDir, `${s.stem}.jpg`);
+      if (existsSync(jpgPath)) {
+        outMap.set(s.id, `data:image/jpeg;base64,${readFileSync(jpgPath).toString('base64')}`);
+      }
+    }
+    return outMap.size > 0 ? outMap : null;
+  } catch {
+    return null;
+  } finally {
+    try { rmSync(tmpRoot, { recursive: true, force: true }); } catch { /* ignore */ }
+  }
+}
+
+/**
+ * Synchronously compress unique selection-board thumbnails into `Map<slideId, dataUri>`.
+ * Uses macOS single-process batch `sips` (640px JPEG q=72) when available, falling back cleanly
+ * to 100% pure-Node adaptive RGB-Sub PNG (`<=45` images: 420px; `>45`: 320px).
+ */
+export function encodeCompressedBoardThumbnailsSync(items, { maxDim = 640, jpegQuality = 72, forcePureNode = false } = {}) {
+  const validItems = [];
+  const seen = new Set();
+  for (const it of items || []) {
+    if (!it?.id || !it?.filePath || seen.has(it.id) || !existsSync(it.filePath)) continue;
+    seen.add(it.id);
+    validItems.push(it);
+  }
+  const result = new Map();
+  if (validItems.length === 0) return result;
+
+  if (!forcePureNode) {
+    const sipsMap = batchCompressViaSipsSync(validItems, maxDim, jpegQuality);
+    if (sipsMap) {
+      for (const [k, v] of sipsMap.entries()) result.set(k, v);
+    }
+  }
+
+  const pureTargetW = validItems.length <= 45 ? 420 : 320;
+  for (const it of validItems) {
+    if (result.has(it.id)) continue;
+    const uri = compressSingleToPureNodeDataUri(it.filePath, pureTargetW);
+    if (uri) result.set(it.id, uri);
+  }
+  return result;
+}
+
+function probeExecutable(bin) {
+  try {
+    const r = spawnSync(bin, ['-version'], { stdio: 'pipe', timeout: 3000 });
+    return r.status === 0;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Async progressive thumbnail compressor: macOS batch `sips` -> concurrent `ffmpeg`/`magick` -> pure-Node RGB-Sub PNG.
+ */
+export async function encodeCompressedBoardThumbnails(items, { maxDim = 640, jpegQuality = 72, concurrency = 6, forcePureNode = false } = {}) {
+  const validItems = [];
+  const seen = new Set();
+  for (const it of items || []) {
+    if (!it?.id || !it?.filePath || seen.has(it.id) || !existsSync(it.filePath)) continue;
+    seen.add(it.id);
+    validItems.push(it);
+  }
+  const result = new Map();
+  if (validItems.length === 0) return result;
+
+  if (!forcePureNode) {
+    const sipsMap = batchCompressViaSipsSync(validItems, maxDim, jpegQuality);
+    if (sipsMap && sipsMap.size === validItems.length) return sipsMap;
+    if (sipsMap) for (const [k, v] of sipsMap.entries()) result.set(k, v);
+
+    const remaining = validItems.filter((it) => !result.has(it.id));
+    if (remaining.length > 0) {
+      const hasFfmpeg = probeExecutable('ffmpeg');
+      const hasMagick = !hasFfmpeg && probeExecutable('magick');
+      if (hasFfmpeg || hasMagick) {
+        const tmpDir = path.join(os.tmpdir(), `ym_board_ext_${process.pid}_${Date.now()}`);
+        mkdirSync(tmpDir, { recursive: true });
+        try {
+          let cursor = 0;
+          const worker = async () => {
+            while (cursor < remaining.length) {
+              const idx = cursor++;
+              const it = remaining[idx];
+              const outJpg = path.join(tmpDir, `t_${idx}.jpg`);
+              await new Promise((resolve) => {
+                const bin = hasFfmpeg ? 'ffmpeg' : 'magick';
+                const args = hasFfmpeg
+                  ? ['-y', '-loglevel', 'error', '-i', it.filePath, '-vf', `scale='min(${maxDim},iw)':-2`, '-q:v', '6', outJpg]
+                  : [it.filePath, '-resize', `${maxDim}x${maxDim}>`, '-quality', String(jpegQuality), outJpg];
+                execFile(bin, args, { timeout: 15_000 }, () => {
+                  if (existsSync(outJpg)) {
+                    try { result.set(it.id, `data:image/jpeg;base64,${readFileSync(outJpg).toString('base64')}`); } catch { /* ignore */ }
+                  }
+                  resolve();
+                });
+              });
+            }
+          };
+          await Promise.all(Array.from({ length: Math.min(concurrency, remaining.length) }, () => worker()));
+        } finally {
+          try { rmSync(tmpDir, { recursive: true, force: true }); } catch { /* ignore */ }
+        }
+      }
+    }
+  }
+
+  const pureTargetW = validItems.length <= 45 ? 420 : 320;
+  for (const it of validItems) {
+    if (result.has(it.id)) continue;
+    const uri = compressSingleToPureNodeDataUri(it.filePath, pureTargetW);
+    if (uri) result.set(it.id, uri);
+  }
+  return result;
 }

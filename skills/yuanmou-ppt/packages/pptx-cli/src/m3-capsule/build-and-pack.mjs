@@ -37,7 +37,240 @@ import { collectSlideMediaAssets, resolveRefPngForPage, writeBlobToPool, resolve
 import { renderSingleCapsuleMicroPptx } from '../shared/schematic-render.mjs';
 import { runCrossSlideAudit } from '../shared/cross-slide-audit.mjs';
 import { validateDraftOutputPath, verifyCopyValidationReceipt } from '../shared/copy-receipt.mjs';
-import { auditCookieCutterLayouts, auditPlannedImagesDropped, findRefPngSlideImageViolations } from './anti-cheat.mjs';
+import {
+  auditCookieCutterLayouts,
+  auditPlannedImagesDropped,
+  auditUnwarrantedBoxChrome,
+  computeContainerChromeStats,
+  findRefPngSlideImageViolations,
+} from './anti-cheat.mjs';
+
+function computeRectIoU(a, b) {
+  if (!a || !b) return 0;
+  const ax = Number(a.x), ay = Number(a.y), aw = Number(a.w), ah = Number(a.h);
+  const bx = Number(b.x), by = Number(b.y), bw = Number(b.w), bh = Number(b.h);
+  if (![ax, ay, aw, ah, bx, by, bw, bh].every(Number.isFinite) || aw <= 0 || ah <= 0 || bw <= 0 || bh <= 0) return 0;
+  const ix = Math.max(0, Math.min(ax + aw, bx + bw) - Math.max(ax, bx));
+  const iy = Math.max(0, Math.min(ay + ah, by + bh) - Math.max(ay, by));
+  const inter = ix * iy;
+  if (inter <= 0) return 0;
+  const union = aw * ah + bw * bh - inter;
+  return union > 0 ? inter / union : 0;
+}
+
+function normalizeRectObj(n) {
+  if (!n || typeof n !== 'object') return null;
+  const r = n.rect || n.box || null;
+  if (r && typeof r === 'object') {
+    const x = Number(r.x), y = Number(r.y), w = Number(r.w), h = Number(r.h);
+    if ([x, y, w, h].every(Number.isFinite) && w > 0 && h > 0) return { x, y, w, h };
+  }
+  const x = Number(n.x), y = Number(n.y), w = Number(n.w ?? n.width), h = Number(n.h ?? n.height);
+  if ([x, y, w, h].every(Number.isFinite) && w > 0 && h > 0) return { x, y, w, h };
+  return null;
+}
+
+function collectLayoutTextSlotRects(layout) {
+  const out = [];
+  const seen = new Set();
+  const walk = (nodes) => {
+    for (const n of nodes || []) {
+      if (!n || typeof n !== 'object') continue;
+      const type = String(n.type || '').toLowerCase();
+      if (type === 'repeat' && typeof n.slot === 'string' && n.slot.trim()) {
+        const repKey = n.slot.trim().replace(/^slot:/, '');
+        const repRect = normalizeRectObj(n);
+        const repLayout = String(n.layout || 'row').toLowerCase();
+        const cellRects = [];
+        if (repRect) {
+          if (repLayout === 'column') {
+            const count = Math.max(1, Number(n.baseCount || n.rows || 3));
+            const gapY = Number(n.gapY ?? n.gap ?? 12);
+            const cellH = Math.max(10, (repRect.h - gapY * (count - 1)) / count);
+            for (let i = 0; i < count; i++) {
+              cellRects.push({ x: repRect.x, y: repRect.y + i * (cellH + gapY), w: repRect.w, h: cellH });
+            }
+          } else {
+            const cols = Math.max(1, Number(n.columns || n.baseCount || 3));
+            const gapX = Number(n.gapX ?? n.gap ?? 16);
+            const cellW = Math.max(10, (repRect.w - gapX * (cols - 1)) / cols);
+            for (let i = 0; i < cols; i++) {
+              cellRects.push({ x: repRect.x + i * (cellW + gapX), y: repRect.y, w: cellW, h: repRect.h });
+            }
+          }
+        }
+        const walkTpl = (it, localOffsetX = 0, localOffsetY = 0) => {
+          if (!it || typeof it !== 'object') return;
+          const itType = String(it.type || '').toLowerCase();
+          const subName = it.subSlot
+            ? String(it.subSlot)
+            : (typeof it.slot === 'string' && it.slot.trim() ? it.slot.trim().replace(/^slot:/, '') : null);
+          const localRect = normalizeRectObj(it);
+          const ox = localRect ? localOffsetX + localRect.x : localOffsetX;
+          const oy = localRect ? localOffsetY + localRect.y : localOffsetY;
+          if (subName && itType !== 'image' && itType !== 'table' && itType !== 'chart') {
+            const fullKey = `${repKey}.${subName}`;
+            if (!seen.has(fullKey)) {
+              seen.add(fullKey);
+              const allCellRects = cellRects.map((cr) => (
+                localRect
+                  ? { x: cr.x + ox, y: cr.y + oy, w: localRect.w, h: localRect.h }
+                  : cr
+              ));
+              out.push({ slot: fullKey, shortSubSlot: subName, rect: allCellRects[0] || null, allCellRects, isRepeatSub: true });
+            }
+          }
+          if (Array.isArray(it.children)) it.children.forEach((c) => walkTpl(c, ox, oy));
+        };
+        if (n.itemTemplate) walkTpl(n.itemTemplate, 0, 0);
+        continue;
+      }
+      if (typeof n.slot === 'string' && n.slot.trim() && type !== 'image' && type !== 'table' && type !== 'chart') {
+        const normKey = n.slot.trim().replace(/^slot:/, '');
+        if (!seen.has(normKey)) {
+          seen.add(normKey);
+          out.push({ slot: normKey, rect: normalizeRectObj(n) });
+        }
+      }
+      if (Array.isArray(n.children)) walk(n.children);
+    }
+  };
+  walk(layout?.nodes || []);
+  return out;
+}
+
+function bindReferenceSlotsToLayout(layout, refSlotsDoc) {
+  const refList = Array.isArray(refSlotsDoc?.slots) ? refSlotsDoc.slots : [];
+  if (refList.length === 0) return {};
+  const layoutSlots = collectLayoutTextSlotRects(layout);
+  const byExactName = new Map();
+  for (const r of refList) {
+    if (r?.slot) byExactName.set(String(r.slot).replace(/^slot:/, ''), r);
+  }
+  const bindings = {};
+  const usedRefSlots = new Set();
+
+  // Pass 1: exact slot-name match
+  for (const ls of layoutSlots) {
+    const exact = byExactName.get(ls.slot) || (ls.shortSubSlot ? byExactName.get(ls.shortSubSlot) : null);
+    if (exact) {
+      usedRefSlots.add(exact.slot);
+      bindings[ls.slot] = {
+        refSlot: exact.slot,
+        matchedBy: 'exact',
+        origCharCount: Number(exact.origCharCount || String(exact.origText || '').replace(/\s+/g, '').length),
+        origTextPreview: String(exact.origText || '').slice(0, 120),
+      };
+    }
+  }
+
+  // Pass 2: spatial IoU >= 0.45 fallback for renamed / restructured slots (including ALL cards of lifted repeats)
+  for (const ls of layoutSlots) {
+    if (bindings[ls.slot]) continue;
+    const probeRects = Array.isArray(ls.allCellRects) && ls.allCellRects.length > 0
+      ? ls.allCellRects
+      : (ls.rect ? [ls.rect] : []);
+    if (probeRects.length === 0) continue;
+    const matched = [];
+    for (const pr of probeRects) {
+      let bestRef = null;
+      let bestIoU = 0;
+      for (const r of refList) {
+        if (!r?.rect || usedRefSlots.has(r.slot)) continue;
+        const iou = computeRectIoU(pr, r.rect);
+        if (iou > bestIoU) {
+          bestIoU = iou;
+          bestRef = r;
+        }
+      }
+      if (bestRef && bestIoU >= 0.45) {
+        usedRefSlots.add(bestRef.slot);
+        matched.push({ ref: bestRef, iou: bestIoU });
+      }
+    }
+    if (matched.length > 0) {
+      const first = matched[0];
+      bindings[ls.slot] = {
+        refSlot: first.ref.slot,
+        ...(matched.length > 1 ? { allRefSlots: matched.map((m) => m.ref.slot) } : {}),
+        matchedBy: 'spatial-iou',
+        iou: Math.round(first.iou * 100) / 100,
+        origCharCount: Number(first.ref.origCharCount || String(first.ref.origText || '').replace(/\s+/g, '').length),
+        origTextPreview: String(first.ref.origText || '').slice(0, 120),
+      };
+    }
+  }
+  return bindings;
+}
+
+function computePaletteHueSpreadDeg(palette) {
+  if (!palette || typeof palette !== 'object') return null;
+  const hexes = [];
+  for (const k of ['primary', 'secondary', 'accent', 'accent1', 'accent2', 'accent3', 'accent4', 'accent5', 'accent6']) {
+    if (typeof palette[k] === 'string') hexes.push(palette[k]);
+  }
+  if (Array.isArray(palette.chartPalette)) {
+    for (const c of palette.chartPalette) {
+      if (typeof c === 'string') hexes.push(c);
+    }
+  }
+  const hues = [];
+  for (const raw of hexes) {
+    const m = String(raw || '').trim().match(/^#?([0-9a-f]{6})$/i);
+    if (!m) continue;
+    const n = parseInt(m[1], 16);
+    const r = ((n >> 16) & 255) / 255;
+    const g = ((n >> 8) & 255) / 255;
+    const b = (n & 255) / 255;
+    const max = Math.max(r, g, b), min = Math.min(r, g, b);
+    const d = max - min;
+    const l = (max + min) / 2;
+    const s = d === 0 ? 0 : d / (1 - Math.abs(2 * l - 1));
+    if (s < 0.15) continue;
+    let h = 0;
+    if (max === r) h = ((g - b) / d + (g < b ? 6 : 0)) * 60;
+    else if (max === g) h = ((b - r) / d + 2) * 60;
+    else h = ((r - g) / d + 4) * 60;
+    hues.push(h);
+  }
+  if (hues.length < 2) return 0;
+  let maxDist = 0;
+  for (let i = 0; i < hues.length; i++) {
+    for (let j = i + 1; j < hues.length; j++) {
+      const diff = Math.abs(hues[i] - hues[j]);
+      const circ = Math.min(diff, 360 - diff);
+      if (circ > maxDist) maxDist = circ;
+    }
+  }
+  return Math.round(maxDist);
+}
+
+function collectBoundImagePathsFromData(dataObj) {
+  const out = [];
+  const walk = (val) => {
+    if (!val) return;
+    if (typeof val === 'string') {
+      const s = val.trim();
+      if (/\.(?:png|jpe?g|webp|gif|svg)$/i.test(s)) out.push(s);
+      return;
+    }
+    if (Array.isArray(val)) {
+      val.forEach(walk);
+      return;
+    }
+    if (typeof val === 'object') {
+      if (typeof val.src === 'string' && val.src.trim()) out.push(val.src.trim());
+      if (typeof val.imageSrc === 'string' && val.imageSrc.trim()) out.push(val.imageSrc.trim());
+      for (const [k, v] of Object.entries(val)) {
+        if (k === 'src' || k === 'imageSrc') continue;
+        walk(v);
+      }
+    }
+  };
+  walk(dataObj?.slotBindings);
+  walk(dataObj?.slots);
+  return [...new Set(out)];
+}
 
 function runPairDiffersStyle(a, b) {
   if (!a || !b) return false;
@@ -149,6 +382,7 @@ export function extractLayoutSlotMetadata(layout) {
                 id: it.id,
                 inRepeat: true,
                 repeatSlot: normKey,
+                optional: Boolean(it.optional),
                 rect: it.rect || null,
               });
             }
@@ -174,6 +408,7 @@ export function extractLayoutSlotMetadata(layout) {
           imageSlots.push({
             slot: s,
             id: n.id,
+            optional: Boolean(n.optional),
             rect: n.rect || null,
           });
         }
@@ -375,6 +610,41 @@ export async function runLockLayout({
   }
 
   const warnings = [];
+  const slideDirPath = path.dirname(absLayoutPath);
+
+  // ADR-062 (P0-6 + P1-2): Inspect sibling extract_report.json (containerDna) & reference_slots.json (full origText)
+  let extractReport = null;
+  const extractReportPath = path.join(slideDirPath, 'extract_report.json');
+  if (existsSync(extractReportPath)) {
+    try { extractReport = JSON.parse(readFileSync(extractReportPath, 'utf8')); } catch { /* ignore */ }
+  }
+  const containerChromeAudit = auditUnwarrantedBoxChrome(layout, extractReport);
+  if (!containerChromeAudit.ok) {
+    return {
+      ok: false,
+      stage: 'container-chrome-gate',
+      errorCode: 'UNWARRANTED_BOX_CHROME',
+      pageId: effectivePageId,
+      containerChromeAudit,
+      error: `UNWARRANTED_BOX_CHROME: ${containerChromeAudit.reasons.join('; ')} — keep the source template's borderless/editorial visual DNA instead of inventing bordered/shadowed card boxes.`,
+    };
+  }
+  if (containerChromeAudit.severity === 'warn') {
+    warnings.push(`UNWARRANTED_BOX_CHROME: ${containerChromeAudit.reasons.join('; ')}`);
+  }
+
+  let referenceSlotsPath = null;
+  let refSlotsDoc = null;
+  let referenceSlotBindings = {};
+  const candidateRefSlotsPath = path.join(slideDirPath, 'reference_slots.json');
+  if (existsSync(candidateRefSlotsPath)) {
+    try {
+      refSlotsDoc = JSON.parse(readFileSync(candidateRefSlotsPath, 'utf8'));
+      referenceSlotsPath = candidateRefSlotsPath;
+      referenceSlotBindings = bindReferenceSlotsToLayout(layout, refSlotsDoc);
+    } catch { /* ignore */ }
+  }
+
   const refSlotImgMatch = String(skeletonBrief?.slot_v2 || '').match(/(?:image|img|photo|图)[^\d]{0,6}(\d+)/i);
   const refImageSlotHint = Number(skeletonBrief?.refImageSlots ?? (refSlotImgMatch ? Number(refSlotImgMatch[1]) : 0));
   if (refImageSlotHint >= 2 && meta.imageSlots.length === 0) {
@@ -471,6 +741,16 @@ export async function runLockLayout({
     supportedInlineRoles: meta.supportedInlineRoles,
     slotGuides: meta.slotGuides,
     slotBudgets: slideBudgets,
+    ...(referenceSlotsPath ? {
+      referenceSlotsPath,
+      refTotalChars: Number(refSlotsDoc?.refTotalChars || 0),
+      referenceSlotBindings,
+    } : {}),
+    containerChromeAudit: {
+      severity: containerChromeAudit.severity,
+      stats: containerChromeAudit.stats,
+      ...(containerChromeAudit.sourceContainerDna ? { sourceContainerDna: containerChromeAudit.sourceContainerDna } : {}),
+    },
   };
 
   const lockFilePath = outLockPath
@@ -494,6 +774,8 @@ export async function runLockLayout({
     layoutSha256,
     allowedSlots: meta.allowedSlots,
     slotBudgetsCount: slideBudgets.length,
+    ...(referenceSlotsPath ? { referenceSlotsPath, referenceSlotsBoundCount: Object.keys(referenceSlotBindings).length } : {}),
+    containerChromeAudit,
     ...(warnings.length > 0 ? { warnings } : {}),
     ...(harvestResult ? { harvest: harvestResult } : {}),
     ...(skeletonCompare ? { compare: skeletonCompare } : {}),
@@ -843,14 +1125,10 @@ export async function runBuildSlide({
     }
 
     let pixelCompare = null;
-    let fidelityAdvisory = null;
     if (leftPng && existsSync(leftPng)) {
       try {
         const diffDir = path.join(effectiveQaDir, `${replica ? 'replica' : 'compare'}_${effectivePageId}`);
         pixelCompare = compareSlidePngs(leftPng, rendered.pngPath, diffDir);
-        if (typeof pixelCompare?.edgeSimilarity === 'number' && pixelCompare.edgeSimilarity < 0.35) {
-          fidelityAdvisory = `LOW_TEMPLATE_SIMILARITY (edgeSimilarity=${pixelCompare.edgeSimilarity}): verify container grammar, block proportions & whitespace against reference PNG before accepting.`;
-        }
       } catch (err) {
         pixelCompare = { error: err instanceof Error ? err.message : String(err) };
       }
@@ -866,7 +1144,6 @@ export async function runBuildSlide({
       comparePdfPath: pdfPath,
       renderSha256: sha256Hex(sheet.bytes),
       ...(pixelCompare ? { pixelCompare } : {}),
-      ...(fidelityAdvisory ? { fidelityAdvisory } : {}),
     };
   }
 
@@ -902,6 +1179,17 @@ export async function runPackCapsules({
   dbPath = null,
   pagesPath = null,
 }) {
+  // ADR-060: Fail-fast guard preventing `--clean-pdf` from silently overwriting `--pdf` side-by-side compare PDF
+  if (pdfOut && cleanPdfOut && path.resolve(pdfOut) === path.resolve(cleanPdfOut)) {
+    return {
+      ok: false,
+      stage: 'pdf-output-path-gate',
+      errorCode: 'PDF_OUTPUT_PATH_COLLISION',
+      pdfPath: path.resolve(pdfOut),
+      cleanPdfPath: path.resolve(cleanPdfOut),
+      error: `--pdf (side-by-side comparison PDF) and --clean-pdf (clean 16:9 presentation PDF) must not target the same path: "${path.resolve(pdfOut)}". Use distinct names (e.g. <Project>_Compare.pdf vs <Project>_Deck.pdf).`,
+    };
+  }
   const effectiveManifestPath = resolveDeckConfigPath(manifestPath, path.dirname(path.resolve(manifestPath || 'YuanMouPPT/deck.json')), true);
   const manifest = JSON.parse(readFileSync(effectiveManifestPath, 'utf8'));
   const baseDir = path.dirname(path.resolve(effectiveManifestPath));
@@ -955,6 +1243,21 @@ export async function runPackCapsules({
     }
   };
 
+  const extractChartXmlText = (chartXmlStr) => {
+    if (!chartXmlStr) return '';
+    try {
+      const doc = parseXml(chartXmlStr);
+      if (!doc?.root) return '';
+      const parts = [
+        ...findAll(doc.root, 'c:v').map((v) => getTextContent(v)),
+        ...findAll(doc.root, 'a:t').map((t) => getTextContent(t)),
+      ].filter(Boolean);
+      return parts.join(' ');
+    } catch {
+      return '';
+    }
+  };
+
   for (const pageId of pageOrder) {
     const capDir = path.join(slidesRoot, pageId);
     const capPath = path.join(capDir, 'capsule.json');
@@ -966,9 +1269,15 @@ export async function runPackCapsules({
       healthFailures.push({ pageId, failedChecks: rawCap.health.failedChecks, checks: rawCap.health.checks });
     }
     const slideTxt = extractXmlText(rawCap.slideXml);
-    const slideLeak = slideTxt.match(PLACEHOLDER_LEAK_RE);
+    // ADR-062 (P0-4): Also audit embedded chart <c:v> and <a:t> text so chart labels/categories/series cannot bypass leak or metrics checks
+    const chartTxt = (rawCap.charts || [])
+      .map((ch) => extractChartXmlText(ch?.chartXml))
+      .filter(Boolean)
+      .join('\n');
+    const combinedSlideTxt = chartTxt ? `${slideTxt}\n${chartTxt}` : slideTxt;
+    const slideLeak = combinedSlideTxt.match(PLACEHOLDER_LEAK_RE);
     if (slideLeak) {
-      pendingGapsChecklist.push({ pageId: rawCap.pageId || pageId, source: 'slide', match: slideLeak[0] });
+      pendingGapsChecklist.push({ pageId: rawCap.pageId || pageId, source: slideTxt.match(PLACEHOLDER_LEAK_RE) ? 'slide' : 'chart', match: slideLeak[0] });
     }
     const notesTxt = extractXmlText(rawCap.notesXml);
     const notesLeak = notesTxt.match(PLACEHOLDER_LEAK_RE);
@@ -995,7 +1304,8 @@ export async function runPackCapsules({
       pageType,
       isAppendix: appendixFlag,
       title: actualTitle.slice(0, 80),
-      text: slideTxt,
+      text: combinedSlideTxt,
+      chartText: chartTxt || undefined,
     });
 
     rawCapsulesMeta.push({
@@ -1270,10 +1580,137 @@ export async function runPackCapsules({
       };
   const blindEval = evalTrigger({ slideCount: capsules.length, isReplica: hasAnyRefPng, isPathALocalEdit: false });
 
-  // Clean M3->M5 handoff mode: emits compare.pdf, compareSheets, and Render-SHA256.
-  // ADR-035: Surface hard upstream blockers (`healthFailures`, `crossSlideAudit` errors, `forbiddenTermLeaks`)
-  // as `ok: false` BEFORE spending M5 blind-audit tokens (while keeping generated `compareSheets` for inspection).
+  // ADR-062 (P1-4): Inspect bound data.json assets against sibling asset_manifest.json for BOTH short (<6) and full decks
+  const assetByAbs = new Map();
+  let hasAssetManifestFile = false;
+  const manifestFile = path.join(baseDir, 'asset_manifest.json');
+  if (existsSync(manifestFile)) {
+    try {
+      const mf = JSON.parse(readFileSync(manifestFile, 'utf8'));
+      if (Array.isArray(mf?.assets)) {
+        hasAssetManifestFile = true;
+        for (const a of mf.assets) {
+          if (!a?.path) continue;
+          assetByAbs.set(path.resolve(a.path), a);
+          for (const dup of a.duplicateSources || []) {
+            if (dup) assetByAbs.set(path.resolve(dup), a);
+          }
+        }
+      }
+    } catch { /* ignore */ }
+  }
+  const isTplAsset = (pStr) => /\/(?:extracted_media|shared_assets|pdf-vector\/assets)\//i.test(String(pStr || '').replace(/\\/g, '/'));
+  const unmanifestedPackViolations = [];
+  if (hasAssetManifestFile) {
+    for (let i = 0; i < capsules.length; i++) {
+      const dp = path.join(capsuleDirs[i], 'data.json');
+      if (!existsSync(dp)) continue;
+      try {
+        const dObj = JSON.parse(readFileSync(dp, 'utf8'));
+        for (const rawSrc of collectBoundImagePathsFromData(dObj)) {
+          const absImg = path.isAbsolute(rawSrc)
+            ? rawSrc
+            : (existsSync(path.resolve(baseDir, rawSrc)) ? path.resolve(baseDir, rawSrc) : path.resolve(rawSrc));
+          if (!isTplAsset(absImg) && !assetByAbs.has(absImg)) {
+            unmanifestedPackViolations.push({ pageId: capsules[i].pageId, path: rawSrc });
+          }
+        }
+      } catch { /* ignore */ }
+    }
+  }
+
+  if (effectiveStrictFinal && unmanifestedPackViolations.length > 0) {
+    return {
+      ok: false,
+      stage: 'unmanifested-asset-gate',
+      errorCode: 'UNMANIFESTED_ASSET_FORBIDDEN',
+      unmanifestedAssets: unmanifestedPackViolations,
+      error: `UNMANIFESTED_ASSET_FORBIDDEN: ${unmanifestedPackViolations.length} slide image(s) are not registered in asset_manifest.json (${unmanifestedPackViolations.map((v) => `${v.pageId}:${path.basename(v.path)}`).join(', ')}); run collect-assets --merge before packing.`,
+    };
+  }
+
+  // Clean M3->M5 handoff mode: emits compare.pdf, compareSheets, audit_telemetry.json, and Render-SHA256.
+  // ADR-035 + ADR-062: Surface hard upstream blockers BEFORE spending M5 blind-audit tokens AND emit
+  // machine-readable `YuanMouPPT/qa/audit_telemetry.json` so cold-start M5 sees exact density, chrome & asset provenance.
   if (prepareAudit) {
+    const effectiveQaDir = qaDir ? path.resolve(qaDir) : path.resolve(baseDir, 'qa');
+    mkdirSync(effectiveQaDir, { recursive: true });
+
+    const telemetrySlides = capsules.map((cap, idx) => {
+      const capDir = capsuleDirs[idx];
+      const cs = crossAuditSlides[idx] || {};
+      const nonWsChars = String(cs.text || '').replace(/\s+/g, '').length;
+      let layoutObj = null;
+      let extractRep = null;
+      let refSlotsDoc = null;
+      let dataObj = null;
+      const lp = rawCapsulesMeta[idx]?.layoutPath || path.join(capDir, 'layout.json');
+      const layoutOwnerDir = lp ? path.dirname(lp) : capDir;
+      if (lp && existsSync(lp)) { try { layoutObj = JSON.parse(readFileSync(lp, 'utf8')); } catch { /* ignore */ } }
+      const erp = existsSync(path.join(layoutOwnerDir, 'extract_report.json'))
+        ? path.join(layoutOwnerDir, 'extract_report.json')
+        : path.join(capDir, 'extract_report.json');
+      if (existsSync(erp)) { try { extractRep = JSON.parse(readFileSync(erp, 'utf8')); } catch { /* ignore */ } }
+      const rsp = existsSync(path.join(layoutOwnerDir, 'reference_slots.json'))
+        ? path.join(layoutOwnerDir, 'reference_slots.json')
+        : path.join(capDir, 'reference_slots.json');
+      if (existsSync(rsp)) { try { refSlotsDoc = JSON.parse(readFileSync(rsp, 'utf8')); } catch { /* ignore */ } }
+      const dp = path.join(capDir, 'data.json');
+      if (existsSync(dp)) { try { dataObj = JSON.parse(readFileSync(dp, 'utf8')); } catch { /* ignore */ } }
+
+      const chromeStats = layoutObj ? computeContainerChromeStats(layoutObj) : null;
+      const chromeAudit = layoutObj ? auditUnwarrantedBoxChrome(layoutObj, extractRep) : null;
+      const rawImgs = dataObj ? collectBoundImagePathsFromData(dataObj) : [];
+      const boundAssets = rawImgs.map((rawSrc) => {
+        const absImg = path.isAbsolute(rawSrc)
+          ? rawSrc
+          : (existsSync(path.resolve(baseDir, rawSrc)) ? path.resolve(baseDir, rawSrc) : path.resolve(rawSrc));
+        const rec = assetByAbs.get(absImg) || null;
+        return {
+          path: rawSrc,
+          filename: path.basename(absImg),
+          isTemplateAsset: isTplAsset(absImg),
+          inManifest: Boolean(rec),
+          usable: rec ? rec.usable !== false : null,
+          assetRole: rec?.assetRole || null,
+          sceneNote: rec?.sceneNote || null,
+        };
+      });
+      const nonTplAssets = boundAssets.filter((a) => !a.isTemplateAsset);
+      return {
+        pageId: cap.pageId,
+        slideIndex: idx + 1,
+        pageType: cap.pageType,
+        title: cs.title || '',
+        charCount: nonWsChars,
+        refTotalChars: refSlotsDoc?.refTotalChars ?? extractRep?.containerDna?.refTotalChars ?? null,
+        containerChrome: chromeStats,
+        sourceContainerDna: extractRep?.containerDna || null,
+        unwarrantedChromeSeverity: chromeAudit?.severity || 'ok',
+        boundAssets,
+        missingSceneNoteCount: nonTplAssets.filter((a) => a.inManifest && !a.sceneNote && a.assetRole !== 'page_backdrop').length,
+        unmanifestedAssetCount: hasAssetManifestFile ? nonTplAssets.filter((a) => !a.inManifest).length : 0,
+        ...(cs.chartText ? { chartTexts: cs.chartText.split('\n').filter(Boolean) } : {}),
+      };
+    });
+
+    const telemetryPayload = {
+      schemaVersion: '2.3',
+      generatedAt: new Date().toISOString(),
+      renderSha256,
+      totalSlides: capsules.length,
+      paletteHueSpreadDeg: computePaletteHueSpreadDeg(mergedConfig.palette),
+      summary: {
+        textWallSlides: telemetrySlides.filter((s) => s.pageType === 'content' && s.charCount > 280).map((s) => ({ pageId: s.pageId, charCount: s.charCount })),
+        slidesMissingAssetSceneNote: telemetrySlides.filter((s) => s.missingSceneNoteCount > 0).map((s) => s.pageId),
+        slidesWithUnmanifestedAsset: telemetrySlides.filter((s) => s.unmanifestedAssetCount > 0).map((s) => s.pageId),
+        slidesWithUnwarrantedChrome: telemetrySlides.filter((s) => s.unwarrantedChromeSeverity !== 'ok').map((s) => ({ pageId: s.pageId, severity: s.unwarrantedChromeSeverity })),
+      },
+      slides: telemetrySlides,
+    };
+    const telemetryPath = path.join(effectiveQaDir, 'audit_telemetry.json');
+    writeFileSync(telemetryPath, JSON.stringify(telemetryPayload, null, 2), 'utf8');
+
     const preAuditBlockers = [];
     if (healthFailures.length > 0) preAuditBlockers.push(`${healthFailures.length} slide(s) failed H01/H02/H03 health checks`);
     if (!crossSlideAudit.ok) {
@@ -1289,6 +1726,9 @@ export async function runPackCapsules({
     if (copyValidation && !copyValidation.ok) preAuditBlockers.push(copyValidation.error);
     if (!cookieCutterAudit.ok) preAuditBlockers.push(cookieCutterAudit.error);
     if (!plannedImagesAudit.ok) preAuditBlockers.push(plannedImagesAudit.error);
+    if (unmanifestedPackViolations.length > 0) {
+      preAuditBlockers.push(`UNMANIFESTED_ASSET_FORBIDDEN: ${unmanifestedPackViolations.length} image(s) not registered in asset_manifest.json (${unmanifestedPackViolations.map((v) => `${v.pageId}:${path.basename(v.path)}`).join(', ')})`);
+    }
     return {
       ok: preAuditBlockers.length === 0,
       stage: preAuditBlockers.length === 0 ? 'audit-prepared' : 'audit-prepare-blocked',
@@ -1297,6 +1737,7 @@ export async function runPackCapsules({
       outPath: absOut,
       slideCount: capsules.length,
       pdfPath,
+      telemetryPath,
       renderSha256,
       cacheHits,
       compareSheets,

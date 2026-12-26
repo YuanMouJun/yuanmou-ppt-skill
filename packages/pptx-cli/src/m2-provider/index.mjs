@@ -10,8 +10,12 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { assignSharedLayoutGroups, VALID_V3_ARCHETYPES, VALID_V3_DIAGRAM_FAMILIES } from '../../../pptx-core/index.mjs';
 import {
+  buildBatchPageIntentRowMap,
   cleanupPreviewCache,
   downloadPreviewsWithConcurrency,
+  extractPageIntentTerms,
+  openSharedSearchContext,
+  preloadCohesivePoolRows,
   searchSlidesV2,
   searchDecks,
   deckOutline,
@@ -24,10 +28,14 @@ import {
   loadCustomProvider,
 } from './sqlite-v2.mjs';
 import { printProviderCliHelp } from '../shared/cli-help.mjs';
-import { createPublicTrialProvider, isPublicTrialDisabled, isPublicTrialForced, readTrialCacheInfo, resolveDefaultDbPath, syncPublicTrialIndex } from '../shared/public-trial.mjs';
+import { createPublicTrialProvider, hasMountedCustomProvider, isPublicTrialDisabled, isPublicTrialForced, readTrialCacheInfo, resolveDefaultDbPath, syncPublicTrialIndex } from '../shared/public-trial.mjs';
 import { checkSkillUpdate } from '../shared/updater.mjs';
 import { detectDeliverableLocale, getBoardLocaleStrings } from '../shared/assets-summary.mjs';
-import { buildLabeledRowGridPng } from '../vision/compare.mjs';
+import {
+  buildLabeledRowGridPng,
+  encodeCompressedBoardThumbnails,
+  encodeCompressedBoardThumbnailsSync,
+} from '../vision/compare.mjs';
 import {
   buildCjkBigramFtsIndex,
   detectHueFamilyFromVisualFields,
@@ -183,6 +191,29 @@ const htmlEsc = (s) =>
     .replace(/"/g, '&quot;');
 
 /**
+ * ADR-061: Detect M1 <-> M2 index channel mismatch (e.g. M1 generated 64-char SHA-256 deck hashes
+ * from a full local/mounted library while M2 was invoked with `--public-trial` against an anonymous
+ * `deck_cluster_id` DB). Returns a clear actionable warning string or `null`.
+ */
+export function detectPlanDbMismatch(plan, caps, { forcePublicTrial = false, hasCustomProv = false } = {}) {
+  if (!plan || !caps || !caps.isAnonymousCluster) return null;
+  const planHashes = [];
+  for (const bd of Array.isArray(plan.borrowedDecks) ? plan.borrowedDecks : []) {
+    const h = typeof bd === 'string' ? bd : bd?.deckHash;
+    if (h) planHashes.push(String(h).trim());
+  }
+  for (const p of Array.isArray(plan.pages) ? plan.pages : []) {
+    if (p?.borrowedFrom?.deckHash) planHashes.push(String(p.borrowedFrom.deckHash).trim());
+  }
+  const sha64Count = planHashes.filter((h) => /^[a-f0-9]{64}$/i.test(h)).length;
+  if (sha64Count === 0) return null;
+  if (forcePublicTrial && hasCustomProv) {
+    return `PLAN_DB_MISMATCH: pages.json 引用了 ${sha64Count} 条 64 位 SHA-256 方案哈希，但当前 M2 因显式传入 --public-trial / YUANMOU_PUBLIC_TRIAL=1 正在查询匿名化体验库（deck_cluster_id）。检测到本机已挂载本地扩展通道，请去掉 --public-trial 重跑，以解锁全量库与原页精准召回。`;
+  }
+  return `PLAN_DB_MISMATCH: pages.json 引用了 ${sha64Count} 条 64 位 SHA-256 方案哈希，但当前 M2 正在查询匿名化体验库（deck_cluster_id），M1 借壳引用与原案哈希将无法命中，请确认 M1 与 M2 使用同一版式库通道。`;
+}
+
+/**
  * Generate a compact single-select HTML board (`selection_board.html`, ADR-027 + ADR-028):
  * - Locked Shell pages (`shellLocked: true`) render in-place as compact read-only bars (no re-selection needed).
  * - Unlocked content pages default to UNCHECKED (clicking a checked card unchecks it); unchecked pages are exported
@@ -197,14 +228,51 @@ export function buildSelectionBoardHtml(batchResults, opts = {}) {
   const locale = opts.locale || detectDeliverableLocale(opts.boardOut || '', sampleTitles);
   const L = getBoardLocaleStrings(locale);
 
-  const resolveThumbHtml = (c) => {
+  // ADR-060: Self-contained single-file HTML — collect unique candidate images by slideId and inline
+  // compressed data URIs once into `const IMGS = {...}` (keeps `board_assets/` intact for Round-2 `--reselect-from`).
+  let inlineImagesMap = opts.inlineImagesMap instanceof Map ? opts.inlineImagesMap : null;
+  if (!inlineImagesMap && opts.inlineImages !== false) {
+    const toCompress = [];
+    for (const page of batchResults || []) {
+      for (const c of page?.candidates || []) {
+        if (!c?.slideId) continue;
+        const absFromRel = boardDir && c.boardAssetRelPath ? path.resolve(boardDir, c.boardAssetRelPath) : null;
+        const srcFile = (absFromRel && existsSync(absFromRel))
+          ? absFromRel
+          : (c.localPreviewPath && existsSync(c.localPreviewPath) ? c.localPreviewPath : null);
+        if (srcFile) toCompress.push({ id: c.slideId, filePath: srcFile });
+      }
+    }
+    if (toCompress.length > 0) {
+      inlineImagesMap = encodeCompressedBoardThumbnailsSync(toCompress);
+    }
+  }
+  const usedInlineImages = {};
+
+  const zoomBtnLabel = locale === 'en' ? 'Zoom' : '放大';
+  const browserTip = locale === 'en'
+    ? 'Tip: Open this HTML in your default browser (Chrome / Safari / Edge) to select layouts & copy JSON — in-app previewers may disable interactive clicks.'
+    : '提示：请用系统默认浏览器（如 Chrome / Safari / Edge）打开本页勾选并复制 JSON（客户端内置预览器可能禁交互或进入批注模式）。';
+  const noscriptTip = locale === 'en'
+    ? 'Interactive scripts are blocked in this previewer. Please open this file in your system default browser (Chrome / Safari / Edge) to select layouts.'
+    : '当前预览环境已禁用脚本交互，无法勾选或复制选版 JSON。请改用系统默认浏览器（Chrome / Safari / Edge）打开本文件。';
+
+  const resolveThumbHtml = (c, allowZoom = true) => {
     if (!c) return `<div class="noimg">${L.noImg}</div>`;
-    if (c.boardAssetRelPath) return `<img class="th" src="${esc(c.boardAssetRelPath)}" loading="lazy" alt="${esc(c.slideId)}">`;
+    const sid = String(c.slideId || '');
+    const zoomBtn = allowZoom && sid
+      ? `<button type="button" class="zbtn" title="${esc(zoomBtnLabel)}" onclick="event.preventDefault();event.stopPropagation();openZoom('${esc(sid)}')">${esc(zoomBtnLabel)}</button>`
+      : '';
+    if (inlineImagesMap && sid && inlineImagesMap.has(sid)) {
+      usedInlineImages[sid] = inlineImagesMap.get(sid);
+      return `<div class="th-wrap"><img class="th" data-sid="${esc(sid)}" loading="lazy" alt="${esc(sid)}">${zoomBtn}</div>`;
+    }
+    if (c.boardAssetRelPath) return `<div class="th-wrap"><img class="th" data-sid="${esc(sid)}" src="${esc(c.boardAssetRelPath)}" loading="lazy" alt="${esc(sid)}">${zoomBtn}</div>`;
     if (c.localPreviewPath) {
       const imgSrc = boardDir ? path.relative(boardDir, c.localPreviewPath).replace(/\\/g, '/') : c.localPreviewPath;
-      return `<img class="th" src="${esc(imgSrc)}" loading="lazy" alt="${esc(c.slideId)}">`;
+      return `<div class="th-wrap"><img class="th" data-sid="${esc(sid)}" src="${esc(imgSrc)}" loading="lazy" alt="${esc(sid)}">${zoomBtn}</div>`;
     }
-    if (c.previewLocator && /^https?:\/\//i.test(c.previewLocator)) return `<img class="th" src="${esc(c.previewLocator)}" loading="lazy" alt="${esc(c.slideId)}">`;
+    if (c.previewLocator && /^https?:\/\//i.test(c.previewLocator)) return `<div class="th-wrap"><img class="th" data-sid="${esc(sid)}" src="${esc(c.previewLocator)}" loading="lazy" alt="${esc(sid)}">${zoomBtn}</div>`;
     return `<div class="noimg">${L.noImgOffline}</div>`;
   };
 
@@ -314,7 +382,9 @@ export function buildSelectionBoardHtml(batchResults, opts = {}) {
   }
 
   const poolBannerHtml = formatCohesivePoolBannerHtml(opts.cohesivePool, esc, locale);
-  return `<!doctype html><html lang="${L.lang}"><head><meta charset="utf-8"><title>${esc(L.title)}</title><style>body{font-family:system-ui,-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;background:#0f172a;color:#e2e8f0;margin:0;padding:0 16px 32px}.topbar{position:sticky;top:0;z-index:50;display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;background:rgba(15,23,42,.96);backdrop-filter:blur(8px);border-bottom:1px solid #1e293b;padding:12px 4px;margin-bottom:12px}.topbar h2{margin:0;font-size:15px}.topbar .hint{font-size:12px;color:#94a3b8;margin-top:3px}.pool-bar{display:flex;align-items:center;flex-wrap:wrap;gap:8px;background:#111c33;border:1px solid #1e3a5f;border-radius:8px;padding:8px 12px;margin-bottom:14px;font-size:12px;color:#cbd5e1}.pool-chip{padding:2px 8px;border-radius:999px;font-size:11px;font-weight:600}.pool-chip.anchor{background:#065f46;color:#a7f3d0}.pool-chip.comp{background:#7c2d12;color:#fed7aa}.pool-chip.esc{background:#4c1d95;color:#e9d5ff}.comp{background:#c2410c;color:#ffedd5;font-size:10px;padding:1px 5px;border-radius:3px;margin-left:4px;font-weight:600}.esc{background:#6d28d9;color:#ede9fe;font-size:10px;padding:1px 5px;border-radius:3px;margin-left:4px;font-weight:600}.bar-actions{display:flex;align-items:center;gap:10px;flex-wrap:wrap}.prog{font-size:13px;background:#1e293b;border:1px solid #334155;padding:6px 10px;border-radius:6px;color:#cbd5e1}.prog b{color:#38bdf8}.prog b.ok{color:#34d399}.prog b.warn{color:#fbbf24}section{margin-bottom:14px}.shell-locked{margin-bottom:10px}.locked-row{display:flex;align-items:center;justify-content:space-between;gap:14px;background:#0b192c;border:1px dashed #10b981;border-radius:8px;padding:8px 12px}.locked-info{flex:1;min-width:0}.locked-thumb{width:176px;flex-shrink:0}.locked-thumb .th{margin:0}.g{display:grid;grid-template-columns:240px repeat(auto-fill,minmax(230px,1fr));gap:10px}.orig{background:#172554;border:1px solid #1d4ed8;border-radius:8px;padding:10px}.grp-card{background:#1e1b4b;border-color:#6366f1}.row-head{display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:4px}.st-pill{font-size:10px;padding:2px 6px;border-radius:999px;background:#1e293b;color:#94a3b8;border:1px solid #334155;white-space:nowrap}.st-pill.picked{background:#065f46;color:#6ee7b7;border-color:#10b981}.st-pill.locked{background:#064e3b;color:#a7f3d0;border-color:#10b981}.st-pill.reselect{background:#451a03;color:#fde68a;border-color:#d97706}.split-btn{margin-top:8px;padding:4px 8px;font-size:11px;background:#312e81;color:#c7d2fe;border:1px solid #6366f1;border-radius:4px;cursor:pointer}.tag{font-size:11px;color:#93c5fd}.brw{font-size:11px;color:#a7f3d0;margin-top:4px}.ent{font-size:11px;color:#fde68a;margin-top:6px}.c{display:block;background:#1e293b;border:1px solid #334155;border-radius:8px;padding:10px;cursor:pointer;transition:border-color .15s,background .15s}.c:has(input:checked){border-color:#38bdf8;background:#0c4a6e;box-shadow:0 0 0 1px #38bdf8}.th{width:100%;aspect-ratio:16/9;object-fit:cover;border-radius:4px;margin:6px 0;background:#020617;display:block}.noimg{width:100%;aspect-ratio:16/9;display:flex;align-items:center;justify-content:center;font-size:11px;color:#64748b;background:#0f172a;border-radius:4px;margin:6px 0}.ir{background:#10b981;color:#022c22;font-size:10px;padding:1px 4px;border-radius:3px;margin-left:4px;font-weight:600}.scen{background:#065f46;color:#6ee7b7;font-size:10px;padding:1px 5px;border-radius:3px;margin-left:4px;font-weight:600}.m1ref{background:#f59e0b;color:#451a03;font-size:10px;padding:1px 5px;border-radius:3px;margin-left:4px;font-weight:600}.tr{background:#334155;color:#e2e8f0;font-size:10px;padding:1px 4px;border-radius:3px;margin-left:4px}.sc{background:#1e3a8a;color:#bfdbfe;font-size:10px;padding:1px 5px;border-radius:3px;margin-left:4px}.src{font-size:11px;color:#93c5fd;margin-top:4px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.bdg{margin-top:4px}.vec{background:#064e3b;color:#6ee7b7;font-size:10px;padding:1px 5px;border-radius:3px}.pic{background:#1e3a8a;color:#93c5fd;font-size:10px;padding:1px 5px;border-radius:3px}small{color:#94a3b8;display:block;margin-top:4px;font-size:11px}p{font-size:11px;color:#cbd5e1;margin:6px 0 0}.btn{padding:8px 14px;background:#2563eb;color:#fff;border:0;border-radius:6px;cursor:pointer;font-size:13px;font-weight:600;transition:background .15s}.btn.ok{background:#059669}.btn-sec{background:#334155;color:#e2e8f0}.toast{position:fixed;right:20px;bottom:20px;z-index:99;background:#065f46;color:#ecfdf5;border:1px solid #10b981;padding:10px 16px;border-radius:8px;font-size:13px;box-shadow:0 10px 25px rgba(0,0,0,.4);opacity:0;transform:translateY(8px);pointer-events:none;transition:opacity .2s,transform .2s}.toast.show{opacity:1;transform:translateY(0)}</style></head><body><div class="topbar"><div><h2>${esc(L.heading)}</h2><div class="hint">${esc(L.hint)}</div></div><div class="bar-actions"><span class="prog" id="prog">${L.progHtml(lockedShellCount, 0, selectablePageCount, selectablePageCount)}</span><button type="button" class="btn" id="copyBtn" onclick="copySel()">${esc(L.copyBtn)}</button><button type="button" class="btn btn-sec" onclick="downloadSel()">${esc(L.downloadBtn)}</button></div></div>${poolBannerHtml}${sections.join('')}<pre id="o"></pre><div class="toast" id="toast"></div><script>const splitGroups=new Set();let toastTimer=null;function showToast(msg){const t=document.getElementById('toast');t.textContent=msg;t.classList.add('show');clearTimeout(toastTimer);toastTimer=setTimeout(()=>t.classList.remove('show'),3600);}function prepRadio(lbl){const inp=lbl.querySelector('input[type="radio"]');if(inp)inp.dataset.prev=inp.checked?'1':'0';}function clickRadio(inp){if(inp.dataset.prev==='1'){inp.checked=false;inp.dataset.prev='0';}syncSectionState(inp.closest('section'));}function syncSectionState(sec){if(!sec||sec.dataset.shellLocked==='1')return;const checked=sec.querySelector('input[type="radio"]:checked');const pill=sec.querySelector('.st-pill');if(checked){sec.dataset.picked='1';if(pill){pill.textContent=${JSON.stringify(L.pickedPill)};pill.className='st-pill picked';}}else{delete sec.dataset.picked;if(pill){pill.textContent=${JSON.stringify(L.reselectPill)};pill.className='st-pill reselect';}}updateProgress();}function updateProgress(){let locked=0,picked=0,selectable=0;document.querySelectorAll('section').forEach(sec=>{if(sec.style.display==='none')return;const cnt=Number(sec.dataset.pageCount||1);if(sec.dataset.shellLocked==='1'){locked+=cnt;return;}selectable+=cnt;if(sec.querySelector('input[type="radio"]:checked'))picked+=cnt;});const unsel=Math.max(0,selectable-picked);document.getElementById('prog').innerHTML=${L.progJs};}function toggleSplit(g){const on=!splitGroups.has(g);if(on)splitGroups.add(g);else splitGroups.delete(g);document.querySelectorAll('.grp-merged[data-grp="'+g+'"]').forEach(e=>e.style.display=on?'none':'');document.querySelectorAll('.grp-split[data-grp="'+g+'"]').forEach(e=>e.style.display=on?'':'none');updateProgress();}function collectSel(){const lockedShell={},selected={},reselect=[];document.querySelectorAll('section').forEach(sec=>{if(sec.style.display==='none')return;if(sec.dataset.shellLocked==='1'){lockedShell[sec.dataset.pageId]=sec.dataset.slideId;return;}const checked=sec.querySelector('input[type="radio"]:checked');if(checked){if(checked.dataset.members){checked.dataset.members.split(',').forEach(m=>selected[m]=checked.value);}else{selected[sec.dataset.pageId||checked.name.replace(/^p:/,'')]=checked.value;}}else{if(sec.dataset.members){sec.dataset.members.split(',').forEach(m=>reselect.push(m));}else if(sec.dataset.pageId){reselect.push(sec.dataset.pageId);}}});return {lockedShell,selected,reselect};}function fallbackCopy(text){const ta=document.createElement('textarea');ta.value=text;ta.style.position='fixed';ta.style.opacity='0';document.body.appendChild(ta);ta.select();let ok=false;try{ok=document.execCommand('copy');}catch{}document.body.removeChild(ta);return ok;}async function copySel(){const r=collectSel();const s=JSON.stringify(r,null,2);document.getElementById('o').textContent=s;let copied=false;if(navigator.clipboard&&navigator.clipboard.writeText){try{await navigator.clipboard.writeText(s);copied=true;}catch{copied=fallbackCopy(s);}}else{copied=fallbackCopy(s);}const btn=document.getElementById('copyBtn');btn.textContent=copied?${JSON.stringify(L.copiedBtn)}:${JSON.stringify(L.fallbackBtn)};btn.classList.add('ok');setTimeout(()=>{btn.textContent=${JSON.stringify(L.copyBtn)};btn.classList.remove('ok');},2400);const doneCnt=Object.keys(r.lockedShell).length+Object.keys(r.selected).length;const msg=r.reselect.length>0?(${L.toastReselect}):(${L.toastDone});showToast(copied?msg:${L.toastFallback});}function downloadSel(){const r=collectSel();const s=JSON.stringify(r,null,2);const blob=new Blob([s],{type:'application/json'});const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download='selections.json';a.click();URL.revokeObjectURL(a.href);showToast(${L.toastDownload});}updateProgress();</script></body></html>`;
+  const dbMismatchBannerHtml = opts.dbMismatchWarning ? `<div class="noscript-warn">${esc(opts.dbMismatchWarning)}</div>` : '';
+  const imgsJsonSafe = JSON.stringify(usedInlineImages).replace(/</g, '\\u003c');
+  return `<!doctype html><html lang="${L.lang}"><head><meta charset="utf-8"><title>${esc(L.title)}</title><style>body{font-family:system-ui,-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;background:#0f172a;color:#e2e8f0;margin:0;padding:0 16px 32px}.topbar{position:sticky;top:0;z-index:50;display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;background:rgba(15,23,42,.96);backdrop-filter:blur(8px);border-bottom:1px solid #1e293b;padding:12px 4px;margin-bottom:10px}.topbar h2{margin:0;font-size:15px}.topbar .hint{font-size:12px;color:#94a3b8;margin-top:3px}.browser-tip{background:#172554;border:1px solid #1d4ed8;color:#bfdbfe;border-radius:8px;padding:7px 12px;margin-bottom:10px;font-size:12px}.noscript-warn{background:#7c2d12;border:1px solid #f59e0b;color:#fef3c7;border-radius:8px;padding:10px 14px;margin-bottom:12px;font-size:13px;font-weight:600}.pool-bar{display:flex;align-items:center;flex-wrap:wrap;gap:8px;background:#111c33;border:1px solid #1e3a5f;border-radius:8px;padding:8px 12px;margin-bottom:14px;font-size:12px;color:#cbd5e1}.pool-chip{padding:2px 8px;border-radius:999px;font-size:11px;font-weight:600}.pool-chip.anchor{background:#065f46;color:#a7f3d0}.pool-chip.comp{background:#7c2d12;color:#fed7aa}.pool-chip.esc{background:#4c1d95;color:#e9d5ff}.comp{background:#c2410c;color:#ffedd5;font-size:10px;padding:1px 5px;border-radius:3px;margin-left:4px;font-weight:600}.esc{background:#6d28d9;color:#ede9fe;font-size:10px;padding:1px 5px;border-radius:3px;margin-left:4px;font-weight:600}.bar-actions{display:flex;align-items:center;gap:10px;flex-wrap:wrap}.prog{font-size:13px;background:#1e293b;border:1px solid #334155;padding:6px 10px;border-radius:6px;color:#cbd5e1}.prog b{color:#38bdf8}.prog b.ok{color:#34d399}.prog b.warn{color:#fbbf24}section{margin-bottom:14px}.shell-locked{margin-bottom:10px}.locked-row{display:flex;align-items:center;justify-content:space-between;gap:14px;background:#0b192c;border:1px dashed #10b981;border-radius:8px;padding:8px 12px}.locked-info{flex:1;min-width:0}.locked-thumb{width:176px;flex-shrink:0}.locked-thumb .th{margin:0}.g{display:grid;grid-template-columns:240px repeat(auto-fill,minmax(230px,1fr));gap:10px}.orig{background:#172554;border:1px solid #1d4ed8;border-radius:8px;padding:10px}.grp-card{background:#1e1b4b;border-color:#6366f1}.row-head{display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:4px}.st-pill{font-size:10px;padding:2px 6px;border-radius:999px;background:#1e293b;color:#94a3b8;border:1px solid #334155;white-space:nowrap}.st-pill.picked{background:#065f46;color:#6ee7b7;border-color:#10b981}.st-pill.locked{background:#064e3b;color:#a7f3d0;border-color:#10b981}.st-pill.reselect{background:#451a03;color:#fde68a;border-color:#d97706}.split-btn{margin-top:8px;padding:4px 8px;font-size:11px;background:#312e81;color:#c7d2fe;border:1px solid #6366f1;border-radius:4px;cursor:pointer}.tag{font-size:11px;color:#93c5fd}.brw{font-size:11px;color:#a7f3d0;margin-top:4px}.ent{font-size:11px;color:#fde68a;margin-top:6px}.c{display:block;background:#1e293b;border:1px solid #334155;border-radius:8px;padding:10px;cursor:pointer;transition:border-color .15s,background .15s}.c:has(input:checked){border-color:#38bdf8;background:#0c4a6e;box-shadow:0 0 0 1px #38bdf8}.th-wrap{position:relative}.th{width:100%;aspect-ratio:16/9;object-fit:cover;border-radius:4px;margin:6px 0;background:#020617;display:block}.zbtn{position:absolute;top:10px;right:6px;padding:2px 7px;font-size:11px;background:rgba(15,23,42,.82);color:#e2e8f0;border:1px solid #475569;border-radius:4px;cursor:pointer;opacity:.85}.zbtn:hover{opacity:1;background:#1d4ed8;border-color:#60a5fa}.noimg{width:100%;aspect-ratio:16/9;display:flex;align-items:center;justify-content:center;font-size:11px;color:#64748b;background:#0f172a;border-radius:4px;margin:6px 0}.ir{background:#10b981;color:#022c22;font-size:10px;padding:1px 4px;border-radius:3px;margin-left:4px;font-weight:600}.scen{background:#065f46;color:#6ee7b7;font-size:10px;padding:1px 5px;border-radius:3px;margin-left:4px;font-weight:600}.m1ref{background:#f59e0b;color:#451a03;font-size:10px;padding:1px 5px;border-radius:3px;margin-left:4px;font-weight:600}.tr{background:#334155;color:#e2e8f0;font-size:10px;padding:1px 4px;border-radius:3px;margin-left:4px}.sc{background:#1e3a8a;color:#bfdbfe;font-size:10px;padding:1px 5px;border-radius:3px;margin-left:4px}.src{font-size:11px;color:#93c5fd;margin-top:4px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.bdg{margin-top:4px}.vec{background:#064e3b;color:#6ee7b7;font-size:10px;padding:1px 5px;border-radius:3px}.pic{background:#1e3a8a;color:#93c5fd;font-size:10px;padding:1px 5px;border-radius:3px}small{color:#94a3b8;display:block;margin-top:4px;font-size:11px}p{font-size:11px;color:#cbd5e1;margin:6px 0 0}.btn{padding:8px 14px;background:#2563eb;color:#fff;border:0;border-radius:6px;cursor:pointer;font-size:13px;font-weight:600;transition:background .15s}.btn.ok{background:#059669}.btn-sec{background:#334155;color:#e2e8f0}#o{display:none;width:100%;box-sizing:border-box;min-height:150px;margin-top:14px;padding:10px;background:#020617;color:#a7f3d0;border:1px solid #334155;border-radius:8px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px}#o.show{display:block}.lb{position:fixed;inset:0;z-index:120;background:rgba(2,6,23,.88);display:none;align-items:center;justify-content:center;padding:24px;cursor:zoom-out}.lb.show{display:flex}.lb img{max-width:92vw;max-height:88vh;border-radius:8px;box-shadow:0 20px 50px rgba(0,0,0,.7);border:1px solid #334155}.lb-cap{position:fixed;bottom:18px;left:50%;transform:translateX(-50%);background:rgba(15,23,42,.92);color:#e2e8f0;padding:6px 14px;border-radius:999px;font-size:12px;border:1px solid #334155}.toast{position:fixed;right:20px;bottom:20px;z-index:99;background:#065f46;color:#ecfdf5;border:1px solid #10b981;padding:10px 16px;border-radius:8px;font-size:13px;box-shadow:0 10px 25px rgba(0,0,0,.4);opacity:0;transform:translateY(8px);pointer-events:none;transition:opacity .2s,transform .2s}.toast.show{opacity:1;transform:translateY(0)}</style></head><body><div class="topbar"><div><h2>${esc(L.heading)}</h2><div class="hint">${esc(L.hint)}</div></div><div class="bar-actions"><span class="prog" id="prog">${L.progHtml(lockedShellCount, 0, selectablePageCount, selectablePageCount)}</span><button type="button" class="btn" id="copyBtn" onclick="copySel()">${esc(L.copyBtn)}</button><button type="button" class="btn btn-sec" onclick="downloadSel()">${esc(L.downloadBtn)}</button></div></div><noscript><div class="noscript-warn">${esc(noscriptTip)}</div></noscript><div class="browser-tip">${esc(browserTip)}</div>${dbMismatchBannerHtml}${poolBannerHtml}${sections.join('')}<textarea id="o" readonly spellcheck="false"></textarea><div class="lb" id="lb" onclick="closeZoom()"><img id="lbImg" alt=""><div class="lb-cap" id="lbCap"></div></div><div class="toast" id="toast"></div><script>const IMGS=${imgsJsonSafe};document.querySelectorAll('img[data-sid]').forEach(img=>{const u=IMGS[img.dataset.sid];if(u)img.src=u;});function openZoom(sid){const img=document.querySelector('img[data-sid="'+sid+'"]');const src=IMGS[sid]||(img&&img.src);if(!src)return;document.getElementById('lbImg').src=src;document.getElementById('lbCap').textContent=sid;document.getElementById('lb').classList.add('show');}function closeZoom(){document.getElementById('lb').classList.remove('show');}document.addEventListener('keydown',e=>{if(e.key==='Escape')closeZoom();});const splitGroups=new Set();let toastTimer=null;function showToast(msg){const t=document.getElementById('toast');t.textContent=msg;t.classList.add('show');clearTimeout(toastTimer);toastTimer=setTimeout(()=>t.classList.remove('show'),3600);}function prepRadio(lbl){const inp=lbl.querySelector('input[type="radio"]');if(inp)inp.dataset.prev=inp.checked?'1':'0';}function clickRadio(inp){if(inp.dataset.prev==='1'){inp.checked=false;inp.dataset.prev='0';}syncSectionState(inp.closest('section'));}function syncSectionState(sec){if(!sec||sec.dataset.shellLocked==='1')return;const checked=sec.querySelector('input[type="radio"]:checked');const pill=sec.querySelector('.st-pill');if(checked){sec.dataset.picked='1';if(pill){pill.textContent=${JSON.stringify(L.pickedPill)};pill.className='st-pill picked';}}else{delete sec.dataset.picked;if(pill){pill.textContent=${JSON.stringify(L.reselectPill)};pill.className='st-pill reselect';}}updateProgress();}function updateProgress(){let locked=0,picked=0,selectable=0;document.querySelectorAll('section').forEach(sec=>{if(sec.style.display==='none')return;const cnt=Number(sec.dataset.pageCount||1);if(sec.dataset.shellLocked==='1'){locked+=cnt;return;}selectable+=cnt;if(sec.querySelector('input[type="radio"]:checked'))picked+=cnt;});const unsel=Math.max(0,selectable-picked);document.getElementById('prog').innerHTML=${L.progJs};}function toggleSplit(g){const on=!splitGroups.has(g);if(on)splitGroups.add(g);else splitGroups.delete(g);document.querySelectorAll('.grp-merged[data-grp="'+g+'"]').forEach(e=>e.style.display=on?'none':'');document.querySelectorAll('.grp-split[data-grp="'+g+'"]').forEach(e=>e.style.display=on?'':'none');updateProgress();}function collectSel(){const lockedShell={},selected={},reselect=[];document.querySelectorAll('section').forEach(sec=>{if(sec.style.display==='none')return;if(sec.dataset.shellLocked==='1'){lockedShell[sec.dataset.pageId]=sec.dataset.slideId;return;}const checked=sec.querySelector('input[type="radio"]:checked');if(checked){if(checked.dataset.members){checked.dataset.members.split(',').forEach(m=>selected[m]=checked.value);}else{selected[sec.dataset.pageId||checked.name.replace(/^p:/,'')]=checked.value;}}else{if(sec.dataset.members){sec.dataset.members.split(',').forEach(m=>reselect.push(m));}else if(sec.dataset.pageId){reselect.push(sec.dataset.pageId);}}});return {lockedShell,selected,reselect};}function fallbackCopy(text){const ta=document.createElement('textarea');ta.value=text;ta.style.position='fixed';ta.style.opacity='0';document.body.appendChild(ta);ta.select();let ok=false;try{ok=document.execCommand('copy');}catch{}document.body.removeChild(ta);return ok;}async function copySel(){const r=collectSel();const s=JSON.stringify(r,null,2);const outEl=document.getElementById('o');outEl.value=s;outEl.classList.add('show');let copied=false;if(navigator.clipboard&&navigator.clipboard.writeText){try{await navigator.clipboard.writeText(s);copied=true;}catch{copied=fallbackCopy(s);}}else{copied=fallbackCopy(s);}if(!copied){outEl.focus();outEl.select();outEl.scrollIntoView({behavior:'smooth',block:'center'});}const btn=document.getElementById('copyBtn');btn.textContent=copied?${JSON.stringify(L.copiedBtn)}:${JSON.stringify(L.fallbackBtn)};btn.classList.add('ok');setTimeout(()=>{btn.textContent=${JSON.stringify(L.copyBtn)};btn.classList.remove('ok');},2400);const doneCnt=Object.keys(r.lockedShell).length+Object.keys(r.selected).length;const msg=r.reselect.length>0?(${L.toastReselect}):(${L.toastDone});showToast(copied?msg:${L.toastFallback});}function downloadSel(){const r=collectSel();const s=JSON.stringify(r,null,2);const blob=new Blob([s],{type:'application/json'});const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download='selections.json';a.click();URL.revokeObjectURL(a.href);showToast(${L.toastDownload});}updateProgress();</script></body></html>`;
 }
 
 export async function runProviderCli(argv = process.argv.slice(2)) {
@@ -481,8 +551,14 @@ export async function runProviderCli(argv = process.argv.slice(2)) {
   }
 
   if (cmd === 'search-shells') {
-    const scenario = flags.scenario ? String(flags.scenario) : null;
-    const styleQuery = String(flags['style-query'] || flags['visual-query'] || flags.query || '');
+    let planForShells = null;
+    if (flags.plan && existsSync(String(flags.plan))) {
+      try { planForShells = JSON.parse(readFileSync(String(flags.plan), 'utf8')); } catch { planForShells = null; }
+    }
+    const scenario = flags.scenario
+      ? String(flags.scenario)
+      : (planForShells?.deckScenario ? String(planForShells.deckScenario) : null);
+    const styleQuery = String(flags['style-query'] || flags['visual-query'] || flags.query || planForShells?.styleQuery || '');
     const limit = flags.limit ? Math.max(1, Math.min(12, Number(flags.limit))) : 3;
     const minShellStars = flags['min-stars'] ? Number(flags['min-stars']) : 2.5;
     const excludeDeckHashes = flags['exclude-decks']
@@ -498,6 +574,20 @@ export async function runProviderCli(argv = process.argv.slice(2)) {
     const outDir = path.dirname(outJson);
     const trioPngOut = path.resolve(String(flags.trio || path.join(outDir, 'shell_trio.png')));
     mkdirSync(outDir, { recursive: true });
+
+    let shellDbMismatchWarning = null;
+    if (planForShells && existsSync(dbPath)) {
+      const probeDb = new DatabaseSync(dbPath, { open: true, readOnly: true });
+      try {
+        shellDbMismatchWarning = detectPlanDbMismatch(planForShells, probeIndexCapabilities(probeDb), {
+          forcePublicTrial,
+          hasCustomProv: hasMountedCustomProvider(import.meta.url),
+        });
+      } finally {
+        probeDb.close();
+      }
+      if (shellDbMismatchWarning) console.error('[yuanmou-provider WARN]', shellDbMismatchWarning);
+    }
 
     const fetchLimit = (flags['no-previews'] !== true && explicitDecks.length === 0)
       ? Math.min(18, limit + (usePublicTrial ? 2 : 4))
@@ -617,6 +707,7 @@ export async function runProviderCli(argv = process.argv.slice(2)) {
       ...(missingPreviewSlides > 0 ? { missingPreviewSlides } : {}),
       ...(rateLimitedCount > 0 ? { rateLimited: true, rateLimitedCount } : {}),
       ...(previewWarning ? { previewWarning } : {}),
+      ...(shellDbMismatchWarning ? { dbMismatchWarning: shellDbMismatchWarning } : {}),
       ...(passiveUpdate?.available ? { update: passiveUpdate } : {}),
       trioPngPath: trioSheet?.outPath || null,
       outPath: outJson,
@@ -761,351 +852,428 @@ export async function runProviderCli(argv = process.argv.slice(2)) {
       ? String(flags['deck-scope']).split(',').map((s) => s.trim()).filter(Boolean)
       : [];
     const resolvedAnchorHash = anchorShell?.deckHash || anchorDeckHash || null;
+    const allContentPages = groupedAllPages.filter((p) => {
+      const pt = String(p.pageType || 'content').trim().toLowerCase();
+      return pt !== 'cover' && pt !== 'section' && pt !== 'ending' && pt !== 'agenda' && pt !== 'toc';
+    });
     const targetContentPages = pagesToSearch.filter((p) => {
       const pt = String(p.pageType || 'content').trim().toLowerCase();
       return pt !== 'cover' && pt !== 'section' && pt !== 'ending' && pt !== 'agenda' && pt !== 'toc';
     });
 
-    // ADR-045: 3-Tier Scope Router (`direct` | `inherit` | `cohesive_pool`) + Gap-Driven 1-2 Companion Deck Pool
-    const scopeMode = resolveSelectionScopeMode({
-      targetContentCount: targetContentPages.length,
-      hasExplicitDeckScope: deckScopeHashes.length > 0,
-      hasPartialFilter,
-      reselectFromUsed,
-      prevCohesivePool: prevBatchObj?.cohesivePool || null,
-      resolvedAnchorDeckHash: resolvedAnchorHash,
-      disableCompanionPool: flags['no-companion-pool'] === true,
-    });
-    const cohesivePool = (scopeMode === 'cohesive_pool' || scopeMode === 'inherit') && existsSync(dbPath)
-      ? buildCohesiveCompanionPool(dbPath, {
-          contentPages: pagesToSearch,
-          normalizeFn: normalizePageStructuralIntent,
-          anchorDeckHash: resolvedAnchorHash,
-          anchorShell,
-          explicitTone: preferredTonePolarity || null,
-          styleQuery: globalStyleQuery,
-          scenario: explicitScenario,
-          prevPool: prevBatchObj?.cohesivePool || null,
-          mode: scopeMode,
-        })
+    // ADR-061: Open a single shared read-only SQLite context for the entire batch-search pass
+    const sharedCtx = existsSync(dbPath)
+      ? openSharedSearchContext(dbPath, { qualityDbPath: flags['quality-db'] ? String(flags['quality-db']) : undefined })
       : null;
-    const useCohesivePool = Boolean(
-      cohesivePool &&
-      (cohesivePool.poolHashes.length >= 2 ||
-        (cohesivePool.poolHashes.length === 1 && cohesivePool.anchorDeckHash &&
-          ((cohesivePool.anchorCoverage?.tables || 0) + (cohesivePool.anchorCoverage?.photoSplits || 0) + (cohesivePool.anchorCoverage?.archetypes?.length || 0)) >= 4)),
-    );
-    const corePoolSet = useCohesivePool ? new Set(cohesivePool.poolHashes) : new Set();
-    const companionHashSet = useCohesivePool ? new Set((cohesivePool.companionDecks || []).map((d) => d.deckHash)) : new Set();
-    const effectiveTonePolarity = preferredTonePolarity || (useCohesivePool ? cohesivePool.contentPolarity : undefined) || undefined;
-    const effectiveTargetHue = (useCohesivePool ? cohesivePool.contentHueFamily : null) ||
-      detectHueFamilyFromVisualFields(
-        globalStyleQuery,
-        anchorShell?.cover?.background,
-        anchorShell?.cover?.toneChrome,
-        anchorShell?.cover?.visualTraits,
-        anchorShell?.cover?.rawVisual,
-      );
-    let sessionChromeFamily = (useCohesivePool ? cohesivePool.contentChromeFamily : null) ||
-      (anchorShell?.cover?.toneChrome ? extractChromeFamily(anchorShell.cover.toneChrome) : null);
 
-    const preferredDeckHashes = [];
-    if (useCohesivePool) {
-      preferredDeckHashes.push(...cohesivePool.poolHashes);
-    } else {
-      if (anchorShell?.deckHash) preferredDeckHashes.push(anchorShell.deckHash);
-      if (Array.isArray(plan.borrowedDecks)) {
-        for (const bd of plan.borrowedDecks) {
-          const h = typeof bd === 'string' ? bd : bd?.deckHash;
+    let cohesivePool = null;
+    let useCohesivePool = false;
+    let escapePages = [];
+    let batchResults = [];
+    let dbMismatchWarning = null;
+    try {
+      dbMismatchWarning = detectPlanDbMismatch(plan, sharedCtx?.caps, {
+        forcePublicTrial,
+        hasCustomProv: hasMountedCustomProvider(import.meta.url),
+      });
+      if (dbMismatchWarning) {
+        console.error('[yuanmou-provider WARN]', dbMismatchWarning);
+      }
+
+      // ADR-045 + ADR-061: 3-Tier Scope Router (`direct` | `inherit` | `cohesive_pool`) + Gap-Driven Companion Deck Pool
+      // Always feed FULL deck pages (`groupedAllPages`) into pool demand profiling so partial refreshes stay faithful.
+      const scopeMode = resolveSelectionScopeMode({
+        targetContentCount: targetContentPages.length,
+        hasExplicitDeckScope: deckScopeHashes.length > 0,
+        hasPartialFilter,
+        reselectFromUsed,
+        prevCohesivePool: prevBatchObj?.cohesivePool || null,
+        resolvedAnchorDeckHash: resolvedAnchorHash,
+        disableCompanionPool: flags['no-companion-pool'] === true,
+      });
+      cohesivePool = (scopeMode === 'cohesive_pool' || scopeMode === 'inherit') && existsSync(dbPath)
+        ? buildCohesiveCompanionPool(dbPath, {
+            contentPages: groupedAllPages,
+            normalizeFn: normalizePageStructuralIntent,
+            anchorDeckHash: resolvedAnchorHash,
+            anchorShell,
+            explicitTone: preferredTonePolarity || null,
+            styleQuery: globalStyleQuery,
+            scenario: explicitScenario,
+            prevPool: prevBatchObj?.cohesivePool || null,
+            mode: scopeMode,
+          })
+        : null;
+      useCohesivePool = Boolean(
+        cohesivePool &&
+        (cohesivePool.poolHashes.length >= 2 ||
+          (cohesivePool.poolHashes.length === 1 && cohesivePool.anchorDeckHash &&
+            (allContentPages.length < 6 || (cohesivePool.anchorCoverage?.distinctCleanBodyCount ?? 0) >= Math.min(6, allContentPages.length)) &&
+            ((cohesivePool.anchorCoverage?.tables || 0) + (cohesivePool.anchorCoverage?.photoSplits || 0) + (cohesivePool.anchorCoverage?.archetypes?.length || 0)) >= 4)),
+      );
+      const corePoolSet = useCohesivePool ? new Set(cohesivePool.poolHashes) : new Set();
+      const companionHashSet = useCohesivePool ? new Set((cohesivePool.companionDecks || []).map((d) => d.deckHash)) : new Set();
+      const effectiveTonePolarity = preferredTonePolarity || (useCohesivePool ? cohesivePool.contentPolarity : undefined) || undefined;
+      const effectiveTargetHue = (useCohesivePool ? cohesivePool.contentHueFamily : null) ||
+        detectHueFamilyFromVisualFields(
+          globalStyleQuery,
+          anchorShell?.cover?.background,
+          anchorShell?.cover?.toneChrome,
+          anchorShell?.cover?.visualTraits,
+          anchorShell?.cover?.rawVisual,
+        );
+      let sessionChromeFamily = (useCohesivePool ? cohesivePool.contentChromeFamily : null) ||
+        (anchorShell?.cover?.toneChrome ? extractChromeFamily(anchorShell.cover.toneChrome) : null);
+
+      const preloadedPoolRows = (useCohesivePool && sharedCtx)
+        ? preloadCohesivePoolRows(sharedCtx, cohesivePool.poolHashes, {
+            anchorDeckHash: cohesivePool.anchorDeckHash,
+            minStars: flags['min-stars'] !== undefined ? Number(flags['min-stars']) : 3,
+          })
+        : null;
+      const batchIntentRowMap = sharedCtx
+        ? buildBatchPageIntentRowMap(sharedCtx, pagesToSearch, {
+            minStars: 3,
+            preferredTonePolarity: effectiveTonePolarity || null,
+          })
+        : new Map();
+
+      const preferredDeckHashes = [];
+      if (useCohesivePool) {
+        preferredDeckHashes.push(...cohesivePool.poolHashes);
+      } else {
+        if (anchorShell?.deckHash) preferredDeckHashes.push(anchorShell.deckHash);
+        if (Array.isArray(plan.borrowedDecks)) {
+          for (const bd of plan.borrowedDecks) {
+            const h = typeof bd === 'string' ? bd : bd?.deckHash;
+            if (h && !preferredDeckHashes.includes(h)) preferredDeckHashes.push(h);
+          }
+        }
+        for (const p of plan.pages || []) {
+          const h = p.borrowedFrom?.deckHash;
           if (h && !preferredDeckHashes.includes(h)) preferredDeckHashes.push(h);
         }
       }
-      for (const p of plan.pages || []) {
-        const h = p.borrowedFrom?.deckHash;
-        if (h && !preferredDeckHashes.includes(h)) preferredDeckHashes.push(h);
+      const recentArchetypes = [];
+      // ADR-036 + ADR-045 + ADR-061: Non-group Rank-#1 dedupe + all-slot (`#1/#2/#3`) progressive diversity penalty
+      const usedContentTopSlideIds = new Set(Object.values(preselectedMap || {}).map((s) => String(s).trim()).filter(Boolean));
+      const usedContentTopCount = new Map();
+      const boardAppearanceCount = new Map();
+      for (const sid of usedContentTopSlideIds) {
+        usedContentTopCount.set(sid, 1);
+        boardAppearanceCount.set(sid, 1);
       }
-    }
-    const recentArchetypes = [];
-    // ADR-036 + ADR-045: Progressive count-based soft penalty inside cohesive_pool (avoids exhausting 2-3 deck pools
-    // or flat-offset clone-stamping); strict Rank-#1 hard dedupe retained for direct full-library mode.
-    const usedContentTopSlideIds = new Set(Object.values(preselectedMap || {}).map((s) => String(s).trim()).filter(Boolean));
-    const usedContentTopCount = new Map();
-    for (const sid of usedContentTopSlideIds) usedContentTopCount.set(sid, 1);
-    const softSeenRunnerUpSlideIds = new Set();
-    const sharedGroupLeadTopByGroup = new Map();
-    const escapePages = [];
-    const escapeCap = Math.max(1, Math.ceil(targetContentPages.length * 0.20));
-    if (hasPartialFilter && prevBatchObj) {
-      for (const oldP of prevBatchObj.pages || []) {
-        const isTarget = targetPageSet.has(String(oldP.pageId)) || targetPageSet.has(String(oldP.slideIndex));
-        if (isTarget || oldP.shellLocked) continue;
-        const oldCands = Array.isArray(oldP.candidates) ? oldP.candidates : [];
-        if (oldCands[0]?.slideId) {
-          const s0 = String(oldCands[0].slideId);
-          usedContentTopSlideIds.add(s0);
-          usedContentTopCount.set(s0, (usedContentTopCount.get(s0) || 0) + 1);
-        }
-        for (let ci = 1; ci < oldCands.length; ci++) {
-          if (oldCands[ci]?.slideId) softSeenRunnerUpSlideIds.add(String(oldCands[ci].slideId));
-        }
-      }
-    }
-    const planStyle = flags.style ? String(flags.style) : (plan.styleProfile || plan.deckScenario || undefined);
-    const qualityMap = loadObjectiveItemQualityMap(flags['quality-db'] ? String(flags['quality-db']) : undefined);
-
-    const batchResults = pagesToSearch.map((p) => {
-      // ADR-025: deterministically normalize Chinese/English logicType & custom topology into exact archetype/diagramFamily
-      const norm = normalizePageStructuralIntent(p);
-      const targetImages = resolveTargetImagesCount(p);
-      // ADR-044: When M1 writes comparison_table with usesTable=false & photos needed (e.g. side-by-side dual game cards),
-      // route to matrix_grid so Excel tables don't hijack visual 2-column comparison slides.
-      const effectiveArchetype = (norm.archetype === 'comparison_table' && p.topology?.usesTable === false && (targetImages ?? 0) >= 1)
-        ? 'matrix_grid'
-        : norm.archetype;
-      const effectiveDiagram = norm.diagramFamily;
-      const capacityTier = norm.capacityTier || undefined;
-      const targetNodeCount = Number(p.topology?.cardCount || p.topology?.nodeCount || 0) || undefined;
-      const pagePreferredDecks = (!useCohesivePool && p.borrowedFrom?.deckHash)
-        ? [p.borrowedFrom.deckHash, ...preferredDeckHashes.filter((h) => h !== p.borrowedFrom.deckHash)]
-        : preferredDeckHashes;
-      const pageTypeLow = String(p.pageType || 'content').trim().toLowerCase();
-      const isHeroOrAgenda = pageTypeLow === 'cover' || pageTypeLow === 'section' || pageTypeLow === 'ending' || pageTypeLow === 'agenda' || pageTypeLow === 'toc';
-
-      // ADR-028: When `--anchor-deck` already locked the Visual Shell at Pause #1, lock Cover / Section / Ending
-      // (and Agenda if the shell includes one) in-place directly — NEVER make the user re-pick shells at Pause #2!
-      if (anchorShell && isHeroOrAgenda) {
-        const shellKey = pageTypeLow === 'cover'
-          ? 'cover'
-          : (pageTypeLow === 'section' ? 'section' : (pageTypeLow === 'ending' ? 'ending' : 'agenda'));
-        const allowLockAgenda = shellKey !== 'agenda' || flags['unlock-agenda'] !== true;
-        const shellSlide = allowLockAgenda ? anchorShell[shellKey] : null;
-        if (shellSlide && !excludeSet.has(shellSlide.slideId)) {
-          const lockedCand = {
-            ...shellSlide,
-            score: 100,
-            fromAnchorShell: true,
-            sameScenarioMatch: true,
-          };
-          return {
-            pageId: p.pageId || `p${String(p.slideIndex).padStart(2, '0')}`,
-            slideIndex: p.slideIndex,
-            title: p.title,
-            pageType: p.pageType || 'content',
-            pageRole: p.pageRole,
-            archetype: effectiveArchetype,
-            diagramFamily: effectiveDiagram ?? null,
-            visualRelation: p.visualRelation || null,
-            capacityTier: capacityTier || null,
-            hardEntities: Array.isArray(p.hardEntities) ? p.hardEntities : [],
-            shellLocked: true,
-            recallPoolEvaluated: 1,
-            candidates: [lockedCand],
-            _reserveCandidates: [],
-          };
-        }
-      }
-
-      const pageIdStr = String(p.pageId || `p${String(p.slideIndex).padStart(2, '0')}`);
-      const pageKeepIds = [
-        ...(keptByPage.get(pageIdStr) || []),
-        ...(keptByPage.get(String(p.slideIndex)) || []),
-        ...(keptGlobalIds.length > 0 ? keptGlobalIds : []),
-      ].filter((id, idx, arr) => id && arr.indexOf(id) === idx && !excludeSet.has(id));
-      const groupKey = p.sharedLayoutGroup ? String(p.sharedLayoutGroup) : null;
-      const groupLeadTopId = groupKey ? sharedGroupLeadTopByGroup.get(groupKey) : null;
-      const useScopedPoolForPage = useCohesivePool && !isHeroOrAgenda;
-      const basePageExcludeIds = (isHeroOrAgenda || useScopedPoolForPage)
-        ? excludeSlideIds
-        : [...new Set([...excludeSlideIds, ...usedContentTopSlideIds].filter((id) => !groupLeadTopId || id !== groupLeadTopId))];
-      const pageExcludeIds = pageKeepIds.length > 0
-        ? [...new Set([...basePageExcludeIds, ...pageKeepIds])]
-        : basePageExcludeIds;
-      const pageSoftPenalizeIds = (isHeroOrAgenda || useScopedPoolForPage)
-        ? []
-        : [...softSeenRunnerUpSlideIds].filter((id) => !groupLeadTopId || id !== groupLeadTopId);
-      const pageSoftPenaltyMap = useScopedPoolForPage
-        ? new Map([...usedContentTopCount.entries()].filter(([id]) => !groupLeadTopId || id !== groupLeadTopId).map(([id, cnt]) => [id, Math.min(24, cnt * 8)]))
-        : null;
-
-      const pageSearchOpts = {
-        pageType: p.pageType,
-        pageRole: p.pageRole,
-        archetype: effectiveArchetype,
-        diagramFamily: effectiveDiagram,
-        styleProfile: p.styleProfile || planStyle,
-        scenario: explicitScenario,
-        deckScenario: plan.deckScenario,
-        deckScopeHashes: useScopedPoolForPage ? cohesivePool.poolHashes : deckScopeHashes,
-        relaxMmrDeckLock: useScopedPoolForPage,
-        anchorDeckHash: cohesivePool?.anchorDeckHash || resolvedAnchorHash,
-        styleQuery: globalStyleQuery || undefined,
-        targetHueFamily: effectiveTargetHue || undefined,
-        visualQuery: [globalStyleQuery, norm.inferredKeywords].filter(Boolean).join(' '),
-        capacityTier,
-        minTextSlots: norm.minTextSlots,
-        targetNodeCount,
-        targetImages,
-        vectorOnly: globalVectorOnly || p.vectorOnly === true,
-        preferredTonePolarity: effectiveTonePolarity,
-        strictTonePolarity: flags['strict-tone'] === true,
-        strictHeroTone: flags['strict-hero-tone'] === true,
-        preferredDeckHashes: pagePreferredDecks,
-        sessionChromeFamily,
-        recentArchetypes,
-        excludeSlideIds: pageExcludeIds,
-        softPenalizeSlideIds: pageSoftPenalizeIds,
-        softPenaltyMap: pageSoftPenaltyMap,
-        minStars: flags['min-stars'] !== undefined ? Number(flags['min-stars']) : undefined,
-        limit: recallPool,
-      };
-      let fullPool = [];
-      let coreAdequate = false;
-      if (useScopedPoolForPage && existsSync(dbPath)) {
-        ({ fullPool, coreAdequate } = runCohesivePoolSearchForPage({
-          dbPath,
-          searchFn: searchSlidesV2,
-          page: p,
-          pageSearchOpts,
-          companionHashSet,
-          effectiveArchetype,
-          capacityTier,
-          targetImages,
-          effectiveTonePolarity,
-          reselectFromUsed,
-          limit,
-          recallPool,
-          excludeSlideIds,
-          escapePages,
-          escapeCap,
-        }));
-      } else {
-        fullPool = [...((existsSync(dbPath) ? searchSlidesV2(dbPath, pageSearchOpts) : { candidates: [] }).candidates || [])];
-      }
-
-      // ADR-026 + ADR-036 + ADR-045 (Quality & Pool-Gated M1 Pass-Through):
-      const borrowedSlideId = p.borrowedFrom?.contentPageId ? String(p.borrowedFrom.contentPageId) : null;
-      if (borrowedSlideId && !excludeSet.has(borrowedSlideId) && !qualityMap.get(borrowedSlideId)?.blacklisted && existsSync(dbPath)) {
-        const existingIdx = fullPool.findIndex((c) => c.slideId === borrowedSlideId);
-        let m1Cand = null;
-        if (existingIdx >= 0) {
-          [m1Cand] = fullPool.splice(existingIdx, 1);
-        } else {
-          m1Cand = lookupSlideById(dbPath, borrowedSlideId, pageSearchOpts);
-          if (m1Cand && m1Cand.score === undefined) m1Cand.score = 72;
-        }
-        if (m1Cand) {
-          const m1Stars = Number(m1Cand.stars || 0);
-          if (m1Stars <= 1 || hasSevereDefect(m1Cand)) m1Cand = null;
-        }
-        let m1PoolVerdict = 'keep_normal';
-        if (m1Cand && useScopedPoolForPage) {
-          m1PoolVerdict = evaluateM1PassThroughInPool(m1Cand, {
-            corePoolSet,
-            targetPolarity: effectiveTonePolarity || null,
-            targetHueFamily: effectiveTargetHue || null,
-            coreAdequate,
-          }).action;
-          if (m1PoolVerdict === 'drop') m1Cand = null;
-        }
-        if (m1Cand) {
-          m1Cand.fromM1Reference = true;
-          m1Cand.m1SlotPassThrough = true;
-          const m1Stars = Number(m1Cand.stars || 0);
-          const pageWantsPhoto = effectiveArchetype === 'evidence_showcase' || String(p.pageRole || '').trim() === '内容示例' || String(p.pageRole || '').trim() === '案例展示';
-          const photoMismatch = pageTypeLow === 'content' && !pageWantsPhoto && isPhotoDumpSlide(m1Cand);
-          const m1Arch = String(m1Cand.archetype || '').trim().toLowerCase();
-          const archMismatch = Boolean(
-            pageTypeLow === 'content' &&
-            effectiveArchetype &&
-            effectiveArchetype !== 'editorial_freeform' &&
-            effectiveArchetype !== 'hero_statement' &&
-            m1Arch &&
-            m1Arch !== effectiveArchetype &&
-            !(effectiveArchetype === 'comparison_table' && m1Arch === 'comparison_table') &&
-            !(effectiveArchetype === 'event_rundown' && m1Arch === 'process_pipeline'),
-          );
-          const isLowQualityOrMismatch = m1PoolVerdict === 'demote_reference' || m1Stars < 3 || photoMismatch || (archMismatch && m1Stars < 4);
-          if (isLowQualityOrMismatch && fullPool.length > 0) {
-            m1Cand.m1DemotedReference = true;
-            const insertAt = Math.min(Math.max(1, limit - 1), fullPool.length);
-            fullPool.splice(insertAt, 0, m1Cand);
-          } else {
-            m1Cand.m1DemotedReference = false;
-            fullPool.unshift(m1Cand);
+      const softSeenRunnerUpSlideIds = new Set();
+      const sharedGroupLeadTopByGroup = new Map();
+      escapePages = (hasPartialFilter || reselectFromUsed) ? [...(prevBatchObj?.cohesivePool?.escapePages || [])] : [];
+      const escapeCap = Math.max(1, Math.ceil(Math.max(targetContentPages.length, allContentPages.length) * 0.20));
+      if (hasPartialFilter && prevBatchObj) {
+        for (const oldP of prevBatchObj.pages || []) {
+          const isTarget = targetPageSet.has(String(oldP.pageId)) || targetPageSet.has(String(oldP.slideIndex));
+          if (isTarget || oldP.shellLocked) continue;
+          const oldCands = Array.isArray(oldP.candidates) ? oldP.candidates : [];
+          if (oldCands[0]?.slideId) {
+            const s0 = String(oldCands[0].slideId);
+            usedContentTopSlideIds.add(s0);
+            usedContentTopCount.set(s0, (usedContentTopCount.get(s0) || 0) + 1);
+          }
+          for (let ci = 0; ci < oldCands.length; ci++) {
+            const sid = oldCands[ci]?.slideId ? String(oldCands[ci].slideId) : null;
+            if (!sid) continue;
+            boardAppearanceCount.set(sid, (boardAppearanceCount.get(sid) || 0) + 1);
+            if (ci >= 1) softSeenRunnerUpSlideIds.add(sid);
           }
         }
       }
+      const planStyle = flags.style ? String(flags.style) : (plan.styleProfile || plan.deckScenario || undefined);
+      const qualityMap = sharedCtx?.qualityMap || loadObjectiveItemQualityMap(flags['quality-db'] ? String(flags['quality-db']) : undefined);
 
-      // ADR-057: Prepend user-pinned `--keep` candidates (reusing prevBatchObj or DB lookup) ahead of fresh alternatives
-      const pinnedCandidates = [];
-      for (const keepId of pageKeepIds) {
-        let keptCand = prevCandidateById.has(keepId) ? { ...prevCandidateById.get(keepId) } : null;
-        if (!keptCand && existsSync(dbPath)) {
-          keptCand = lookupSlideById(dbPath, keepId, pageSearchOpts);
-        }
-        if (keptCand) {
-          keptCand.pinnedByUser = true;
-          keptCand.keptFromPreviousRound = true;
-          const dupIdx = fullPool.findIndex((c) => c?.slideId === keptCand.slideId);
-          if (dupIdx >= 0) fullPool.splice(dupIdx, 1);
-          pinnedCandidates.push(keptCand);
-        }
-      }
-      if (pinnedCandidates.length > 0) {
-        fullPool = [...pinnedCandidates, ...fullPool];
-      }
-      const pageBoardLimit = pinnedCandidates.length > 0
-        ? (flags.limit ? Math.max(limit, pinnedCandidates.length) : Math.max(limit, pinnedCandidates.length + 2))
-        : limit;
-      const widePoolCount = fullPool.length;
-      const candidates = fullPool.slice(0, pageBoardLimit);
-      const reserveCandidates = fullPool.slice(pageBoardLimit, Math.max(recallPool, pageBoardLimit));
+      batchResults = pagesToSearch.map((p) => {
+        // ADR-025: deterministically normalize Chinese/English logicType & custom topology into exact archetype/diagramFamily
+        const norm = normalizePageStructuralIntent(p);
+        const targetImages = resolveTargetImagesCount(p);
+        // ADR-044: When M1 writes comparison_table with usesTable=false & photos needed (e.g. side-by-side dual game cards),
+        // route to matrix_grid so Excel tables don't hijack visual 2-column comparison slides.
+        const effectiveArchetype = (norm.archetype === 'comparison_table' && p.topology?.usesTable === false && (targetImages ?? 0) >= 1)
+          ? 'matrix_grid'
+          : norm.archetype;
+        const effectiveDiagram = norm.diagramFamily;
+        const capacityTier = norm.capacityTier || undefined;
+        const targetNodeCount = Number(p.topology?.cardCount || p.topology?.nodeCount || 0) || undefined;
+        const pagePreferredDecks = (!useCohesivePool && p.borrowedFrom?.deckHash)
+          ? [p.borrowedFrom.deckHash, ...preferredDeckHashes.filter((h) => h !== p.borrowedFrom.deckHash)]
+          : preferredDeckHashes;
+        const pageTypeLow = String(p.pageType || 'content').trim().toLowerCase();
+        const isHeroOrAgenda = pageTypeLow === 'cover' || pageTypeLow === 'section' || pageTypeLow === 'ending' || pageTypeLow === 'agenda' || pageTypeLow === 'toc';
 
-      const top = candidates[0];
-      if (!isHeroOrAgenda && top?.slideId) {
-        usedContentTopSlideIds.add(top.slideId);
-        usedContentTopCount.set(top.slideId, (usedContentTopCount.get(top.slideId) || 0) + 1);
-        if (groupKey && !sharedGroupLeadTopByGroup.has(groupKey)) {
-          sharedGroupLeadTopByGroup.set(groupKey, top.slideId);
+        // ADR-028: When `--anchor-deck` already locked the Visual Shell at Pause #1, lock Cover / Section / Ending
+        // (and Agenda if the shell includes one) in-place directly — NEVER make the user re-pick shells at Pause #2!
+        if (anchorShell && isHeroOrAgenda) {
+          const shellKey = pageTypeLow === 'cover'
+            ? 'cover'
+            : (pageTypeLow === 'section' ? 'section' : (pageTypeLow === 'ending' ? 'ending' : 'agenda'));
+          const allowLockAgenda = shellKey !== 'agenda' || flags['unlock-agenda'] !== true;
+          const shellSlide = allowLockAgenda ? anchorShell[shellKey] : null;
+          if (shellSlide && !excludeSet.has(shellSlide.slideId)) {
+            const lockedCand = {
+              ...shellSlide,
+              score: 100,
+              fromAnchorShell: true,
+              sameScenarioMatch: true,
+            };
+            return {
+              pageId: p.pageId || `p${String(p.slideIndex).padStart(2, '0')}`,
+              slideIndex: p.slideIndex,
+              title: p.title,
+              pageType: p.pageType || 'content',
+              pageRole: p.pageRole,
+              archetype: effectiveArchetype,
+              diagramFamily: effectiveDiagram ?? null,
+              visualRelation: p.visualRelation || null,
+              capacityTier: capacityTier || null,
+              hardEntities: Array.isArray(p.hardEntities) ? p.hardEntities : [],
+              shellLocked: true,
+              recallPoolEvaluated: 1,
+              candidates: [lockedCand],
+              _reserveCandidates: [],
+            };
+          }
         }
-      }
-      if (!isHeroOrAgenda && !useScopedPoolForPage) {
-        for (let ci = 1; ci < candidates.length; ci++) {
-          if (candidates[ci]?.slideId) softSeenRunnerUpSlideIds.add(candidates[ci].slideId);
+
+        const pageIdStr = String(p.pageId || `p${String(p.slideIndex).padStart(2, '0')}`);
+        const pageKeepIds = [
+          ...(keptByPage.get(pageIdStr) || []),
+          ...(keptByPage.get(String(p.slideIndex)) || []),
+          ...(keptGlobalIds.length > 0 ? keptGlobalIds : []),
+        ].filter((id, idx, arr) => id && arr.indexOf(id) === idx && !excludeSet.has(id));
+        const groupKey = p.sharedLayoutGroup ? String(p.sharedLayoutGroup) : null;
+        const groupLeadTopId = groupKey ? sharedGroupLeadTopByGroup.get(groupKey) : null;
+        const useScopedPoolForPage = useCohesivePool && !isHeroOrAgenda;
+        const basePageExcludeIds = (isHeroOrAgenda || useScopedPoolForPage)
+          ? excludeSlideIds
+          : [...new Set([...excludeSlideIds, ...usedContentTopSlideIds].filter((id) => !groupLeadTopId || id !== groupLeadTopId))];
+        const pageExcludeIds = pageKeepIds.length > 0
+          ? [...new Set([...basePageExcludeIds, ...pageKeepIds])]
+          : basePageExcludeIds;
+        const pageSoftPenalizeIds = (isHeroOrAgenda || useScopedPoolForPage)
+          ? []
+          : [...softSeenRunnerUpSlideIds].filter((id) => !groupLeadTopId || id !== groupLeadTopId);
+        let pageSoftPenaltyMap = null;
+        if (useScopedPoolForPage) {
+          pageSoftPenaltyMap = new Map();
+          const seenIds = new Set([...usedContentTopCount.keys(), ...boardAppearanceCount.keys()]);
+          for (const id of seenIds) {
+            if (groupLeadTopId && id === groupLeadTopId) continue;
+            const topCnt = usedContentTopCount.get(id) || 0;
+            const totalCnt = boardAppearanceCount.get(id) || 0;
+            const runnerCnt = Math.max(0, totalCnt - topCnt);
+            const pen = Math.min(36, topCnt * 14 + runnerCnt * 6);
+            if (pen > 0) pageSoftPenaltyMap.set(id, pen);
+          }
         }
-      }
-      if (!useCohesivePool && !anchorShell && top?.deckHash && Number(top.stars || 0) >= 4 && !preferredDeckHashes.includes(top.deckHash)) {
-        preferredDeckHashes.push(top.deckHash);
-      }
-      if (!sessionChromeFamily && top?.toneChrome) {
-        sessionChromeFamily = extractChromeFamily(top.toneChrome);
-      }
-      if (top?.archetype) {
-        recentArchetypes.push(top.archetype);
-      }
-      return {
-        pageId: p.pageId || `p${String(p.slideIndex).padStart(2, '0')}`,
-        slideIndex: p.slideIndex,
-        title: p.title,
-        pageType: p.pageType || 'content',
-        pageRole: p.pageRole,
-        archetype: effectiveArchetype,
-        diagramFamily: effectiveDiagram ?? null,
-        visualRelation: p.visualRelation || null,
-        capacityTier: capacityTier || null,
-        hardEntities: Array.isArray(p.hardEntities) ? p.hardEntities : [],
-        ...(p.borrowedFrom ? { borrowedFrom: p.borrowedFrom } : {}),
-        recallPoolEvaluated: widePoolCount,
-        ...(p.sharedLayoutGroup ? {
-          sharedLayoutGroup: p.sharedLayoutGroup,
-          sharedGroupLabel: p.sharedGroupLabel,
-          sharedGroupMembers: p.sharedGroupMembers,
-          isSharedGroupLead: p.isSharedGroupLead,
-        } : {}),
-        candidates,
-        _reserveCandidates: reserveCandidates,
-      };
-    });
+        const pageIntentTerms = extractPageIntentTerms(p);
+        const pageIntentQuery = pageIntentTerms.join(' ');
+        const pageBatchIntentRows = batchIntentRowMap.get(pageIdStr) || null;
+        const pageUsedTopIds = groupLeadTopId
+          ? new Set([...usedContentTopSlideIds].filter((id) => id !== groupLeadTopId))
+          : usedContentTopSlideIds;
+
+        const pageSearchOpts = {
+          pageType: p.pageType,
+          pageRole: p.pageRole,
+          archetype: effectiveArchetype,
+          diagramFamily: effectiveDiagram,
+          styleProfile: p.styleProfile || planStyle,
+          scenario: explicitScenario,
+          deckScenario: plan.deckScenario,
+          deckScopeHashes: useScopedPoolForPage ? cohesivePool.poolHashes : deckScopeHashes,
+          relaxMmrDeckLock: useScopedPoolForPage,
+          anchorDeckHash: cohesivePool?.anchorDeckHash || resolvedAnchorHash,
+          styleQuery: globalStyleQuery || undefined,
+          pageIntentQuery: pageIntentQuery || undefined,
+          targetHueFamily: effectiveTargetHue || undefined,
+          visualQuery: [globalStyleQuery, norm.inferredKeywords].filter(Boolean).join(' '),
+          sharedContext: sharedCtx || undefined,
+          preloadedPoolRows: useScopedPoolForPage ? preloadedPoolRows : undefined,
+          batchIntentRows: !useScopedPoolForPage ? (pageBatchIntentRows || undefined) : undefined,
+          capacityTier,
+          minTextSlots: norm.minTextSlots,
+          targetNodeCount,
+          targetImages,
+          vectorOnly: globalVectorOnly || p.vectorOnly === true,
+          preferredTonePolarity: effectiveTonePolarity,
+          strictTonePolarity: flags['strict-tone'] === true,
+          strictHeroTone: flags['strict-hero-tone'] === true,
+          preferredDeckHashes: pagePreferredDecks,
+          sessionChromeFamily,
+          recentArchetypes,
+          excludeSlideIds: pageExcludeIds,
+          softPenalizeSlideIds: pageSoftPenalizeIds,
+          softPenaltyMap: pageSoftPenaltyMap,
+          minStars: flags['min-stars'] !== undefined ? Number(flags['min-stars']) : undefined,
+          limit: recallPool,
+        };
+        let fullPool = [];
+        let coreAdequate = false;
+        if (useScopedPoolForPage && existsSync(dbPath)) {
+          ({ fullPool, coreAdequate } = runCohesivePoolSearchForPage({
+            dbPath,
+            searchFn: searchSlidesV2,
+            page: p,
+            pageSearchOpts,
+            companionHashSet,
+            effectiveArchetype,
+            capacityTier,
+            targetImages,
+            effectiveTonePolarity,
+            effectiveTargetHue,
+            reselectFromUsed,
+            limit,
+            recallPool,
+            excludeSlideIds: pageExcludeIds,
+            usedTopSlideIds: pageUsedTopIds,
+            boardAppearanceCount,
+            batchIntentRows: pageBatchIntentRows,
+            escapePages,
+            escapeCap,
+          }));
+        } else {
+          fullPool = [...((existsSync(dbPath) ? searchSlidesV2(dbPath, pageSearchOpts) : { candidates: [] }).candidates || [])];
+        }
+
+        // ADR-026 + ADR-036 + ADR-045 (Quality & Pool-Gated M1 Pass-Through):
+        const borrowedSlideId = p.borrowedFrom?.contentPageId ? String(p.borrowedFrom.contentPageId) : null;
+        if (borrowedSlideId && !excludeSet.has(borrowedSlideId) && !qualityMap.get(borrowedSlideId)?.blacklisted && existsSync(dbPath)) {
+          const existingIdx = fullPool.findIndex((c) => c.slideId === borrowedSlideId);
+          let m1Cand = null;
+          if (existingIdx >= 0) {
+            [m1Cand] = fullPool.splice(existingIdx, 1);
+          } else {
+            m1Cand = lookupSlideById(dbPath, borrowedSlideId, pageSearchOpts, sharedCtx);
+            if (m1Cand && m1Cand.score === undefined) m1Cand.score = 72;
+          }
+          if (m1Cand) {
+            const m1Stars = Number(m1Cand.stars || 0);
+            if (m1Stars <= 1 || hasSevereDefect(m1Cand)) m1Cand = null;
+          }
+          let m1PoolVerdict = 'keep_normal';
+          if (m1Cand && useScopedPoolForPage) {
+            m1PoolVerdict = evaluateM1PassThroughInPool(m1Cand, {
+              corePoolSet,
+              targetPolarity: effectiveTonePolarity || null,
+              targetHueFamily: effectiveTargetHue || null,
+              coreAdequate,
+            }).action;
+            if (m1PoolVerdict === 'drop') m1Cand = null;
+          }
+          if (m1Cand) {
+            m1Cand.fromM1Reference = true;
+            m1Cand.m1SlotPassThrough = true;
+            const m1Stars = Number(m1Cand.stars || 0);
+            const pageWantsPhoto = effectiveArchetype === 'evidence_showcase' || String(p.pageRole || '').trim() === '内容示例' || String(p.pageRole || '').trim() === '案例展示';
+            const photoMismatch = pageTypeLow === 'content' && !pageWantsPhoto && isPhotoDumpSlide(m1Cand);
+            const m1Arch = String(m1Cand.archetype || '').trim().toLowerCase();
+            const archMismatch = Boolean(
+              pageTypeLow === 'content' &&
+              effectiveArchetype &&
+              effectiveArchetype !== 'editorial_freeform' &&
+              effectiveArchetype !== 'hero_statement' &&
+              m1Arch &&
+              m1Arch !== effectiveArchetype &&
+              !(effectiveArchetype === 'comparison_table' && m1Arch === 'comparison_table') &&
+              !(effectiveArchetype === 'event_rundown' && m1Arch === 'process_pipeline'),
+            );
+            const isLowQualityOrMismatch = m1PoolVerdict === 'demote_reference' || m1Stars < 3 || photoMismatch || (archMismatch && m1Stars < 4);
+            if (isLowQualityOrMismatch && fullPool.length > 0) {
+              m1Cand.m1DemotedReference = true;
+              const insertAt = Math.min(Math.max(1, limit - 1), fullPool.length);
+              fullPool.splice(insertAt, 0, m1Cand);
+            } else {
+              m1Cand.m1DemotedReference = false;
+              fullPool.unshift(m1Cand);
+            }
+          }
+        }
+
+        // ADR-057: Prepend user-pinned `--keep` candidates (reusing prevBatchObj or DB lookup) ahead of fresh alternatives
+        const pinnedCandidates = [];
+        for (const keepId of pageKeepIds) {
+          let keptCand = prevCandidateById.has(keepId) ? { ...prevCandidateById.get(keepId) } : null;
+          if (!keptCand && existsSync(dbPath)) {
+            keptCand = lookupSlideById(dbPath, keepId, pageSearchOpts, sharedCtx);
+          }
+          if (keptCand) {
+            keptCand.pinnedByUser = true;
+            keptCand.keptFromPreviousRound = true;
+            const dupIdx = fullPool.findIndex((c) => c?.slideId === keptCand.slideId);
+            if (dupIdx >= 0) fullPool.splice(dupIdx, 1);
+            pinnedCandidates.push(keptCand);
+          }
+        }
+        if (pinnedCandidates.length > 0) {
+          fullPool = [...pinnedCandidates, ...fullPool];
+        }
+        const pageBoardLimit = pinnedCandidates.length > 0
+          ? (flags.limit ? Math.max(limit, pinnedCandidates.length) : Math.max(limit, pinnedCandidates.length + 2))
+          : limit;
+        const widePoolCount = fullPool.length;
+        const candidates = fullPool.slice(0, pageBoardLimit);
+        const reserveCandidates = fullPool.slice(pageBoardLimit, Math.max(recallPool, pageBoardLimit));
+
+        const top = candidates[0];
+        const isNonLeadGroupSibling = Boolean(groupKey && groupLeadTopId);
+        if (!isHeroOrAgenda && top?.slideId) {
+          usedContentTopSlideIds.add(top.slideId);
+          if (!isNonLeadGroupSibling) {
+            usedContentTopCount.set(top.slideId, (usedContentTopCount.get(top.slideId) || 0) + 1);
+          }
+          if (groupKey && !sharedGroupLeadTopByGroup.has(groupKey)) {
+            sharedGroupLeadTopByGroup.set(groupKey, top.slideId);
+          }
+        }
+        if (!isHeroOrAgenda && !isNonLeadGroupSibling) {
+          for (let ci = 0; ci < candidates.length; ci++) {
+            const sid = candidates[ci]?.slideId;
+            if (!sid) continue;
+            boardAppearanceCount.set(sid, (boardAppearanceCount.get(sid) || 0) + 1);
+            if (!useScopedPoolForPage && ci >= 1) softSeenRunnerUpSlideIds.add(sid);
+          }
+        }
+        if (!useCohesivePool && !anchorShell && top?.deckHash && Number(top.stars || 0) >= 4 && !preferredDeckHashes.includes(top.deckHash)) {
+          preferredDeckHashes.push(top.deckHash);
+        }
+        if (!sessionChromeFamily && top?.toneChrome) {
+          sessionChromeFamily = extractChromeFamily(top.toneChrome);
+        }
+        if (top?.archetype) {
+          recentArchetypes.push(top.archetype);
+        }
+        return {
+          pageId: p.pageId || `p${String(p.slideIndex).padStart(2, '0')}`,
+          slideIndex: p.slideIndex,
+          title: p.title,
+          pageType: p.pageType || 'content',
+          pageRole: p.pageRole,
+          archetype: effectiveArchetype,
+          diagramFamily: effectiveDiagram ?? null,
+          visualRelation: p.visualRelation || null,
+          capacityTier: capacityTier || null,
+          hardEntities: Array.isArray(p.hardEntities) ? p.hardEntities : [],
+          ...(p.borrowedFrom ? { borrowedFrom: p.borrowedFrom } : {}),
+          recallPoolEvaluated: widePoolCount,
+          ...(p.sharedLayoutGroup ? {
+            sharedLayoutGroup: p.sharedLayoutGroup,
+            sharedGroupLabel: p.sharedGroupLabel,
+            sharedGroupMembers: p.sharedGroupMembers,
+            isSharedGroupLead: p.isSharedGroupLead,
+          } : {}),
+          candidates,
+          _reserveCandidates: reserveCandidates,
+        };
+      });
+    } finally {
+      sharedCtx?.close();
+    }
 
     let previewsDownloaded = 0;
     let previewBackfills = 0;
@@ -1231,12 +1399,28 @@ export async function runProviderCli(argv = process.argv.slice(2)) {
         schemaVersion: '2.3',
         ...(anchorShell ? { anchorDeckHash: anchorShell.deckHash, anchorDeckFileName: anchorShell.fileName } : (anchorDeckHash ? { anchorDeckHash } : {})),
         ...(globalStyleQuery ? { styleQuery: globalStyleQuery } : {}),
+        ...(dbMismatchWarning ? { dbMismatchWarning } : {}),
         ...(persistedCohesivePool ? { cohesivePool: persistedCohesivePool } : {}),
         pages: finalPages,
       }, null, 2),
       'utf8',
     );
-    const html = buildSelectionBoardHtml(finalPages, { boardOut, preselectedMap, cohesivePool: persistedCohesivePool });
+    const boardBaseForInline = path.dirname(path.resolve(boardOut));
+    const uniqueBoardThumbs = [];
+    for (const pg of finalPages || []) {
+      for (const c of pg?.candidates || []) {
+        if (!c?.slideId) continue;
+        const absRel = c.boardAssetRelPath ? path.resolve(boardBaseForInline, c.boardAssetRelPath) : null;
+        const srcPath = (absRel && existsSync(absRel))
+          ? absRel
+          : (c.localPreviewPath && existsSync(c.localPreviewPath) ? c.localPreviewPath : null);
+        if (srcPath) uniqueBoardThumbs.push({ id: c.slideId, filePath: srcPath });
+      }
+    }
+    const inlineImagesMap = uniqueBoardThumbs.length > 0
+      ? await encodeCompressedBoardThumbnails(uniqueBoardThumbs)
+      : null;
+    const html = buildSelectionBoardHtml(finalPages, { boardOut, preselectedMap, cohesivePool: persistedCohesivePool, inlineImagesMap, dbMismatchWarning });
     mkdirSync(path.dirname(path.resolve(boardOut)), { recursive: true });
     writeFileSync(boardOut, html, 'utf8');
 
@@ -1287,6 +1471,7 @@ export async function runProviderCli(argv = process.argv.slice(2)) {
       previewsReady: previewsDownloaded,
       previewBackfills,
       ...(boardRateLimitedCount > 0 ? { rateLimited: true, rateLimitedCount: boardRateLimitedCount } : {}),
+      ...(dbMismatchWarning ? { dbMismatchWarning } : {}),
       ...(boardRateLimitedCount > 0
         ? { previewWarning: `RATE_LIMITED (HTTP 429): ${boardRateLimitedCount} board candidate preview(s) blocked by daily trial quota — pause and inform user.` }
         : (flags['no-previews'] !== true && previewsDownloaded === 0 && finalPages.some((pg) => (pg.candidates || []).length > 0)
@@ -1397,6 +1582,11 @@ export async function runProviderCli(argv = process.argv.slice(2)) {
         refsLanded++;
       }
 
+      const rawSourceFileName = String(chosen?.fileName || '').trim();
+      const sourceFormat = /\.pptx$/i.test(rawSourceFileName)
+        ? 'pptx'
+        : (/\.pdf$/i.test(rawSourceFileName) ? 'pdf' : null);
+
       return {
         pageId,
         slideIndex: p.slideIndex,
@@ -1413,6 +1603,7 @@ export async function runProviderCli(argv = process.argv.slice(2)) {
           isSharedGroupLead: p.isSharedGroupLead,
         } : {}),
         selectedTemplateId: chosen?.slideId || null,
+        sourceFormat,
         transferability: chosen?.transferability ?? null,
         transferabilityLabel: chosen?.transferabilityLabel ?? null,
         templateSlotCapacity,

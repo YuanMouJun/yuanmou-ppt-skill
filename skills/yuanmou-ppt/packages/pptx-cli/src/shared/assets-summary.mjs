@@ -189,6 +189,7 @@ export function writeAssetsSummaryMarkdown(assets, outDir, stats = {}) {
         : slideTag;
       const note = [
         a.assetRole === 'reference_demo' ? (isEn ? '[Ref Demo · demo slots only]' : '[参考Demo·仅限示意槽]') : null,
+        a.assetRole === 'page_backdrop' ? (isEn ? '[Repeating Page Backdrop · hero/bg only]' : '[重复页底纹·仅限背景]') : null,
         a.sceneCategory,
         a.sceneNote,
         a.sourceSlideTitle,

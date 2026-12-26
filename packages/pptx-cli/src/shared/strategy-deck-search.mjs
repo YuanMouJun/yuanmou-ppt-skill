@@ -108,6 +108,13 @@ function inspectStrategySchema(db) {
     hasBusinessTopic: cols.has('business_topic'),
     hasRawTitle: cols.has('raw_title'),
     hasLogic: cols.has('logic'),
+    hasArchetype: cols.has('archetype'),
+    hasRawLayout: cols.has('raw_layout'),
+    hasTextSlots: cols.has('text_slots'),
+    hasImageSlots: cols.has('image_slots'),
+    hasStageCount: cols.has('stage_count'),
+    hasDiagramFamily: cols.has('diagram_family'),
+    hasDiagramLabels: cols.has('diagram_labels'),
     hasPageStatus: cols.has('page_status'),
     hasFts5: tables.includes('pages_fts'),
     hasSourceRecordsFileId: Boolean(sourceRecordsHashCol),
@@ -430,7 +437,14 @@ export async function getReferenceDeckOutlinePureText(dbPath, deckHashOrPrefix, 
              ${schema.hasBusinessPurpose ? 'business_purpose' : "NULL AS business_purpose"},
              ${schema.hasBusinessTopic ? 'business_topic' : "NULL AS business_topic"},
              ${schema.hasRawTitle ? 'raw_title' : "NULL AS raw_title"},
-             ${schema.hasLogic ? 'logic' : "NULL AS logic"}
+             ${schema.hasLogic ? 'logic' : "NULL AS logic"},
+             ${schema.hasArchetype ? 'archetype' : "NULL AS archetype"},
+             ${schema.hasRawLayout ? 'raw_layout' : "NULL AS raw_layout"},
+             ${schema.hasTextSlots ? 'text_slots' : "NULL AS text_slots"},
+             ${schema.hasImageSlots ? 'image_slots' : "NULL AS image_slots"},
+             ${schema.hasStageCount ? 'stage_count' : "NULL AS stage_count"},
+             ${schema.hasDiagramFamily ? 'diagram_family' : "NULL AS diagram_family"},
+             ${schema.hasDiagramLabels ? 'diagram_labels' : "NULL AS diagram_labels"}
       FROM ${tbl}
       WHERE ${dh} = ?
       ORDER BY ${orderBy}
@@ -448,9 +462,14 @@ export async function getReferenceDeckOutlinePureText(dbPath, deckHashOrPrefix, 
       } catch { /* ignore */ }
     }
 
+    const toOptNum = (v) => (v !== null && v !== undefined && v !== '' && Number.isFinite(Number(v)) ? Number(v) : null);
+
     const pages = rows.map((r, idx) => {
       const physicalPage = r.physical_page !== null && r.physical_page !== undefined ? Number(r.physical_page) : idx + 1;
       const contentPageId = String(r.content_page_id);
+      const textSlots = toOptNum(r.text_slots);
+      const imageSlots = toOptNum(r.image_slots);
+      const stageCount = toOptNum(r.stage_count);
       if (!compact) {
         return {
           physicalPage,
@@ -460,41 +479,94 @@ export async function getReferenceDeckOutlinePureText(dbPath, deckHashOrPrefix, 
           businessTopic: r.business_topic ?? null,
           rawTitle: r.raw_title ?? null,
           logic: r.logic ?? null,
+          archetype: r.archetype ?? null,
+          rawLayout: r.raw_layout ?? null,
+          textSlots,
+          imageSlots,
+          stageCount,
+          diagramFamily: r.diagram_family ?? null,
+          diagramLabels: r.diagram_labels ?? null,
         };
       }
-      // ADR-030: Compact mode strips null/redundant fields to stay well below 20KB stdout truncation
+      // ADR-030 + ADR-062: Compact mode strips null/redundant fields & surfaces 7 pure structural columns under <=14KB cap
       const item = { physicalPage, contentPageId };
       if (r.page_type) item.pageType = r.page_type;
-      if (r.raw_title) item.rawTitle = String(r.raw_title).slice(0, 60);
+      if (r.raw_title) item.rawTitle = String(r.raw_title).slice(0, 56);
       if (r.business_purpose) item.businessPurpose = r.business_purpose;
-      if (r.logic) item.logic = String(r.logic).slice(0, 36);
+      if (r.logic) item.logic = String(r.logic).slice(0, 32);
+      if (r.archetype) item.archetype = String(r.archetype).slice(0, 32);
+      if (r.raw_layout) item.rawLayout = String(r.raw_layout).slice(0, 44);
+      if (textSlots !== null) item.textSlots = textSlots;
+      if (imageSlots !== null) item.imageSlots = imageSlots;
+      if (stageCount !== null && stageCount > 0) item.stageCount = stageCount;
+      if (r.diagram_family) item.diagramFamily = String(r.diagram_family).slice(0, 28);
+      if (r.diagram_labels) item.diagramLabels = String(r.diagram_labels).slice(0, 40);
       return item;
     });
 
     const outlineLines = rows.map((r, idx) => {
       const pNo = r.physical_page !== null && r.physical_page !== undefined ? Number(r.physical_page) : idx + 1;
       const pt = r.page_type || '正文';
-      const fallbackTitle = [r.business_purpose, r.business_topic].filter(Boolean).join(' · ');
-      const title = String(r.raw_title || fallbackTitle || '(无标题)').slice(0, 50);
-      const logic = r.logic ? ` | ${String(r.logic).slice(0, 28)}` : '';
-      return `P${String(pNo).padStart(2, '0')} [${pt}] ${title}${logic} (${r.content_page_id})`;
+      const fallbackTitle = [r.business_purpose, r.business_topic, r.archetype].filter(Boolean).join(' · ');
+      const title = String(r.raw_title || fallbackTitle || '(无标题)').slice(0, 48);
+      const logic = r.logic ? ` | ${String(r.logic).slice(0, 26)}` : '';
+      const tSlots = toOptNum(r.text_slots);
+      const iSlots = toOptNum(r.image_slots);
+      const stg = toOptNum(r.stage_count);
+      const structParts = [
+        r.archetype ? String(r.archetype).slice(0, 22) : null,
+        stg !== null && stg > 0 ? `${stg}阶` : null,
+        tSlots !== null || iSlots !== null ? `T${tSlots ?? 0}/I${iSlots ?? 0}` : null,
+        r.diagram_family ? String(r.diagram_family).slice(0, 20) : null,
+      ].filter(Boolean);
+      const structTag = structParts.length > 0 ? ` {${structParts.join('·')}}` : '';
+      return `P${String(pNo).padStart(2, '0')} [${pt}] ${title}${logic}${structTag} (${r.content_page_id})`;
     });
+
+    const hasAnyRawTitle = rows.some((r) => String(r.raw_title || '').trim().length > 0);
+    const structureOnlyNotice = !hasAnyRawTitle && rows.length > 0
+      ? 'This SQLite index provides structural metadata (archetype/rawLayout/textSlots/imageSlots/stageCount/diagramFamily) without raw slide titles; use chapter skeletons and structural signals to adapt outline rhythm.'
+      : null;
 
     // ADR-043: Auto-extract compact chapter-level skeleton tree so M1 can borrow whole-deck or per-chapter architecture first
     const chapters = extractChaptersFromOutlineRows(rows);
 
-    return {
+    const result = {
       ok: true,
       mode: 'pure-text-strategy',
       compact,
       deckHash: resolvedHash,
       fileName: String(fileName),
       ...(sourceFileId ? { sourceFileId } : {}),
+      ...(structureOnlyNotice ? { structureOnlyNotice } : {}),
       slideCount: rows.length,
       chapters,
       outlineLines,
       pages,
     };
+
+    // ADR-062 (P2-1): Enforce strict <=14KB pretty-printed stdout cap in compact mode so multi-deck study never triggers tool truncation
+    if (compact) {
+      const MAX_COMPACT_BYTES = 14 * 1024;
+      const measurePretty = () => Buffer.byteLength(JSON.stringify(result, null, 2), 'utf8');
+      if (measurePretty() > MAX_COMPACT_BYTES) {
+        result.pages = result.pages.map(({ rawLayout: _rl, diagramLabels: _dl, ...rest }) => rest);
+      }
+      if (measurePretty() > MAX_COMPACT_BYTES) {
+        while (result.pages.length > 0 && measurePretty() > MAX_COMPACT_BYTES) {
+          result.pages.pop();
+        }
+        result.compactTruncated = true;
+      }
+      if (measurePretty() > MAX_COMPACT_BYTES) {
+        while (result.outlineLines.length > 10 && measurePretty() > MAX_COMPACT_BYTES) {
+          result.outlineLines.pop();
+        }
+        result.compactTruncated = true;
+      }
+    }
+
+    return result;
   } finally {
     db.close();
   }
@@ -694,17 +766,103 @@ export async function resolveSlideSourceMeta(dbPath, slideId, { forcePublicTrial
   }
 }
 
+const CHROME_PAGE_NUM_RE = /^(?:P?\d{1,3}|第?\s*\d{1,3}\s*页?|\d{1,3}\s*\/\s*\d{1,3}|[-–—·•|]{1,6})$/i;
+
+function buildReferenceDigestMarkdown({
+  extractedPages,
+  fileName,
+  shortHash,
+  format,
+  totalSlides,
+  full = false,
+  maxCharsPerPage = 450,
+  maxTotalBytes = 16 * 1024,
+}) {
+  const headerLines = [
+    `# 参考方案纯文本深读稿：${fileName}`,
+    '',
+    `- Deck Hash: \`${shortHash}\`｜格式：${format}｜模式：${full ? 'full' : 'compact-digest'}｜提取页数：${extractedPages.length}/${totalSlides}`,
+    '- 用途：仅供 M1 策略总监学习策略推导逻辑、章节节奏与玩法机制（严禁照搬旧品牌与旧数字）。',
+  ];
+  if (full) {
+    const mdLines = [...headerLines];
+    for (const pg of extractedPages) {
+      mdLines.push('', `## P${pg.page}`, pg.text);
+    }
+    const content = `${mdLines.join('\n')}\n`;
+    return { content, digestBytes: Buffer.byteLength(content, 'utf8'), includedPages: extractedPages.length, strippedChromeLinesCount: 0 };
+  }
+
+  // Strip repeating slide chrome (headers/footers/copyright appearing on >=40% of pages)
+  const linePageFreq = new Map();
+  if (extractedPages.length >= 4) {
+    for (const pg of extractedPages) {
+      const seenOnPage = new Set();
+      for (const rawLn of String(pg.text || '').split('\n')) {
+        const ln = rawLn.trim();
+        if (!ln || ln.length > 48) continue;
+        if (!seenOnPage.has(ln)) {
+          seenOnPage.add(ln);
+          linePageFreq.set(ln, (linePageFreq.get(ln) || 0) + 1);
+        }
+      }
+    }
+  }
+  const minChromePages = Math.max(3, Math.ceil(extractedPages.length * 0.4));
+  const repeatingChrome = new Set();
+  for (const [ln, cnt] of linePageFreq.entries()) {
+    if (cnt >= minChromePages) repeatingChrome.add(ln);
+  }
+
+  let strippedChromeLinesCount = 0;
+  const mdLines = [...headerLines];
+  let currentBytes = Buffer.byteLength(`${mdLines.join('\n')}\n`, 'utf8');
+  let includedPages = 0;
+  const footerReserveBytes = 160;
+
+  for (const pg of extractedPages) {
+    const cleanLines = [];
+    for (const rawLn of String(pg.text || '').split('\n')) {
+      const ln = rawLn.trim();
+      if (!ln) continue;
+      if (CHROME_PAGE_NUM_RE.test(ln) || repeatingChrome.has(ln)) {
+        strippedChromeLinesCount++;
+        continue;
+      }
+      cleanLines.push(ln);
+    }
+    if (cleanLines.length === 0) continue;
+    let body = cleanLines.join('\n');
+    if (body.length > maxCharsPerPage) {
+      body = `${body.slice(0, maxCharsPerPage - 1).trimEnd()}…`;
+    }
+    const section = `\n\n## P${pg.page}\n${body}`;
+    const secBytes = Buffer.byteLength(section, 'utf8');
+    if (includedPages > 0 && currentBytes + secBytes + footerReserveBytes > maxTotalBytes) {
+      mdLines.push('', `> 已按 16KB 策略精简上限收录前 ${includedPages}/${extractedPages.length} 页；如需完整全文请追加 \`--full\`。`);
+      break;
+    }
+    mdLines.push('', `## P${pg.page}`, body);
+    currentBytes += secBytes;
+    includedPages++;
+  }
+
+  const content = `${mdLines.join('\n')}\n`;
+  return { content, digestBytes: Buffer.byteLength(content, 'utf8'), includedPages, strippedChromeLinesCount };
+}
+
 /**
- * ADR-025: On-demand pure-text deep study of a reference deck for M1 Strategy Director.
- * Resolves `sourceFileId` from SQLite, invokes optional mounted local source fetcher if needed,
- * and writes pure-text `YuanMouPPT/refs_source/<shortHash>_text.md` (zero visual loading).
+ * ADR-025 + ADR-062: Pure-text deep study of a reference deck for M1 Strategy Director.
+ * Emits a bounded compact strategy digest by default (`maxPages=35`, `<=450` chars/page, `<=16KB` total, repeating chrome stripped);
+ * pass `full: true` (`--full`) to dump full raw text.
  */
 export async function fetchAndExtractReferenceDeckPureText({
   dbPath,
   deckHash,
   outDir = 'YuanMouPPT/refs_source',
   localFilePath = null,
-  maxPages = 40,
+  maxPages = 35,
+  full = false,
   forcePublicTrial = false,
 }) {
   const absOutDir = path.resolve(outDir || 'YuanMouPPT/refs_source');
@@ -752,16 +910,15 @@ export async function fetchAndExtractReferenceDeckPureText({
   const extracted = await extractReferenceDeckPureText({ filePath: sourcePath, maxPages });
   const shortHash = (resolvedHash || path.basename(sourcePath, path.extname(sourcePath))).slice(0, 12);
   const textMdPath = path.join(absOutDir, `${shortHash}_text.md`);
-  const mdLines = [
-    `# 参考方案纯文本深读稿：${fileName || path.basename(sourcePath)}`,
-    '',
-    `- Deck Hash: \`${shortHash}\`｜格式：${extracted.format}｜提取页数：${extracted.extractedPages.length}/${extracted.totalSlides}`,
-    '- 用途：仅供 M1 策略总监学习策略推导逻辑、情绪铺垫与玩法机制（严禁照搬旧品牌与旧数字）。',
-  ];
-  for (const pg of extracted.extractedPages) {
-    mdLines.push('', `## P${pg.page}`, pg.text);
-  }
-  writeFileSync(textMdPath, `${mdLines.join('\n')}\n`, 'utf8');
+  const digest = buildReferenceDigestMarkdown({
+    extractedPages: extracted.extractedPages,
+    fileName: fileName || path.basename(sourcePath),
+    shortHash,
+    format: extracted.format,
+    totalSlides: extracted.totalSlides,
+    full: Boolean(full),
+  });
+  writeFileSync(textMdPath, digest.content, 'utf8');
 
   return {
     ok: true,
@@ -771,6 +928,10 @@ export async function fetchAndExtractReferenceDeckPureText({
     downloaded,
     textMdPath,
     format: extracted.format,
+    digestMode: full ? 'full' : 'compact',
+    digestBytes: digest.digestBytes,
+    strippedChromeLinesCount: digest.strippedChromeLinesCount,
+    includedPagesCount: digest.includedPages,
     extractedPagesCount: extracted.extractedPages.length,
     totalSlides: extracted.totalSlides,
   };

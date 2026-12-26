@@ -336,6 +336,7 @@ export function buildCjkBigramFtsIndex(dbPath) {
              ${colOrEmpty('local_graphics')} AS local_graphics,
              ${colOrEmpty('diagram_labels')} AS diagram_labels,
              ${colOrEmpty('business_topic')} AS business_topic,
+             ${colOrEmpty('raw_title')} AS raw_title,
              ${colOrEmpty('raw_layout')} AS raw_layout,
              ${colOrEmpty('raw_visual')} AS raw_visual
       FROM ${tbl}
@@ -353,7 +354,7 @@ export function buildCjkBigramFtsIndex(dbPath) {
     for (const r of rows) {
       const styleText = toCjkBigramText(`${r.visual_traits} ${r.background} ${r.tone_chrome} ${r.raw_visual}`);
       const layoutText = toCjkBigramText(`${r.layout} ${r.local_graphics} ${r.diagram_labels} ${r.raw_layout}`);
-      const topicText = toCjkBigramText(`${r.business_topic}`);
+      const topicText = toCjkBigramText(`${r.business_topic} ${r.raw_title}`);
       insertStmt.run(r.rid, styleText, layoutText, topicText);
     }
     db.exec('COMMIT');
@@ -477,14 +478,13 @@ function gaussianKernel(delta, sigma) {
  */
 export function isTabularCandidateRow(row) {
   const candCap = String(row?.capacity_tier || '').toLowerCase();
-  const tblBlob = `${row?.raw_layout || ''} ${row?.slot_v2 || ''} ${row?.visual_traits || ''} ${row?.diagram_family || ''}`;
+  const tblBlob = `${row?.raw_layout || ''} ${row?.slot_v2 || ''} ${row?.visual_traits || ''}`;
   return (
     candCap === 'tabular' ||
     row?.archetype === 'comparison_table' ||
     row?.archetype === 'event_rundown' ||
     row?.archetype === 'swimlane_gantt' ||
-    row?.diagram_family === 'matrix' ||
-    /(?:表格|清单表|排期表|时间表|流程表|总表|对比表|矩阵表|table|matrix)/i.test(tblBlob)
+    /(?:表格|清单表|排期表|时间表|流程表|总表|对比表|矩阵表|多列表|甘特表|table)/i.test(tblBlob)
   );
 }
 
@@ -540,7 +540,7 @@ export function detectHueFamilyFromVisualFields(...visualParts) {
   if (/(?:蓝|青色|冷色)/.test(cleaned)) scores.cool_blue_cyan += 1;
   if (/翠绿|墨绿|薄荷绿|森系|青绿|湖绿|森林绿|草绿|抹茶|emerald|sage|mint|teal|green/.test(cleaned)) scores.fresh_green_teal += 2;
   if (/(?:绿|松青|竹青)/.test(cleaned)) scores.fresh_green_teal += 1;
-  if (/米白|米黄|奶白|杏色|大地色|卡其|沙色|暖灰|羊皮纸|原木|咖啡|棕|beige|cream|sand|taupe|ivory/.test(cleaned)) scores.warm_neutral_beige += 2;
+  if (/米白|米黄|奶白|奶油白|奶油|燕麦|浅米|杏白|杏色|大地色|卡其|沙色|暖灰|羊皮纸|原木|咖啡|棕|beige|cream|sand|taupe|ivory/.test(cleaned)) scores.warm_neutral_beige += 2;
   if (/粉紫|樱花粉|浅粉|马卡龙|薰衣草|淡紫|玫粉|丁香紫|梦幻紫|pastel|pink|lilac|violet|purple/.test(cleaned)) scores.pastel_pink_purple += 2;
   if (/极简白|纯白|黑白灰|灰白|冷灰|浅灰|单色|素雅|monochrome|grayscale|minimal\s*white/.test(cleaned)) scores.neutral_mono += 2;
 
@@ -557,6 +557,10 @@ export function detectHueFamilyFromVisualFields(...visualParts) {
   return null;
 }
 
+export const SPECIALIZED_VECTOR_ARCHETYPES = Object.freeze(
+  new Set(['funnel_flow', 'ecosystem_flow', 'layered_architecture', 'swimlane_gantt']),
+);
+
 /**
  * Compute 4-Factor Normalized Score × Hard Multiplicative Gate for a candidate slide.
  * Returns `{ finalScore (0..100), breakdown: { struct, style, craft, session, gate } }`.
@@ -570,6 +574,10 @@ export function scoreCandidateRecSys(row, ctx) {
     ftsNormScore = 0,
     rawTerms = [],
     expandedTerms = [],
+    styleRawTerms = null,
+    styleExpandedTerms = null,
+    intentRawTerms = [],
+    intentExpandedTerms = [],
     preferredDeckSet = new Set(),
     anchorDeckHash = null,
     sessionChromeFamily = null,
@@ -580,17 +588,21 @@ export function scoreCandidateRecSys(row, ctx) {
     isHeroToneExempt = false,
   } = ctx;
 
-  // 1. S_struct (0..1): archetype + diagram + role + Gaussian slot proximity + capacity
+  // 1. S_struct (0..1): archetype + diagram + role + page-intent semantic match + Gaussian slot proximity + capacity
+  const isSpecializedArch = Boolean(mappedArchetype && SPECIALIZED_VECTOR_ARCHETYPES.has(mappedArchetype));
+  const archExactMatch = Boolean(mappedArchetype && row.archetype === mappedArchetype);
+  const diagExactMatch = Boolean(query.diagramFamily && row.diagram_family === query.diagramFamily);
   let sStruct = 0.35;
   if (mappedArchetype) {
-    if (row.archetype === mappedArchetype) sStruct += 0.30;
-    else sStruct -= 0.08;
+    if (archExactMatch) sStruct += 0.30;
+    else sStruct -= isSpecializedArch ? 0.16 : 0.08;
   } else {
     sStruct += 0.15;
   }
   if (query.diagramFamily) {
-    if (row.diagram_family === query.diagramFamily) sStruct += 0.16;
-    else if (row.diagram_family) sStruct -= 0.02;
+    if (diagExactMatch) sStruct += 0.16;
+    else if (row.diagram_family) sStruct -= 0.04;
+    else if (!archExactMatch) sStruct -= 0.08;
   } else {
     sStruct += 0.05;
   }
@@ -602,10 +614,38 @@ export function scoreCandidateRecSys(row, ctx) {
     sStruct += 0.05;
   }
 
+  // ADR-061: Domain-agnostic page-intent semantic match against `raw_title`, `business_topic`, `diagram_labels`, `raw_layout`
+  // (decoupled from visual `styleQuery` so 9 visual adjectives NEVER truncate page keywords like Brief Recap / KFS / ROADMAP!)
+  const effIntentRaw = Array.isArray(intentRawTerms) && intentRawTerms.length > 0 ? intentRawTerms : [];
+  const effIntentExp = Array.isArray(intentExpandedTerms) && intentExpandedTerms.length > 0 ? intentExpandedTerms : effIntentRaw;
+  let intentHitRatio = 0;
+  let titleExactHit = false;
+  if (effIntentRaw.length > 0) {
+    const rawTitleLow = String(row.raw_title || '').toLowerCase();
+    const intentBlob = `${rawTitleLow} ${row.business_topic || ''} ${row.diagram_labels || ''} ${row.raw_layout || ''} ${row.layout || ''}`.toLowerCase();
+    let iRawHits = 0;
+    for (const t of effIntentRaw) {
+      const tl = String(t).toLowerCase();
+      if (intentBlob.includes(tl)) {
+        iRawHits++;
+        if (rawTitleLow && rawTitleLow.includes(tl)) titleExactHit = true;
+      }
+    }
+    let iExpHits = 0;
+    for (const t of effIntentExp) {
+      if (intentBlob.includes(String(t).toLowerCase())) iExpHits++;
+    }
+    intentHitRatio = Math.min(1, (iRawHits / Math.min(3, effIntentRaw.length)) * 0.75 + (iExpHits / Math.min(4, Math.max(1, effIntentExp.length))) * 0.25);
+    if (intentHitRatio > 0) {
+      sStruct += Math.min(0.16, intentHitRatio * 0.13 + (titleExactHit ? 0.04 : 0));
+    }
+  }
+
   const candImgs = row.image_slots !== null && row.image_slots !== undefined ? Number(row.image_slots) : null;
   if (typeof query.targetImages === 'number' && candImgs !== null) {
     const k = gaussianKernel(candImgs - query.targetImages, 1.35);
-    sStruct = sStruct * 0.72 + k * 0.28;
+    const imgWeight = pageNature === 'logic' ? 0.18 : 0.28;
+    sStruct = sStruct * (1 - imgWeight) + k * imgWeight;
   } else if (query.vectorOnly && candImgs !== null) {
     sStruct = candImgs === 0 ? Math.min(1, sStruct + 0.14) : sStruct * 0.55;
   } else if (profile.name === 'editorial' && candImgs !== null && candImgs >= 1) {
@@ -615,11 +655,16 @@ export function scoreCandidateRecSys(row, ctx) {
   if (typeof query.minTextSlots === 'number' && typeof row.text_slots === 'number') {
     sStruct += row.text_slots >= query.minTextSlots ? 0.04 : -0.05;
   }
-  // ADR-044: Wire existing slot/column capacity estimator against requested module/card count (3-pillar -> 3-col, not 5-col)
+  // ADR-044 + ADR-061: Wire slot/column capacity estimator ONLY when structural archetype/diagram is compatible
+  // (prevents mismatched scenic `text_slots=6` slides from farming +9 free structural points!)
   const tgtNodeCount = typeof query.targetNodeCount === 'number' && query.targetNodeCount >= 2 && query.targetNodeCount <= 8
     ? query.targetNodeCount
     : null;
-  if (tgtNodeCount !== null && mappedArchetype !== 'hero_statement' && mappedArchetype !== 'event_rundown') {
+  const structCompatibleForCapacity = !mappedArchetype || archExactMatch || diagExactMatch ||
+    (mappedArchetype === 'event_rundown' && (row.archetype === 'process_pipeline' || row.archetype === 'milestone_roadmap' || row.archetype === 'swimlane_gantt')) ||
+    (mappedArchetype === 'process_pipeline' && row.archetype === 'milestone_roadmap') ||
+    (mappedArchetype === 'comparison_table' && row.archetype === 'matrix_grid');
+  if (tgtNodeCount !== null && structCompatibleForCapacity && mappedArchetype !== 'hero_statement' && mappedArchetype !== 'event_rundown') {
     const candCap = estimateSlotCapacity(row);
     if (candCap !== null && candCap >= 2 && candCap <= 10) {
       const diff = Math.abs(candCap - tgtNodeCount);
@@ -631,7 +676,6 @@ export function scoreCandidateRecSys(row, ctx) {
   if (query.capacityTier) {
     const tgt = String(query.capacityTier).toLowerCase();
     const cand = String(row.capacity_tier || '').toLowerCase();
-    const layoutBlob = `${row.raw_layout || ''} ${row.slot_v2 || ''} ${row.visual_traits || ''} ${row.diagram_family || ''}`;
     if (tgt === 'tabular') {
       if (isTabularCandidateRow(row)) sStruct += 0.16;
       else sStruct -= 0.14;
@@ -651,30 +695,35 @@ export function scoreCandidateRecSys(row, ctx) {
     mappedArchetype === 'evidence_showcase' ||
     String(query.pageRole || '').trim() === '内容示例' ||
     String(query.pageRole || '').trim() === '案例展示' ||
-    (typeof query.targetImages === 'number' && query.targetImages >= 1 && String(query.capacityTier || '').toLowerCase() !== 'tabular' && (Number(row.text_slots || 0) >= 3 || Number(row.has_logic_structure || 0) === 1));
+    (typeof query.targetImages === 'number' && query.targetImages >= 1 && !isSpecializedArch && String(query.capacityTier || '').toLowerCase() !== 'tabular' && (Number(row.text_slots || 0) >= 3 || Number(row.has_logic_structure || 0) === 1));
   if (pageNature === 'logic' && !pageWantsPhotoShowcase && candIsPhotoDump) {
     sStruct -= 0.22;
   }
   sStruct = Math.max(0, Math.min(1, sStruct));
 
-  // 2. S_style (0..1): visual_traits + background + tone_chrome + FTS BM25 + direct Chinese/synonym hits
-  const styleBlob = `${row.visual_traits || ''} ${row.background || ''} ${row.tone_chrome || ''} ${row.layout || ''} ${row.local_graphics || ''} ${row.business_topic || ''} ${row.raw_layout || ''} ${row.raw_visual || ''}`.toLowerCase();
-  let sStyle = rawTerms.length > 0 ? 0.16 : 0.45;
+  // 2. S_style (0..1): visual_traits + background + tone_chrome + FTS BM25 + separated style/intent direct hits
+  const effStyleRaw = Array.isArray(styleRawTerms) ? styleRawTerms : rawTerms;
+  const effStyleExp = Array.isArray(styleExpandedTerms) ? styleExpandedTerms : expandedTerms;
+  const styleBlob = `${row.visual_traits || ''} ${row.background || ''} ${row.tone_chrome || ''} ${row.layout || ''} ${row.local_graphics || ''} ${row.business_topic || ''} ${row.raw_title || ''} ${row.diagram_labels || ''} ${row.raw_layout || ''} ${row.raw_visual || ''}`.toLowerCase();
+  let sStyle = effStyleRaw.length > 0 ? 0.16 : 0.45;
   if (ftsNormScore > 0) {
     sStyle += ftsNormScore * 0.42;
   }
-  if (rawTerms.length > 0 || expandedTerms.length > 0) {
+  if (effStyleRaw.length > 0 || effStyleExp.length > 0) {
     let rawHits = 0;
-    for (const t of rawTerms) {
+    for (const t of effStyleRaw) {
       if (styleBlob.includes(t.toLowerCase())) rawHits++;
     }
     let expHits = 0;
-    for (const t of expandedTerms) {
+    for (const t of effStyleExp) {
       if (styleBlob.includes(t.toLowerCase())) expHits++;
     }
-    const rawRatio = rawTerms.length > 0 ? rawHits / rawTerms.length : 0;
-    const expRatio = expandedTerms.length > 0 ? Math.min(1, expHits / Math.min(4, expandedTerms.length)) : 0;
+    const rawRatio = effStyleRaw.length > 0 ? rawHits / effStyleRaw.length : 0;
+    const expRatio = effStyleExp.length > 0 ? Math.min(1, expHits / Math.min(4, effStyleExp.length)) : 0;
     sStyle += rawRatio * 0.28 + expRatio * 0.18;
+  }
+  if (intentHitRatio > 0) {
+    sStyle += Math.min(0.08, intentHitRatio * 0.08);
   }
   const dh = String(row.deck_hash || '');
   const isAnchorMatch = Boolean(anchorDeckHash && dh && (dh === anchorDeckHash || dh.startsWith(anchorDeckHash)));
@@ -816,7 +865,16 @@ export function scoreCandidateRecSys(row, ctx) {
     gate *= isAnchorSideGraphic ? 0.88 : (candImgs >= 2 ? 0.35 : 0.60);
   }
   if (typeof query.targetImages === 'number' && query.targetImages >= 1 && candImgs === 0) {
-    gate *= query.targetImages >= 2 ? 0.55 : 0.72;
+    // ADR-061: Keep strict gate (0.72/0.55) on generic photo-bearing grids (round10:61), while softening ONLY
+    // genuine tabular pages (`usesTable`/`tabular`) and matching specialized vector diagrams (`funnel_flow`, `ecosystem_flow`, `layered_architecture`, `swimlane_gantt`)
+    // where 60-81% of top library templates are natively `image_slots = 0`.
+    const isTabularQuery = String(query.capacityTier || '').toLowerCase() === 'tabular' || mappedArchetype === 'event_rundown' || mappedArchetype === 'comparison_table';
+    const isSpecVectorMatch = isSpecializedArch && !pageWantsPhotoShowcase && (archExactMatch || diagExactMatch);
+    if ((isTabularQuery && isTabularCandidateRow(row)) || isSpecVectorMatch) {
+      gate *= 0.90;
+    } else {
+      gate *= query.targetImages >= 2 ? 0.55 : 0.72;
+    }
   }
   if (SEVERE_DEFECT_RE.test(defectBlob)) gate *= 0.45;
   if (applyTonePolarity && query.strictTonePolarity && candPolarity && candPolarity !== query.preferredTonePolarity) {

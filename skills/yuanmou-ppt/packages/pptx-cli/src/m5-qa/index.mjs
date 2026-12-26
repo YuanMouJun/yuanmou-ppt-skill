@@ -79,7 +79,7 @@ export async function scanPptxSourceTermLeakage(pptxPath, sourceTerms = []) {
   const zip = await readZip(new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength));
   const leaks = [];
   for (const [partName, bytes] of zip.entries()) {
-    if (!/^ppt\/(?:slides\/slide|notesSlides\/notesSlide)\d+\.xml$/i.test(partName)) continue;
+    if (!/^ppt\/(?:slides\/slide|notesSlides\/notesSlide|charts\/chart)\d+\.xml$/i.test(partName)) continue;
     const text = utf8Decode(bytes);
     const low = text.toLowerCase();
     for (const term of cleanTerms) {

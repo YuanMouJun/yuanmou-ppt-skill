@@ -6,7 +6,7 @@
 
 import { existsSync, mkdirSync, openSync, readFileSync, readSync, statSync, unlinkSync, closeSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
-import { extractPptxSlideToLayoutIr } from '../../../pptx-core/index.mjs';
+import { detectRepeatingGroups, extractPptxSlideToLayoutIr, liftStaticGroupToRepeat } from '../../../pptx-core/index.mjs';
 import { resolveDeckConfigPath } from '../shared/config-loader.mjs';
 
 /**
@@ -38,16 +38,46 @@ export function hasValidZipEocd(filePath) {
 }
 
 /**
+ * Fast PDF integrity probe (ADR-060): requires `%PDF-` header within first 1024B
+ * and `%%EOF` marker within last 2048B so truncated/HTML error pages are never cached.
+ */
+export function hasValidPdfIntegrity(filePath) {
+  let fd = null;
+  try {
+    const st = statSync(filePath);
+    if (!st.isFile() || st.size < 64) return false;
+    fd = openSync(filePath, 'r');
+    const headLen = Math.min(st.size, 1024);
+    const headBuf = Buffer.alloc(headLen);
+    readSync(fd, headBuf, 0, headLen, 0);
+    if (!headBuf.toString('latin1').includes('%PDF-')) return false;
+    const tailLen = Math.min(st.size, 2048);
+    const tailBuf = Buffer.alloc(tailLen);
+    readSync(fd, tailBuf, 0, tailLen, st.size - tailLen);
+    return tailBuf.toString('latin1').includes('%%EOF');
+  } catch {
+    return false;
+  } finally {
+    if (fd !== null) {
+      try { closeSync(fd); } catch { /* ignore */ }
+    }
+  }
+}
+
+/**
  * Extract a physical 1:1 `layout.json` skeleton from:
- *   1) A local `.pptx` file (`--pptx <file.pptx> --page <1-based>`), OR
- *   2) A library template ID (`--template-id <slideId> [--db <sqlite>]`), OR
+ *   1) A local `.pptx` or `.pdf` file (`--pptx <file.pptx|file.pdf> --page <1-based>`), OR
+ *   2) A library template ID (`--template-id <slideId> [--db <sqlite>]`) — auto-routes `.pptx` and vector `.pdf`, OR
  *   3) Batch mode from `worker_plan.json` (`--from-worker-plan <worker_plan.json>` — skips `layoutPreseeded`,
- *      dedupes source `.pptx` fetches by `sourceFileId`, runs up to 4 concurrent extractions, zero `deck_blueprint.json` read).
+ *      dedupes source `.pptx`/`.pdf` fetches by `sourceFileId`, runs up to 4 concurrent extractions, zero `deck_blueprint.json` read).
  */
 export async function runExtractPptxLayout({
   pptxPath = null,
   templateId = null,
   workerPlanPath = null,
+  liftLayoutPath = null,
+  liftRepeats = false,
+  groupIndex = 0,
   dbPath = null,
   page = 1,
   outLayoutPath = null,
@@ -60,12 +90,31 @@ export async function runExtractPptxLayout({
   forcePublicTrial = false,
   _inFlightFetches = null,
 }) {
+  // ADR-062 (P0-4): Standalone lossless lift-repeat on an existing static 1:1 extracted layout.json
+  if (liftLayoutPath) {
+    const absLift = path.resolve(liftLayoutPath);
+    if (!existsSync(absLift)) throw new Error(`Layout file not found for --lift-layout: ${absLift}`);
+    const origLayout = JSON.parse(readFileSync(absLift, 'utf8'));
+    const lifted = liftStaticGroupToRepeat(origLayout, Number(groupIndex) || 0);
+    if (!lifted.ok) return { ok: false, layoutPath: absLift, ...lifted };
+    const dest = outLayoutPath ? path.resolve(outLayoutPath) : absLift;
+    writeFileSync(dest, JSON.stringify(lifted.layout, null, 2), 'utf8');
+    return {
+      ok: true,
+      mode: 'lift-repeat',
+      layoutPath: dest,
+      repeatSlot: lifted.repeatSlot,
+      removedNodeIds: lifted.removedNodeIds,
+      liftedGroup: lifted.liftedGroup,
+    };
+  }
   if (workerPlanPath) {
     return runExtractPptxBatchFromWorkerPlan({
       workerPlanPath,
       dbPath,
       deckPath,
       recolorAccent,
+      liftRepeats,
       refsSourceDir,
       concurrency,
       forcePublicTrial,
@@ -88,32 +137,25 @@ export async function runExtractPptxLayout({
       };
     }
     effectivePage = sourceMeta.physicalPage || effectivePage;
-    if (sourceMeta.format === 'pdf') {
-      return {
-        ok: false,
-        reason: 'SOURCE_IS_PDF',
-        sourceFormat: 'pdf',
-        templateId: resolvedTemplateId,
-        fileName: sourceMeta.fileName,
-        physicalPage: effectivePage,
-        message: `Source deck "${sourceMeta.fileName}" is a PDF; use \`pdf-extract-layout\` or PNG reference inspection instead.`,
-      };
-    }
+    const isPdfSource = sourceMeta.format === 'pdf' || /\.pdf$/i.test(String(sourceMeta.fileName || ''));
+    const verifySourceFile = (fp) => (isPdfSource ? hasValidPdfIntegrity(fp) : hasValidZipEocd(fp));
     if (!sourceMeta.sourceFileId) {
       return {
         ok: false,
         reason: 'NO_SOURCE_FILE_ID',
+        sourceFormat: isPdfSource ? 'pdf' : 'pptx',
         templateId: resolvedTemplateId,
         fileName: sourceMeta.fileName,
-        message: 'Template source deck has no sourceFileId in SQLite index; pass --pptx <local.pptx> directly.',
+        message: 'Template source deck has no sourceFileId in SQLite index; pass --pptx <local.pptx|local.pdf> directly.',
       };
     }
     const absRefsDir = path.resolve(refsSourceDir || 'YuanMouPPT/refs_source');
     mkdirSync(absRefsDir, { recursive: true });
-    const safeName = path.basename(String(sourceMeta.fileName || `${sourceMeta.sourceFileId}.pptx`)).replace(/[\\/:*?"<>|]+/g, '_');
+    const defaultExt = isPdfSource ? '.pdf' : '.pptx';
+    const safeName = path.basename(String(sourceMeta.fileName || `${sourceMeta.sourceFileId}${defaultExt}`)).replace(/[\\/:*?"<>|]+/g, '_');
     const cachedCandidate = path.join(absRefsDir, safeName);
     if (existsSync(cachedCandidate)) {
-      if (hasValidZipEocd(cachedCandidate)) {
+      if (verifySourceFile(cachedCandidate)) {
         effectivePptxPath = cachedCandidate;
       } else {
         try { unlinkSync(cachedCandidate); } catch { /* ignore */ }
@@ -125,9 +167,10 @@ export async function runExtractPptxLayout({
         return {
           ok: false,
           reason: 'NO_LOCAL_SOURCE_FETCHER',
+          sourceFormat: isPdfSource ? 'pdf' : 'pptx',
           templateId: resolvedTemplateId,
           fileName: sourceMeta.fileName,
-          message: 'No local source fetcher mounted; pass --pptx <local.pptx> directly.',
+          message: 'No local source fetcher mounted; pass --pptx <local.pptx|local.pdf> directly or use visual reference inspection.',
         };
       }
       const fetchKey = String(sourceMeta.sourceFileId);
@@ -137,11 +180,15 @@ export async function runExtractPptxLayout({
           fileName: sourceMeta.fileName,
           outDir: absRefsDir,
         });
-        if (!dl?.filePath || !hasValidZipEocd(dl.filePath)) {
+        if (!dl?.filePath || !verifySourceFile(dl.filePath)) {
           if (dl?.filePath && existsSync(dl.filePath)) {
             try { unlinkSync(dl.filePath); } catch { /* ignore */ }
           }
-          throw new Error(`Downloaded source "${sourceMeta.fileName}" failed ZIP EOCD integrity check`);
+          throw new Error(
+            isPdfSource
+              ? `Downloaded PDF source "${sourceMeta.fileName}" failed %PDF-/%%EOF integrity check`
+              : `Downloaded source "${sourceMeta.fileName}" failed ZIP EOCD integrity check`,
+          );
         }
         return dl.filePath;
       };
@@ -157,16 +204,7 @@ export async function runExtractPptxLayout({
   }
 
   if (!effectivePptxPath || !existsSync(effectivePptxPath)) {
-    throw new Error(`extract-pptx-layout requires an existing --pptx <file.pptx> (or --template-id <slideId>). Missing: ${effectivePptxPath || '(none)'}`);
-  }
-  if (path.extname(effectivePptxPath).toLowerCase() === '.pdf') {
-    return {
-      ok: false,
-      reason: 'SOURCE_IS_PDF',
-      sourceFormat: 'pdf',
-      filePath: effectivePptxPath,
-      message: 'Input is a PDF file; use `pdf-extract-layout` instead.',
-    };
+    throw new Error(`extract-pptx-layout requires an existing --pptx <file.pptx|file.pdf> (or --template-id <slideId>). Missing: ${effectivePptxPath || '(none)'}`);
   }
 
   // Load optional deck.json for target canvas & palette
@@ -188,6 +226,30 @@ export async function runExtractPptxLayout({
   const absOutLayout = outLayoutPath
     ? path.resolve(outLayoutPath)
     : path.resolve('YuanMouPPT', 'slides', effectivePageId, 'layout.json');
+
+  // ADR-060: Unified vector PDF 1:1 skeleton extraction (dynamically lazy-loaded to preserve G04 isolation)
+  if (path.extname(effectivePptxPath).toLowerCase() === '.pdf') {
+    if (!hasValidPdfIntegrity(effectivePptxPath)) {
+      throw new Error(`Invalid/truncated PDF source file: ${effectivePptxPath}`);
+    }
+    const { extractPdfPageToSkeletonLayout } = await import('../pdf/vector-extractor.mjs');
+    const pdfRes = await extractPdfPageToSkeletonLayout({
+      pdfPath: effectivePptxPath,
+      physicalPage: effectivePage,
+      outLayoutPath: absOutLayout,
+      deckContract,
+      deckBaseDir,
+      pageId: effectivePageId,
+      pageType,
+      selectedTemplateId: resolvedTemplateId,
+      recolorAccent: Boolean(recolorAccent && deckContract?.palette?.accent1),
+      liftRepeats: Boolean(liftRepeats),
+    });
+    return {
+      ...pdfRes,
+      ...(sourceMeta ? { sourceFileName: sourceMeta.fileName, deckHash: sourceMeta.deckHash } : {}),
+    };
+  }
   const slideDir = path.dirname(absOutLayout);
   const mediaDir = path.join(slideDir, 'extracted_media');
 
@@ -218,23 +280,49 @@ export async function runExtractPptxLayout({
     }
   }
 
-  writeFileSync(absOutLayout, JSON.stringify(extracted.layout, null, 2), 'utf8');
+  let finalLayout = extracted.layout;
+  let liftedInfo = null;
+  if (liftRepeats && Array.isArray(extracted.report?.detectedRepeatGroups) && extracted.report.detectedRepeatGroups.length > 0) {
+    const lifted = liftStaticGroupToRepeat(finalLayout, 0);
+    if (lifted.ok) {
+      finalLayout = lifted.layout;
+      liftedInfo = { repeatSlot: lifted.repeatSlot, removedCount: lifted.removedNodeIds.length };
+    }
+  }
+
+  writeFileSync(absOutLayout, JSON.stringify(finalLayout, null, 2), 'utf8');
   const reportPath = path.join(slideDir, 'extract_report.json');
   writeFileSync(reportPath, JSON.stringify({
     ...extracted.report,
+    ...(liftedInfo ? { liftedRepeat: liftedInfo } : {}),
     sourcePptxPath: effectivePptxPath,
     layoutPath: absOutLayout,
     ...(sourceMeta ? { sourceFileName: sourceMeta.fileName, deckHash: sourceMeta.deckHash } : {}),
   }, null, 2), 'utf8');
 
+  // ADR-062 (P1-2): Persist sibling read-only `reference_slots.json` (NEVER inside layout.json)
+  const referenceSlotsPath = path.join(slideDir, 'reference_slots.json');
+  writeFileSync(referenceSlotsPath, JSON.stringify({
+    schemaVersion: '2.3',
+    pageId: effectivePageId,
+    sourceFormat: 'pptx',
+    sourcePath: effectivePptxPath,
+    physicalPage: extracted.slideIndex,
+    refTotalChars: extracted.report?.containerDna?.refTotalChars ?? 0,
+    containerDna: extracted.report?.containerDna || null,
+    slots: extracted.referenceSlots || [],
+  }, null, 2), 'utf8');
+
   return {
     ok: true,
+    sourceFormat: 'pptx',
     pageId: effectivePageId,
     slideIndex: extracted.slideIndex,
     totalSlides: extracted.totalSlides,
     sourcePptxPath: effectivePptxPath,
     layoutPath: absOutLayout,
     reportPath,
+    referenceSlotsPath,
     mediaDir: extracted.extractedMedia.length > 0 ? mediaDir : null,
     extractionConfidence: extracted.extractionConfidence,
     nodeCount: extracted.report.nodeCount,
@@ -242,9 +330,12 @@ export async function runExtractPptxLayout({
     imageSlotCount: extracted.report.imageSlotCount,
     tableSlotCount: extracted.report.tableSlotCount,
     extractedMediaCount: extracted.report.extractedMediaCount,
+    containerDna: extracted.report.containerDna,
+    detectedRepeatGroupsCount: (extracted.report.detectedRepeatGroups || []).length,
+    ...(liftedInfo ? { liftedRepeat: liftedInfo } : {}),
     unsupportedGraphicFrames: extracted.report.unsupportedGraphicFrames,
     warnings: extracted.report.warnings,
-    nextStep: `Inspect ${reportPath} + YuanMouPPT/refs/${effectivePageId}.png, optionally group repeated columns into type:"repeat", then run lock-layout --compare.`,
+    nextStep: `Inspect ${reportPath} + YuanMouPPT/refs/${effectivePageId}.png, optionally pass --lift-repeats to scale parallel columns, then run lock-layout --compare.`,
   };
 }
 
@@ -257,6 +348,7 @@ export async function runExtractPptxBatchFromWorkerPlan({
   dbPath = null,
   deckPath = null,
   recolorAccent = false,
+  liftRepeats = false,
   refsSourceDir = null,
   concurrency = 4,
   forcePublicTrial = false,
@@ -321,6 +413,7 @@ export async function runExtractPptxBatchFromWorkerPlan({
           pageId: t.pageId,
           pageType: t.pageType,
           recolorAccent,
+          liftRepeats,
           refsSourceDir: effectiveRefsDir,
           forcePublicTrial,
           _inFlightFetches: inFlightFetches,
@@ -339,8 +432,10 @@ export async function runExtractPptxBatchFromWorkerPlan({
 
   await Promise.all(Array.from({ length: Math.min(maxConc, tasks.length) }, () => workerFn()));
   const extractedCount = results.filter((r) => r?.ok).length;
-  const pdfFallbackCount = results.filter((r) => r?.reason === 'SOURCE_IS_PDF').length;
-  const failedCount = results.filter((r) => !r?.ok && r?.reason !== 'SOURCE_IS_PDF').length;
+  const extractedPptxCount = results.filter((r) => r?.ok && r?.sourceFormat !== 'pdf').length;
+  const extractedPdfCount = results.filter((r) => r?.ok && r?.sourceFormat === 'pdf').length;
+  const rasterPdfFallbackCount = results.filter((r) => r?.reason === 'PDF_RASTER_OR_OUTLINED' || r?.reason === 'SOURCE_IS_PDF').length;
+  const failedCount = results.filter((r) => !r?.ok && r?.reason !== 'PDF_RASTER_OR_OUTLINED' && r?.reason !== 'SOURCE_IS_PDF').length;
 
   return {
     ok: true,
@@ -349,7 +444,10 @@ export async function runExtractPptxBatchFromWorkerPlan({
     totalUniqueLayouts: tasks.length + skippedPreseeded.length,
     skippedPreseededCount: skippedPreseeded.length,
     extractedCount,
-    pdfFallbackCount,
+    extractedPptxCount,
+    extractedPdfCount,
+    rasterPdfFallbackCount,
+    pdfFallbackCount: rasterPdfFallbackCount,
     failedCount,
     skippedPreseeded,
     results,

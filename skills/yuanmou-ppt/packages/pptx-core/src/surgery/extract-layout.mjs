@@ -563,6 +563,7 @@ function parseTxBodyToBlankTemplate(txBody, { phType, styleEl, txStyleDefaults, 
     origCharCount: fullTextRaw.replace(/\s+/g, '').length,
     origLineCount: nonEmptyParas.length,
     origTextPreview: fullTextRaw.slice(0, 80),
+    origText: fullTextRaw,
     primaryFontSize: templateRuns[0]?.fontSize || 14,
   };
 }
@@ -1019,6 +1020,7 @@ export async function extractPptxSlideToLayoutIr(pptxBytes, opts = {}) {
             origCharCount: parsedText.origCharCount,
             origLineCount: parsedText.origLineCount,
             origTextPreview: parsedText.origTextPreview,
+            origText: parsedText.origText,
           });
         } else {
           baseNode.role = 'decor';
@@ -1216,6 +1218,8 @@ export async function extractPptxSlideToLayoutIr(pptxBytes, opts = {}) {
       assignedTitle = true;
     }
   }
+  const referenceSlots = [];
+  let refTotalChars = 0;
   for (const item of sortedForNaming) {
     if (!item.assignedSlot) {
       slotNum++;
@@ -1228,6 +1232,9 @@ export async function extractPptxSlideToLayoutIr(pptxBytes, opts = {}) {
       origLineCount: item.origLineCount,
       spatialZone: zone,
     };
+    refTotalChars += Number(item.origCharCount || 0);
+    const firstPara = item.node.paragraphs?.[0] || {};
+    const firstRun = firstPara.runs?.[0] || {};
     reportEntries.push({
       slot: item.assignedSlot,
       nodeId: item.node.id,
@@ -1238,6 +1245,17 @@ export async function extractPptxSlideToLayoutIr(pptxBytes, opts = {}) {
       origCharCount: item.origCharCount,
       origLineCount: item.origLineCount,
       origTextPreview: item.origTextPreview,
+    });
+    referenceSlots.push({
+      slot: item.assignedSlot,
+      nodeId: item.node.id,
+      rect: item.rect,
+      spatialZone: zone,
+      fontSize: item.primaryFontSize,
+      fontWeight: firstRun.bold || firstRun.fontWeight >= 600 ? 700 : 400,
+      align: firstPara.align || 'left',
+      origCharCount: item.origCharCount,
+      origText: String(item.origText || item.origTextPreview || ''),
     });
   }
 
@@ -1261,6 +1279,30 @@ export async function extractPptxSlideToLayoutIr(pptxBytes, opts = {}) {
     nodes,
   };
 
+  // ADR-062: Compute objective containerDna and detect static parallel repeating sibling groups
+  let dnaRoundRectCount = 0;
+  let dnaStrokedContainerCount = 0;
+  let dnaShadowCount = 0;
+  let dnaVectorShapes = 0;
+  for (const n of nodes) {
+    if (n.type !== 'shape' || !n.rect) continue;
+    dnaVectorShapes++;
+    if (n.rect.w < 40 || n.rect.h < 40 || (n.rect.w >= 1200 && n.rect.h >= 650)) continue;
+    const pr = String(n.preset || n.shape || 'rect').toLowerCase();
+    if (pr === 'roundrect' || (pr === 'rect' && Number(n.radius || 0) > 0)) dnaRoundRectCount++;
+    if (n.stroke && n.stroke !== 'none' && n.stroke.color) dnaStrokedContainerCount++;
+    if (n.shadow && n.shadow !== 'none') dnaShadowCount++;
+  }
+  const containerDna = {
+    refTotalChars,
+    totalVectorShapes: dnaVectorShapes,
+    roundRectCount: dnaRoundRectCount,
+    strokedContainerCount: dnaStrokedContainerCount,
+    hasDropShadow: dnaShadowCount > 0,
+    hasBoxedCards: dnaRoundRectCount >= 3 && dnaStrokedContainerCount >= 2,
+  };
+  const detectedRepeatGroups = detectRepeatingGroups(layout);
+
   const extractionConfidence = unsupportedGraphicFrames.length > 0
     ? 'low'
     : (warnings.length > 0 ? 'medium' : 'high');
@@ -1274,6 +1316,7 @@ export async function extractPptxSlideToLayoutIr(pptxBytes, opts = {}) {
     extractionConfidence,
     layout,
     extractedMedia,
+    referenceSlots,
     report: {
       pageId,
       slideIndex: targetIdx,
@@ -1284,10 +1327,250 @@ export async function extractPptxSlideToLayoutIr(pptxBytes, opts = {}) {
       imageSlotCount: imgSlotCounter,
       tableSlotCount: tableSlotCounter,
       extractedMediaCount: extractedMedia.length,
+      containerDna,
+      detectedRepeatGroups,
       backdrops: extractedBackdrops,
       unsupportedGraphicFrames,
       warnings,
       slots: reportEntries,
     },
+  };
+}
+
+// ---------------------------------------------------------------------------
+// ADR-062 (P0-4): Isomorphic Repeating-Group Detector & Lossless `lift-repeat`
+// Enables safe ±1–2 parallel column/card scaling on 1:1 extracted static layouts
+// without LLM coordinate guessing or hand-drawing bordered boxes.
+// ---------------------------------------------------------------------------
+
+function rectContainsCenter(outer, inner, pad = 8) {
+  if (!outer || !inner) return false;
+  const cx = inner.x + inner.w / 2;
+  const cy = inner.y + inner.h / 2;
+  return cx >= outer.x - pad && cx <= outer.x + outer.w + pad
+    && cy >= outer.y - pad && cy <= outer.y + outer.h + pad
+    && inner.w <= outer.w + pad * 2
+    && inner.h <= outer.h + pad * 2;
+}
+
+/**
+ * Detect 2..6 horizontally or vertically collinear sibling modules of matching dimensions
+ * in a static 1:1 extracted `layout.json` (supports both framed containers and borderless columns).
+ */
+export function detectRepeatingGroups(layoutObj) {
+  const nodes = Array.isArray(layoutObj?.nodes) ? layoutObj.nodes : [];
+  if (nodes.length < 2) return [];
+
+  const groups = [];
+  const usedIds = new Set();
+
+  const findCollinearChains = (candidates, kind) => {
+    const sorted = [...candidates].sort((a, b) => (a.rect.y - b.rect.y) || (a.rect.x - b.rect.x));
+    for (const axis of ['row', 'column']) {
+      const visited = new Set();
+      for (let i = 0; i < sorted.length; i++) {
+        const seed = sorted[i];
+        if (visited.has(seed.id) || usedIds.has(seed.id)) continue;
+        const peers = sorted.filter((cand) => {
+          if (visited.has(cand.id) || usedIds.has(cand.id)) return false;
+          const wRatio = Math.abs(cand.rect.w - seed.rect.w) / Math.max(1, seed.rect.w);
+          const hRatio = Math.abs(cand.rect.h - seed.rect.h) / Math.max(1, seed.rect.h);
+          if (wRatio > 0.14 || hRatio > 0.16) return false;
+          if (axis === 'row') {
+            return Math.abs(cand.rect.y - seed.rect.y) <= 24;
+          }
+          return Math.abs(cand.rect.x - seed.rect.x) <= 24;
+        });
+        if (peers.length < 2 || peers.length > 6) continue;
+        peers.sort((a, b) => (axis === 'row' ? a.rect.x - b.rect.x : a.rect.y - b.rect.y));
+
+        // Ensure non-overlapping sibling spacing and consistent gaps
+        const gaps = [];
+        let validChain = true;
+        for (let k = 1; k < peers.length; k++) {
+          const prev = peers[k - 1].rect;
+          const cur = peers[k].rect;
+          const gap = axis === 'row' ? cur.x - (prev.x + prev.w) : cur.y - (prev.y + prev.h);
+          if (gap < -6 || gap > 180) { validChain = false; break; }
+          gaps.push(gap);
+        }
+        if (!validChain || gaps.length === 0) continue;
+        const avgGap = gaps.reduce((s, g) => s + g, 0) / gaps.length;
+        if (gaps.some((g) => Math.abs(g - avgGap) > Math.max(18, Math.abs(avgGap) * 0.4))) continue;
+
+        // Collect all nodes contained inside each peer box (for container shapes)
+        const itemSpecs = peers.map((peer) => {
+          const members = kind === 'container'
+            ? nodes.filter((n) =>
+                n.id !== peer.id
+                && !usedIds.has(n.id)
+                && n.rect
+                && n.isBackdrop !== true
+                && rectContainsCenter(peer.rect, n.rect, 6),
+              )
+            : [];
+          return {
+            containerNodeId: peer.id,
+            memberNodeIds: [peer.id, ...members.map((m) => m.id)],
+            rect: peer.rect,
+            variantFill: peer.fill,
+            variantStroke: peer.stroke,
+          };
+        });
+
+        // Verify members don't cross-collide across sibling items
+        const flatMemberSet = new Set();
+        let disjoint = true;
+        for (const it of itemSpecs) {
+          for (const mid of it.memberNodeIds) {
+            if (flatMemberSet.has(mid)) { disjoint = false; break; }
+            flatMemberSet.add(mid);
+          }
+          if (!disjoint) break;
+        }
+        if (!disjoint) continue;
+
+        // Require at least one slotted node inside the items (so pure tiny decorative dots don't false-trigger)
+        const hasAnySlot = itemSpecs.some((it) =>
+          it.memberNodeIds.some((mid) => {
+            const nd = nodes.find((x) => x.id === mid);
+            return Boolean(nd?.slot);
+          }),
+        );
+        if (!hasAnySlot) continue;
+
+        const minX = Math.min(...peers.map((p) => p.rect.x));
+        const minY = Math.min(...peers.map((p) => p.rect.y));
+        const maxX = Math.max(...peers.map((p) => p.rect.x + p.rect.w));
+        const maxY = Math.max(...peers.map((p) => p.rect.y + p.rect.h));
+
+        for (const mid of flatMemberSet) {
+          visited.add(mid);
+          usedIds.add(mid);
+        }
+        groups.push({
+          groupId: `rep_grp_${groups.length + 1}`,
+          kind,
+          layout: axis,
+          count: peers.length,
+          gapPx: Math.max(0, Math.round(avgGap)),
+          envelopeRect: { x: r2(minX), y: r2(minY), w: r2(maxX - minX), h: r2(maxY - minY) },
+          items: itemSpecs,
+        });
+      }
+    }
+  };
+
+  // Pass 1: Container shape cards/panels (w>=120, h>=60, not full-canvas)
+  const containerShapes = nodes.filter(
+    (n) => n.type === 'shape' && n.rect && n.isBackdrop !== true && n.rect.w >= 120 && n.rect.h >= 60 && n.rect.w <= 640 && n.rect.h <= 560,
+  );
+  findCollinearChains(containerShapes, 'container');
+
+  // Pass 2: Borderless text columns (w>=140, h>=36, slotted textbox)
+  const borderlessCols = nodes.filter(
+    (n) => n.type === 'textbox' && n.slot && !usedIds.has(n.id) && n.rect && n.rect.w >= 140 && n.rect.h >= 36 && n.rect.w <= 620,
+  );
+  findCollinearChains(borderlessCols, 'borderless_column');
+
+  return groups;
+}
+
+/**
+ * Losslessly lift one detected static repeating sibling group in `layoutObj` into a native
+ * `type: "repeat"` node inheriting 100% of extracted styling (zero invented borders/shadows).
+ * Enables safe `3 -> 4` or `4 -> 3` parallel scaling directly via `data.json` & `solveRepeatLayout()`.
+ */
+export function liftStaticGroupToRepeat(layoutObj, groupIndex = 0, { slotName = null } = {}) {
+  const detected = detectRepeatingGroups(layoutObj);
+  const grp = detected[groupIndex];
+  if (!grp) {
+    return { ok: false, reason: 'NO_REPEATING_GROUP_FOUND', detectedCount: detected.length, layout: layoutObj };
+  }
+  const origNodes = Array.isArray(layoutObj?.nodes) ? layoutObj.nodes : [];
+  const byId = new Map(origNodes.map((n) => [n.id, n]));
+  const removeSet = new Set();
+  for (const it of grp.items) {
+    for (const mid of it.memberNodeIds) removeSet.add(mid);
+  }
+
+  const firstItem = grp.items[0];
+  const baseRect = firstItem.rect;
+  const itemMembers = firstItem.memberNodeIds
+    .map((id) => byId.get(id))
+    .filter(Boolean);
+
+  // Build relative itemTemplate inheriting exact fill/stroke/radius/typography (zero added chrome)
+  let subTextIdx = 0;
+  let subImgIdx = 0;
+  const templateChildren = itemMembers.map((m, idx) => {
+    const clone = JSON.parse(JSON.stringify(m));
+    clone.id = `tpl_${idx + 1}`;
+    clone.rect = {
+      x: r2((m.rect?.x ?? 0) - baseRect.x),
+      y: r2((m.rect?.y ?? 0) - baseRect.y),
+      w: r2(m.rect?.w ?? baseRect.w),
+      h: r2(m.rect?.h ?? baseRect.h),
+    };
+    if (clone.type === 'textbox' || (clone.type === 'shape' && clone.slot)) {
+      subTextIdx++;
+      clone.slot = subTextIdx === 1 ? 'heading' : (subTextIdx === 2 ? 'body' : `text_${subTextIdx}`);
+    } else if (clone.type === 'image' && clone.slot) {
+      subImgIdx++;
+      clone.slot = subImgIdx === 1 ? 'image' : `image_${subImgIdx}`;
+    }
+    if (m.id === firstItem.containerNodeId && clone.type === 'shape') {
+      // Allow variantCycle to apply per-item extracted fill variation without forcing borders (only when every item fill is a string token/hex)
+      const distinctFills = new Set(grp.items.map((it) => JSON.stringify(it.variantFill ?? null)));
+      const allStringFills = grp.items.every((it) => typeof it.variantFill === 'string' && it.variantFill.length > 0);
+      if (distinctFills.size > 1 && allStringFills && typeof clone.fill === 'string') {
+        clone.fill = 'variant:fill';
+      }
+    }
+    return clone;
+  });
+
+  const variantCycle = grp.items.map((it) => ({
+    ...(it.variantFill !== undefined ? { fill: it.variantFill } : {}),
+    ...(it.variantStroke !== undefined ? { stroke: it.variantStroke } : {}),
+  }));
+  const hasVariantDiff = new Set(variantCycle.map((v) => JSON.stringify(v))).size > 1;
+
+  const repeatSlotName = slotName || `repeat_group_${groupIndex + 1}`;
+  const itemTemplate = templateChildren.length === 1
+    ? templateChildren[0]
+    : {
+        id: 'tpl_root',
+        type: 'group',
+        rect: { x: 0, y: 0, w: r2(baseRect.w), h: r2(baseRect.h) },
+        children: templateChildren,
+      };
+  const repeatNode = {
+    id: `lifted_${grp.groupId}`,
+    type: 'repeat',
+    slot: repeatSlotName,
+    layout: grp.layout,
+    baseCount: grp.count,
+    ...(grp.layout === 'row' ? { columns: grp.count } : {}),
+    gap: grp.gapPx,
+    rect: grp.envelopeRect,
+    itemTemplate,
+    ...(hasVariantDiff ? { variantCycle } : {}),
+  };
+
+  // Preserve exact z-order insertion position of the first removed member
+  const firstIdx = origNodes.findIndex((n) => removeSet.has(n.id));
+  const nextNodes = [];
+  for (let i = 0; i < origNodes.length; i++) {
+    if (i === firstIdx) nextNodes.push(repeatNode);
+    if (!removeSet.has(origNodes[i].id)) nextNodes.push(origNodes[i]);
+  }
+
+  return {
+    ok: true,
+    layout: { ...layoutObj, nodes: nextNodes },
+    liftedGroup: grp,
+    repeatSlot: repeatSlotName,
+    removedNodeIds: [...removeSet],
   };
 }

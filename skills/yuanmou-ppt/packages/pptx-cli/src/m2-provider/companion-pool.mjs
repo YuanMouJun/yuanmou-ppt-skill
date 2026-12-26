@@ -9,7 +9,7 @@
 
 import { existsSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
-import { probeIndexCapabilities } from './sqlite-v2.mjs';
+import { buildDeckHashPrefixSql, probeIndexCapabilities } from './sqlite-v2.mjs';
 import {
   detectHueFamilyFromVisualFields,
   detectTonePolarityRich,
@@ -17,6 +17,7 @@ import {
   extractChromeFamily,
   hasSevereDefect,
   isTabularCandidateRow,
+  SPECIALIZED_VECTOR_ARCHETYPES,
 } from './recsys.mjs';
 import { detectScenario, scoreDeckScenarioDominance, scoreScenarioAffinity } from '../shared/scenario-taxonomy.mjs';
 
@@ -88,25 +89,31 @@ export function resolveSelectionScopeMode({
 
 /**
  * Profile universal 3-bucket structural demand across target content pages
- * (tables, photoSplits, and exact uncovered diagram archetypes).
+ * (tables, photoSplits, and distinct structured diagram archetypes).
+ * ADR-061: Decoupled facets — pages with `imgs >= 1` still register their structured diagram archetype
+ * so `layered_architecture` / `funnel_flow` / `ecosystem_flow` / `process_pipeline` are NEVER swallowed!
  */
 export function profileContentNeeds(contentPages = [], normalizeFn = null) {
   let tablesCount = 0;
   let photoSplitsCount = 0;
   const neededDiagramArchetypes = new Set();
+  const diagramArchPageCounts = {};
   for (const p of contentPages) {
     if (isHeroOrAgendaType(p?.pageType)) continue;
     const norm = typeof normalizeFn === 'function' ? normalizeFn(p) : null;
     const imgs = resolvePageImagesCount(p);
-    if (isTableDemandPage(p, norm)) {
+    const isTbl = isTableDemandPage(p, norm);
+    const arch = String(norm?.archetype || p?.archetype || 'matrix_grid').trim().toLowerCase();
+    const diagFam = String(norm?.diagramFamily || p?.diagramFamily || '').trim().toLowerCase();
+    if (isTbl) {
       tablesCount++;
     } else if (imgs >= 1) {
       photoSplitsCount++;
-    } else {
-      const arch = String(norm?.archetype || p?.archetype || 'matrix_grid').trim().toLowerCase();
-      if (arch && arch !== 'editorial_freeform' && arch !== 'hero_statement') {
-        neededDiagramArchetypes.add(arch);
-      }
+    }
+    const isSpecializedDiag = SPECIALIZED_VECTOR_ARCHETYPES.has(arch) || ['funnel', 'cycle', 'hierarchy'].includes(diagFam);
+    if (!isTbl && arch && arch !== 'editorial_freeform' && arch !== 'hero_statement' && arch !== 'evidence_showcase' && (imgs === 0 || isSpecializedDiag)) {
+      neededDiagramArchetypes.add(arch);
+      diagramArchPageCounts[arch] = (diagramArchPageCounts[arch] || 0) + 1;
     }
   }
   const activeBuckets = [];
@@ -118,6 +125,7 @@ export function profileContentNeeds(contentPages = [], normalizeFn = null) {
     tablesCount,
     photoSplitsCount,
     neededDiagramArchetypes: [...neededDiagramArchetypes],
+    diagramArchPageCounts,
     activeBuckets,
   };
 }
@@ -213,9 +221,9 @@ export function buildCohesiveCompanionPool(dbPath, {
     const contentPageClause = caps.hasPageType ? "page_type IN ('正文页','content')" : '1=1';
     const hygieneSql = hygiene.length > 0 ? `AND ${hygiene.join(' AND ')}` : '';
 
-    // Query 1: Inspect anchor deck's OWN clean content slides (fixes Dark Cover + Light Body & prefix resolution)
+    // Query 1: Inspect anchor deck's OWN clean content slides (indexed prefix + unary `+page_type` = 0.1ms on 127K!)
     let resolvedAnchor = anchorDeckHash ? String(anchorDeckHash).trim() : null;
-    const anchorCoverage = { tables: 0, photoSplits: 0, archetypes: new Set() };
+    const anchorCoverage = { tables: 0, photoSplits: 0, archetypes: new Set(), distinctCleanBodyCount: 0, avgCleanStars: 0 };
     let anchorContentVisual = { polarity: null, hueFamily: null, chromeFamily: null };
     if (resolvedAnchor) {
       const aSel = [
@@ -233,13 +241,15 @@ export function buildCohesiveCompanionPool(dbPath, {
         caps.hasCapacityTier ? 'capacity_tier' : 'NULL AS capacity_tier',
         caps.hasPageStatus ? 'page_status' : 'NULL AS page_status',
       ].join(', ');
-      const aMatch = resolvedAnchor.length >= 64 ? `${dhCol} = ?` : `${dhCol} LIKE ?`;
-      const aParam = resolvedAnchor.length >= 64 ? resolvedAnchor : `${resolvedAnchor}%`;
-      const aRows = db.prepare(`SELECT ${aSel} FROM ${tbl} WHERE ${aMatch} AND ${contentPageClause} AND ${caps.tierCol} >= 2 ${hygieneSql} LIMIT 120`).all(aParam);
+      const aParams = [];
+      const aMatch = buildDeckHashPrefixSql(dhCol, resolvedAnchor, caps, aParams);
+      const indexedContentClause = caps.hasPageType ? "+page_type IN ('正文页','content')" : '1=1';
+      const aRows = db.prepare(`SELECT ${aSel} FROM ${tbl} WHERE ${aMatch} AND ${indexedContentClause} AND +${caps.tierCol} >= 2 ${hygieneSql} LIMIT 120`).all(...aParams);
       if (aRows.length > 0 && aRows[0].deck_hash) resolvedAnchor = String(aRows[0].deck_hash);
       const cleanAnchorRows = aRows.filter((r) => !hasSevereDefect(r));
       anchorContentVisual = inferContentVisualFromRows(cleanAnchorRows);
       const anchorTargetPol = explicitTone || anchorContentVisual.polarity || null;
+      let cleanStarSum = 0;
       for (const r of cleanAnchorRows) {
         const stars = Number(r.stars || 0);
         const imgs = Number(r.image_slots || 0);
@@ -247,12 +257,21 @@ export function buildCohesiveCompanionPool(dbPath, {
         const rPol = detectTonePolarityRich(r.tone_chrome, r.background);
         const polOk = !anchorTargetPol || !rPol || rPol === anchorTargetPol;
         if (!polOk) continue;
+        if (stars >= 3 && arch !== 'hero_statement') {
+          anchorCoverage.distinctCleanBodyCount++;
+          cleanStarSum += stars;
+        }
         const isTab = isTabularCandidateRow(r) && imgs === 0;
         if (isTab && stars >= 3) anchorCoverage.tables++;
         const structuredPhoto = imgs >= 1 && imgs <= 3 && !isTabularCandidateRow(r) && arch !== 'hero_statement' &&
           (Number(r.text_slots || 0) >= 3 || Number(r.has_logic_structure || 0) === 1 || arch === 'evidence_showcase');
         if (structuredPhoto && stars >= 3) anchorCoverage.photoSplits++;
-        if (imgs === 0 && arch && arch !== 'hero_statement' && stars >= 3) anchorCoverage.archetypes.add(arch);
+        if (arch && arch !== 'hero_statement' && arch !== 'editorial_freeform' && arch !== 'evidence_showcase' && stars >= 3) {
+          anchorCoverage.archetypes.add(arch);
+        }
+      }
+      if (anchorCoverage.distinctCleanBodyCount > 0) {
+        anchorCoverage.avgCleanStars = Number((cleanStarSum / anchorCoverage.distinctCleanBodyCount).toFixed(2));
       }
     }
 
@@ -275,16 +294,26 @@ export function buildCohesiveCompanionPool(dbPath, {
       : [];
     const inheritedHashes = new Set(inheritedCompanions.map((d) => d.deckHash));
 
-    // Determine remaining uncovered structural gaps (strictly calibrated against demand volume!)
-    const uncoveredTables = demand.tablesCount > 0 && anchorCoverage.tables < Math.min(demand.tablesCount, 2);
+    // Determine remaining uncovered structural gaps (strictly calibrated against demand volume & pool depth, ADR-061!)
+    const neededTablesSupply = Math.min(demand.tablesCount, Math.max(2, Math.ceil(demand.tablesCount * 0.6)));
+    const uncoveredTables = demand.tablesCount > 0 && anchorCoverage.tables < neededTablesSupply;
     const neededPhotoSupply = Math.min(demand.photoSplitsCount, Math.max(3, Math.ceil(demand.photoSplitsCount * 0.5)));
     const uncoveredPhotoSplits = demand.photoSplitsCount >= 1 && anchorCoverage.photoSplits < neededPhotoSupply;
     const uncoveredArchetypes = new Set(demand.neededDiagramArchetypes.filter((a) => !anchorCoverage.archetypes.has(a)));
+    const anchorMissingArchRatio = demand.neededDiagramArchetypes.length > 0
+      ? uncoveredArchetypes.size / demand.neededDiagramArchetypes.length
+      : 0;
+    // Never trap a >=6-page content deck in 1 thin/narrow anchor deck when it lacks body slide diversity or >25% needed archetypes
+    const depthShortfall = Boolean(
+      resolvedAnchor &&
+      demand.totalContent >= 6 &&
+      (anchorCoverage.distinctCleanBodyCount < demand.totalContent || anchorMissingArchRatio > 0.25),
+    );
     if (mode === 'inherit' && inheritedCompanions.length > 0) {
       // Check if inherited companions already cover all current gaps
       const covTables = inheritedCompanions.some((c) => (c.tableCnt || 0) >= 2);
       const covPhotos = inheritedCompanions.some((c) => (c.photoCnt || 0) >= 3);
-      if ((!uncoveredTables || covTables) && (!uncoveredPhotoSplits || covPhotos) && inheritedCompanions.length >= 2) {
+      if ((!uncoveredTables || covTables) && (!uncoveredPhotoSplits || covPhotos) && uncoveredArchetypes.size === 0 && inheritedCompanions.length >= 2) {
         const poolHashes = [...new Set([resolvedAnchor, ...inheritedCompanions.map((c) => c.deckHash)].filter(Boolean))];
         return {
           mode,
@@ -295,14 +324,14 @@ export function buildCohesiveCompanionPool(dbPath, {
           contentHueFamily: targetHueFamily,
           contentChromeFamily: targetChromeFamily,
           demand,
-          anchorCoverage: { tables: anchorCoverage.tables, photoSplits: anchorCoverage.photoSplits, archetypes: [...anchorCoverage.archetypes] },
+          anchorCoverage: { tables: anchorCoverage.tables, photoSplits: anchorCoverage.photoSplits, archetypes: [...anchorCoverage.archetypes], distinctCleanBodyCount: anchorCoverage.distinctCleanBodyCount },
         };
       }
     }
 
-    const activeGapCount = (uncoveredTables ? 1 : 0) + (uncoveredPhotoSplits ? 1 : 0) + (uncoveredArchetypes.size > 0 ? 1 : 0);
+    const activeGapCount = (uncoveredTables ? 1 : 0) + (uncoveredPhotoSplits ? 1 : 0) + (uncoveredArchetypes.size > 0 ? 1 : 0) + (depthShortfall ? 1 : 0);
     const maxNewCompanions = mode === 'inherit'
-      ? Math.max(0, Math.min(1, 3 - inheritedCompanions.length))
+      ? Math.max(0, Math.min(2, 3 - inheritedCompanions.length))
       : (!resolvedAnchor
         ? (demand.activeBuckets.length <= 1 ? 1 : Math.min(3, demand.activeBuckets.length + 1))
         : (activeGapCount <= 1 ? 1 : 2));
@@ -318,11 +347,11 @@ export function buildCohesiveCompanionPool(dbPath, {
         contentHueFamily: targetHueFamily,
         contentChromeFamily: targetChromeFamily,
         demand,
-        anchorCoverage: { tables: anchorCoverage.tables, photoSplits: anchorCoverage.photoSplits, archetypes: [...anchorCoverage.archetypes] },
+        anchorCoverage: { tables: anchorCoverage.tables, photoSplits: anchorCoverage.photoSplits, archetypes: [...anchorCoverage.archetypes], distinctCleanBodyCount: anchorCoverage.distinctCleanBodyCount },
       };
     }
 
-    // Query 2: Single GROUP BY deck aggregation over clean ★>=3 content slides (zero N+1, zero MAX(tone_chrome) bug!)
+    // Query 2: Single GROUP BY deck aggregation over clean ★>=3 content slides (aligned with ALL 7 recsys hue enums, ADR-061!)
     const lightExpr = caps.hasToneChrome
       ? "CASE WHEN tone_chrome LIKE 'light:%' THEN 1 ELSE 0 END"
       : (caps.hasBackground ? "CASE WHEN background LIKE '%白%' OR background LIKE '%浅%' OR background LIKE '%light%' THEN 1 ELSE 0 END" : '0');
@@ -333,7 +362,7 @@ export function buildCohesiveCompanionPool(dbPath, {
       ? `(${lightExpr}) = 1`
       : (targetPolarity === 'dark' ? `(${darkExpr}) = 1` : '1=1');
     const tableCoreSql = caps.hasRawLayout
-      ? `(archetype = 'comparison_table' ${caps.hasCapacityTier ? "OR capacity_tier = 'tabular'" : ''} OR (archetype = 'event_rundown' AND (COALESCE(raw_layout,'') LIKE '%表%' OR COALESCE(raw_layout,'') LIKE '%列%' OR COALESCE(raw_layout,'') LIKE '%矩阵%')))`
+      ? `(archetype = 'comparison_table' ${caps.hasCapacityTier ? "OR capacity_tier = 'tabular'" : ''} OR (archetype = 'event_rundown' AND (COALESCE(raw_layout,'') LIKE '%表%' OR COALESCE(raw_layout,'') LIKE '%列%' OR COALESCE(raw_layout,'') LIKE '%排期%')))`
       : (caps.hasCapacityTier ? "(archetype IN ('comparison_table','event_rundown') OR capacity_tier = 'tabular')" : "archetype IN ('comparison_table','event_rundown')");
     const tableExpr = caps.hasArchetype
       ? `CASE WHEN ${polGuardSql} AND ${caps.hasImageSlots ? 'COALESCE(image_slots,0) = 0 AND ' : ''}${tableCoreSql} THEN 1 ELSE 0 END`
@@ -341,8 +370,8 @@ export function buildCohesiveCompanionPool(dbPath, {
     const photoExpr = caps.hasImageSlots
       ? `CASE WHEN ${polGuardSql} AND COALESCE(image_slots,0) BETWEEN 1 AND 3 AND (${caps.hasArchetype ? "archetype NOT IN ('hero_statement','event_rundown','comparison_table') AND " : ''}(${caps.hasTextSlots ? 'COALESCE(text_slots,0) >= 3 OR ' : ''}${caps.hasLogicStructure ? 'COALESCE(has_logic_structure,0) = 1 OR ' : ''}${caps.hasArchetype ? "archetype = 'evidence_showcase'" : '1=1'})) THEN 1 ELSE 0 END`
       : '0';
-    const diagExpr = caps.hasImageSlots && caps.hasArchetype
-      ? `CASE WHEN ${polGuardSql} AND COALESCE(image_slots,0) = 0 AND archetype NOT IN ('editorial_freeform','hero_statement','evidence_showcase') THEN 1 ELSE 0 END`
+    const diagExpr = caps.hasArchetype
+      ? `CASE WHEN ${polGuardSql} AND archetype NOT IN ('editorial_freeform','hero_statement','evidence_showcase') THEN 1 ELSE 0 END`
       : '0';
     const borderedExpr = caps.hasToneChrome ? "SUM(CASE WHEN tone_chrome LIKE '%:bordered' THEN 1 ELSE 0 END) AS bordered_cnt" : '0 AS bordered_cnt';
     const visTextSql = [
@@ -350,13 +379,17 @@ export function buildCohesiveCompanionPool(dbPath, {
       caps.hasBackground ? "COALESCE(background,'')" : "''",
       caps.hasVisualTraits ? "COALESCE(visual_traits,'')" : "''",
     ].join(" || ' ' || ");
-    const warmRedCntExpr = `SUM(CASE WHEN (${visTextSql}) LIKE '%红%' OR (${visTextSql}) LIKE '%金%' OR (${visTextSql}) LIKE '%橙%' OR (${visTextSql}) LIKE '%粉%' OR (${visTextSql}) LIKE '%暖%' THEN 1 ELSE 0 END) AS warm_red_cnt`;
-    const coolBlueCntExpr = `SUM(CASE WHEN (${visTextSql}) LIKE '%蓝%' OR (${visTextSql}) LIKE '%青%' THEN 1 ELSE 0 END) AS cool_blue_cnt`;
-    const greenCntExpr = `SUM(CASE WHEN (${visTextSql}) LIKE '%绿%' OR (${visTextSql}) LIKE '%翠%' THEN 1 ELSE 0 END) AS green_cnt`;
+    // Strip `小红书` & `网红` so Xiaohongshu slides aren't misclassified as warm_red_gold, and stop counting bare `暖` (which hits 7,849 `暖灰/暖米` slides!)
+    const visCleanSql = `REPLACE(REPLACE(${visTextSql}, '小红书', ''), '网红', '')`;
+    const warmRedCntExpr = `SUM(CASE WHEN (${visCleanSql}) LIKE '%红%' OR (${visCleanSql}) LIKE '%金%' OR (${visCleanSql}) LIKE '%橙%' OR (${visCleanSql}) LIKE '%喜庆%' OR (${visCleanSql}) LIKE '%朱红%' THEN 1 ELSE 0 END) AS warm_red_cnt`;
+    const coolBlueCntExpr = `SUM(CASE WHEN (${visCleanSql}) LIKE '%蓝%' OR (${visCleanSql}) LIKE '%青色%' OR (${visCleanSql}) LIKE '%青蓝%' THEN 1 ELSE 0 END) AS cool_blue_cnt`;
+    const greenCntExpr = `SUM(CASE WHEN (${visCleanSql}) LIKE '%绿%' OR (${visCleanSql}) LIKE '%翠%' OR (${visCleanSql}) LIKE '%薄荷%' OR (${visCleanSql}) LIKE '%森系%' THEN 1 ELSE 0 END) AS green_cnt`;
+    const beigeCntExpr = `SUM(CASE WHEN (${visCleanSql}) LIKE '%米白%' OR (${visCleanSql}) LIKE '%米黄%' OR (${visCleanSql}) LIKE '%奶白%' OR (${visCleanSql}) LIKE '%奶油%' OR (${visCleanSql}) LIKE '%燕麦%' OR (${visCleanSql}) LIKE '%暖灰%' OR (${visCleanSql}) LIKE '%原木%' OR (${visCleanSql}) LIKE '%大地%' OR (${visCleanSql}) LIKE '%卡其%' OR (${visCleanSql}) LIKE '%咖%' OR (${visCleanSql}) LIKE '%beige%' OR (${visCleanSql}) LIKE '%cream%' THEN 1 ELSE 0 END) AS beige_cnt`;
+    const pinkPurpleCntExpr = `SUM(CASE WHEN (${visCleanSql}) LIKE '%粉%' OR (${visCleanSql}) LIKE '%紫%' OR (${visCleanSql}) LIKE '%薰衣草%' OR (${visCleanSql}) LIKE '%马卡龙%' THEN 1 ELSE 0 END) AS pink_purple_cnt`;
     const univExpr = caps.hasTransferability ? "SUM(CASE WHEN LOWER(COALESCE(transferability,'')) = 'universal' THEN 1 ELSE 0 END) AS univ_cnt" : '0 AS univ_cnt';
     const archListExpr = caps.hasArchetype
-      ? "GROUP_CONCAT(DISTINCT CASE WHEN COALESCE(image_slots,0) = 0 THEN archetype ELSE NULL END) AS zero_img_archs"
-      : "'' AS zero_img_archs";
+      ? "GROUP_CONCAT(DISTINCT CASE WHEN archetype NOT IN ('editorial_freeform','hero_statement','evidence_showcase') THEN archetype ELSE NULL END) AS structured_archs"
+      : "'' AS structured_archs";
     const severeDefectExclude = caps.hasVisualTraits
       ? "AND COALESCE(visual_traits,'') NOT LIKE '%乱码%' AND COALESCE(visual_traits,'') NOT LIKE '%文字重叠%'"
       : '';
@@ -379,7 +412,9 @@ export function buildCohesiveCompanionPool(dbPath, {
         ${archListExpr},
         ${warmRedCntExpr},
         ${coolBlueCntExpr},
-        ${greenCntExpr}
+        ${greenCntExpr},
+        ${beigeCntExpr},
+        ${pinkPurpleCntExpr}
       FROM ${tbl}
       WHERE ${contentPageClause} AND ${caps.tierCol} >= 3 ${hygieneSql} ${severeDefectExclude}
       GROUP BY ${dhCol}
@@ -416,18 +451,36 @@ export function buildCohesiveCompanionPool(dbPath, {
       const lightCnt = Number(d.light_cnt || 0);
       const darkCnt = Number(d.dark_cnt || 0);
       const deckPolarity = lightCnt === 0 && darkCnt === 0 ? null : (lightCnt >= darkCnt ? 'light' : 'dark');
-      // Strict dominant-hue purity (prevents cyan/blue+orange pop-comic decks from impersonating pure warm_red_gold!)
+      // ADR-061: Strict 7-family hue classification matching `recsys.mjs` exact enum names
       const warmRatio = c3 > 0 ? Number(d.warm_red_cnt || 0) / c3 : 0;
       const blueRatio = c3 > 0 ? Number(d.cool_blue_cnt || 0) / c3 : 0;
       const greenRatio = c3 > 0 ? Number(d.green_cnt || 0) / c3 : 0;
+      const beigeRatio = c3 > 0 ? Number(d.beige_cnt || 0) / c3 : 0;
+      const pinkRatio = c3 > 0 ? Number(d.pink_purple_cnt || 0) / c3 : 0;
       let deckHue = null;
-      if (warmRatio >= 0.45 && warmRatio >= (blueRatio + greenRatio) * 1.25) deckHue = 'warm_red_gold';
-      else if (blueRatio >= 0.45 && blueRatio >= (warmRatio + greenRatio) * 1.25) deckHue = 'cool_blue_cyan';
-      else if (greenRatio >= 0.45 && greenRatio >= (warmRatio + blueRatio) * 1.25) deckHue = 'natural_green_earth';
-      else if (deckPolarity === 'dark') deckHue = 'dark_neon_tech';
-      else if (warmRatio < 0.25 && blueRatio < 0.25 && greenRatio < 0.25) deckHue = 'neutral_mono';
+      let huePurity = 0.7;
+      if (beigeRatio >= 0.35 && beigeRatio >= warmRatio && beigeRatio >= blueRatio && beigeRatio >= greenRatio) {
+        deckHue = 'warm_neutral_beige';
+        huePurity = beigeRatio;
+      } else if (pinkRatio >= 0.35 && pinkRatio >= warmRatio && pinkRatio >= blueRatio && pinkRatio >= greenRatio) {
+        deckHue = 'pastel_pink_purple';
+        huePurity = pinkRatio;
+      } else if (warmRatio >= 0.45 && warmRatio >= (blueRatio + greenRatio) * 1.25) {
+        deckHue = 'warm_red_gold';
+        huePurity = warmRatio;
+      } else if (blueRatio >= 0.45 && blueRatio >= (warmRatio + greenRatio) * 1.25) {
+        deckHue = 'cool_blue_cyan';
+        huePurity = blueRatio;
+      } else if (greenRatio >= 0.45 && greenRatio >= (warmRatio + blueRatio) * 1.25) {
+        deckHue = 'fresh_green_teal';
+        huePurity = greenRatio;
+      } else if (deckPolarity === 'dark') {
+        deckHue = 'dark_neon_tech';
+      } else if (warmRatio < 0.25 && blueRatio < 0.25 && greenRatio < 0.25 && beigeRatio < 0.25 && pinkRatio < 0.25) {
+        deckHue = 'neutral_mono';
+      }
       const deckChrome = lightCnt > 0 && Number(d.bordered_cnt || 0) >= lightCnt * 0.45 ? 'bordered' : null;
-      const archSet = new Set(String(d.zero_img_archs || '').split(',').map((s) => s.trim().toLowerCase()).filter(Boolean));
+      const archSet = new Set(String(d.structured_archs || '').split(',').map((s) => s.trim().toLowerCase()).filter(Boolean));
       const fn = String(d.file_name || '');
       const topicsAll = String(d.topics_all || '');
       const topicsCsv = [...new Set(topicsAll.split('||').filter(Boolean))].join(',');
@@ -438,7 +491,6 @@ export function buildCohesiveCompanionPool(dbPath, {
       const subHits = SUB_DOMAIN_TOKENS.reduce((acc, tok) => acc + (domainHay.includes(tok) ? 1 : 0), 0);
       const isPptx = /\.pptx$/i.test(fn);
       const univRatio = c3 > 0 ? Number(d.univ_cnt || 0) / c3 : 0;
-      const huePurity = deckHue === 'warm_red_gold' ? warmRatio : (deckHue === 'cool_blue_cyan' ? blueRatio : (deckHue === 'natural_green_earth' ? greenRatio : 0.7));
       const displayFileName = fn || (topicsCsv ? topicsCsv.split(',')[0].trim() : '');
       enriched.push({
         deckHash: dh,
@@ -465,7 +517,12 @@ export function buildCohesiveCompanionPool(dbPath, {
       const candidates = [];
       if (gapNeeds.photoSplits) candidates.push({ key: 'photoSplits', weight: demand.photoSplitsCount });
       if (gapNeeds.tables) candidates.push({ key: 'tables', weight: demand.tablesCount * 1.4 });
-      if (gapNeeds.archetypes.size > 0) candidates.push({ key: 'diagrams', weight: gapNeeds.archetypes.size * 2 });
+      if (gapNeeds.archetypes.size > 0) {
+        let uncoveredDiagPages = 0;
+        for (const a of gapNeeds.archetypes) uncoveredDiagPages += Number(demand.diagramArchPageCounts?.[a] || 1);
+        candidates.push({ key: 'diagrams', weight: uncoveredDiagPages * 1.15 });
+      }
+      if (gapNeeds.depth) candidates.push({ key: 'depth', weight: 1.5 });
       candidates.sort((a, b) => b.weight - a.weight);
       return candidates[0]?.key || null;
     };
@@ -484,7 +541,6 @@ export function buildCohesiveCompanionPool(dbPath, {
       if (targetChromeFamily && d.chromeFamily && d.chromeFamily === targetChromeFamily) visual += 10;
 
       // 2. Specialist-first gap supply: score the active primaryGap cleanly (0..28) + small synergy (+0..7)
-      // Prevents a mediocre bare-white deck from double-dipping two buckets (+56) over two crisp visual specialists!
       let primarySupply = 0;
       let secondarySynergy = 0;
       const covered = [];
@@ -494,8 +550,13 @@ export function buildCohesiveCompanionPool(dbPath, {
       if (gapNeeds.archetypes.size > 0) {
         let archHits = 0;
         for (const a of gapNeeds.archetypes) if (d.archSet.has(a)) archHits++;
-        if (archHits > 0) diagScore = Math.min(28, archHits * 12 + Math.min(8, d.diagCnt * 0.8));
+        // Require multi-slide diagram depth (`diagCnt >= 3` or `archHits >= 2`) to earn a Companion Deck slot;
+        // 1-2 slide single-diagram decks stay reserved for the calibrated Rare-Diagram Escape Hatch.
+        if (archHits > 0 && (d.diagCnt >= 3 || archHits >= 2)) {
+          diagScore = Math.min(28, archHits * 12 + Math.min(8, d.diagCnt * 0.8));
+        }
       }
+      const depthScore = gapNeeds.depth && d.diagCnt >= 3 ? Math.min(26, d.diagCnt * 1.8 + d.archSet.size * 3) : 0;
       if (primaryGap === 'tables') {
         primarySupply = tblScore;
         secondarySynergy = Math.min(7, (phScore + diagScore) * 0.15);
@@ -505,11 +566,15 @@ export function buildCohesiveCompanionPool(dbPath, {
       } else if (primaryGap === 'diagrams') {
         primarySupply = diagScore;
         secondarySynergy = Math.min(7, (tblScore + phScore) * 0.15);
+      } else if (primaryGap === 'depth') {
+        primarySupply = depthScore;
+        secondarySynergy = Math.min(7, (tblScore + phScore + diagScore) * 0.15);
       }
       if (primarySupply === 0) return { score: -999, covered };
       if (tblScore > 0) covered.push('tables');
       if (phScore > 0) covered.push('photoSplits');
       if (diagScore > 0) covered.push('diagrams');
+      if (covered.length === 0 && depthScore > 0) covered.push('diagrams');
 
       const craft = Math.min(20, d.avgStars * 4.0 + Math.min(8, (d.c4Cnt * 1.5 / Math.max(1, d.c3Cnt)) * 8));
       // 3. Soft scenario + sub-domain affinity (never hard filter, so pitch/dark/niche decks thrive!)
@@ -530,6 +595,7 @@ export function buildCohesiveCompanionPool(dbPath, {
       tables: uncoveredTables && !pickedCompanions.some((c) => (c.tableCnt || 0) >= 2),
       photoSplits: uncoveredPhotoSplits && !pickedCompanions.some((c) => (c.photoCnt || 0) >= 3),
       archetypes: new Set(uncoveredArchetypes),
+      depth: depthShortfall && pickedCompanions.length === 0,
     };
     let lockPol = targetPolarity;
     let lockHue = targetHueFamily;
@@ -568,6 +634,7 @@ export function buildCohesiveCompanionPool(dbPath, {
       }
       if (primaryGap === 'tables' || best.tableCnt >= Math.max(3, Math.min(6, demand.tablesCount))) gapState.tables = false;
       if (primaryGap === 'photoSplits' || best.photoCnt >= Math.max(4, Math.min(10, demand.photoSplitsCount))) gapState.photoSplits = false;
+      if (primaryGap === 'depth') gapState.depth = false;
       for (const a of best.archSet) gapState.archetypes.delete(a);
     }
 
@@ -581,7 +648,7 @@ export function buildCohesiveCompanionPool(dbPath, {
       contentHueFamily: lockHue,
       contentChromeFamily: targetChromeFamily,
       demand,
-      anchorCoverage: { tables: anchorCoverage.tables, photoSplits: anchorCoverage.photoSplits, archetypes: [...anchorCoverage.archetypes] },
+      anchorCoverage: { tables: anchorCoverage.tables, photoSplits: anchorCoverage.photoSplits, archetypes: [...anchorCoverage.archetypes], distinctCleanBodyCount: anchorCoverage.distinctCleanBodyCount },
     };
   } finally {
     db.close();
@@ -589,11 +656,14 @@ export function buildCohesiveCompanionPool(dbPath, {
 }
 
 /**
- * Calibrated structural adequacy check for Pass-1 core-pool top candidate (ADR-045).
- * Honors `event_rundown <-> process_pipeline` and ADR-044 `isAnchorSideGraphic`.
+ * Calibrated structural adequacy check for Pass-1 core-pool top candidate (ADR-045 + ADR-061).
+ * Honors `event_rundown <-> process_pipeline/milestone_roadmap/swimlane_gantt`, 0-img tables,
+ * `round11` photo-split gameplay cards, and blocks scenic `editorial_freeform`/`kpi_scorecard`
+ * hijacks on specialized vector diagram pages (`funnel`/`cycle`/`hierarchy`).
  */
 export function isCandidateStructurallyAdequate(cand, {
   effectiveArchetype = null,
+  diagramFamily = null,
   usesTable = false,
   targetImages = undefined,
 } = {}) {
@@ -606,28 +676,49 @@ export function isCandidateStructurallyAdequate(cand, {
 
   const candArch = String(cand.archetype || '').trim().toLowerCase();
   const reqArch = String(effectiveArchetype || '').trim().toLowerCase();
+  const reqDiag = String(diagramFamily || '').trim().toLowerCase();
+  const candDiag = String(cand.diagramFamily || cand.diagram_family || '').trim().toLowerCase();
   const imgs = typeof cand.imageSlots === 'number' ? cand.imageSlots : 0;
 
-  if (usesTable && !isTabularCandidateRow({ ...cand, capacity_tier: cand.capacityTier, raw_layout: cand.rawLayout, raw_title: cand.businessTopic })) {
-    return false;
+  if (usesTable) {
+    if (!isTabularCandidateRow({ ...cand, capacity_tier: cand.capacityTier, raw_layout: cand.rawLayout, raw_title: cand.businessTopic })) {
+      return false;
+    }
+    // ADR-061: Resolve L339 vs L615 self-contradiction — clean 0-image tables are always structurally adequate for `usesTable` pages!
+    return struct >= 50;
   }
+
+  const isStrictDiagramRequest =
+    SPECIALIZED_VECTOR_ARCHETYPES.has(reqArch) ||
+    ['funnel', 'cycle', 'hierarchy'].includes(reqDiag);
+
   if (typeof targetImages === 'number' && targetImages >= 1) {
-    if (imgs === 0) return false;
+    if (imgs === 0) {
+      // Allow matching specialized vector diagrams (funnel/KFS/hierarchy/gantt) even when M1 tagged targetImages=1
+      if (!(isStrictDiagramRequest && (candArch === reqArch || (reqDiag && candDiag === reqDiag)))) {
+        return false;
+      }
+    }
     // Photo+text split pages (e.g. gameplay playbooks, case showcases, venue zones) map cleanly onto
-    // structured `evidence_showcase` / `editorial_freeform` splits inside a cohesive companion deck
-    // without falsely triggering the Rare-Diagram Escape Hatch into unrelated industries!
-    if (!usesTable && (candArch === 'evidence_showcase' || candArch === 'editorial_freeform') && Number(cand.score || 0) >= 60) {
+    // structured `evidence_showcase` / `editorial_freeform` splits (preserves round11:273 when diagramFamily is omitted!)
+    if (!isStrictDiagramRequest && (candArch === 'evidence_showcase' || candArch === 'editorial_freeform') && Number(cand.score || 0) >= 60) {
       return true;
     }
   }
   if (targetImages === 0 && imgs > 0) {
-    const isAnchorSideGraphic = Boolean(cand.fromAnchorDeck && imgs === 1 && (reqArch === 'event_rundown' || reqArch === 'hero_statement') && !usesTable);
+    const isAnchorSideGraphic = Boolean(cand.fromAnchorDeck && imgs === 1 && (reqArch === 'event_rundown' || reqArch === 'hero_statement'));
     if (!isAnchorSideGraphic) return false;
   }
 
+  // ADR-061: Block scenic `editorial_freeform` / `kpi_scorecard` slides from masquerading as specialized diagram layouts
+  if (isStrictDiagramRequest && (candArch === 'editorial_freeform' || candArch === 'kpi_scorecard') && (!reqDiag || candDiag !== reqDiag)) {
+    return false;
+  }
+
   const crossCompat =
-    (reqArch === 'event_rundown' && candArch === 'process_pipeline') ||
-    (reqArch === 'process_pipeline' && candArch === 'milestone_roadmap');
+    (reqArch === 'event_rundown' && ['process_pipeline', 'milestone_roadmap', 'swimlane_gantt'].includes(candArch)) ||
+    (reqArch === 'process_pipeline' && candArch === 'milestone_roadmap') ||
+    (reqArch === 'comparison_table' && candArch === 'matrix_grid');
   const minStruct = crossCompat ? 44 : 58;
   return struct >= minStruct;
 }
@@ -654,8 +745,8 @@ export function evaluateM1PassThroughInPool(m1Cand, {
 }
 
 /**
- * Execute Pass-1 scoped cohesive-pool recall + calibrated Pass-2 Rare-Diagram Escape Hatch
- * (and `--reselect-from` exhaustion release) for one content page.
+ * Execute Pass-1 scoped cohesive-pool recall + calibrated Pass-2 Rare-Diagram / Pool-Exhaustion Escape Hatch
+ * (preserving cross-page dedupe & `--keep` exclusions, ADR-045 + ADR-061).
  */
 export function runCohesivePoolSearchForPage({
   dbPath,
@@ -667,10 +758,14 @@ export function runCohesivePoolSearchForPage({
   capacityTier,
   targetImages,
   effectiveTonePolarity,
+  effectiveTargetHue = null,
   reselectFromUsed,
   limit,
   recallPool,
   excludeSlideIds,
+  usedTopSlideIds = null,
+  boardAppearanceCount = null,
+  batchIntentRows = null,
   escapePages,
   escapeCap,
 }) {
@@ -681,6 +776,7 @@ export function runCohesivePoolSearchForPage({
   }
   const adequacySpec = {
     effectiveArchetype,
+    diagramFamily: pageSearchOpts?.diagramFamily || null,
     usesTable: Boolean(page.topology?.usesTable === true || capacityTier === 'tabular' || effectiveArchetype === 'event_rundown'),
     targetImages,
   };
@@ -693,35 +789,93 @@ export function runCohesivePoolSearchForPage({
       fullPool = [...cleanTables, ...fullPool.filter((c) => !cleanSet.has(c.slideId))];
     }
   }
-  const coreAdequate = isCandidateStructurallyAdequate(fullPool[0], adequacySpec);
+
+  // ADR-061: Non-group Rank-#1 dedupe inside cohesive pool — demote already-used Rank-#1 slides below fresh adequate peers
+  if (usedTopSlideIds && usedTopSlideIds.size > 0 && fullPool.length > 1) {
+    const freshAdequate = fullPool.filter((c) => !usedTopSlideIds.has(c.slideId) && isCandidateStructurallyAdequate(c, adequacySpec));
+    if (freshAdequate.length > 0 && usedTopSlideIds.has(fullPool[0].slideId)) {
+      const freshSet = new Set(freshAdequate.map((c) => c.slideId));
+      fullPool = [...freshAdequate, ...fullPool.filter((c) => !freshSet.has(c.slideId))];
+    }
+  }
+
+  const freshAdequateCount = fullPool.filter((c) =>
+    isCandidateStructurallyAdequate(c, adequacySpec) &&
+    (!boardAppearanceCount || (boardAppearanceCount.get(c.slideId) || 0) < 2) &&
+    (!usedTopSlideIds || !usedTopSlideIds.has(c.slideId)),
+  ).length;
+  const coreAdequate = isCandidateStructurallyAdequate(fullPool[0], adequacySpec) && (!usedTopSlideIds || !usedTopSlideIds.has(fullPool[0]?.slideId));
+
+  // Check if batchIntentRows offers a high-craft (>=4-star) same-tone canonical page-intent match missing from the pool (e.g. Brief Recap / KFS / ROADMAP)
+  const intentRawTerms = expandQueryTerms(pageSearchOpts?.pageIntentQuery || '').rawTerms;
+  const hasHighCraftIntentRow = Array.isArray(batchIntentRows) && batchIntentRows.some((r) => Number(r.stars || 0) >= 4);
+  const hasCanonicalIntentMiss = Boolean(
+    hasHighCraftIntentRow &&
+    intentRawTerms.length > 0 &&
+    !fullPool.some((c) => {
+      const hay = `${c.rawTitle || ''} ${c.businessTopic || ''} ${c.diagramLabels || ''} ${c.rawLayout || ''}`.toLowerCase();
+      return intentRawTerms.some((t) => hay.includes(t.toLowerCase()));
+    }),
+  );
+
+  const poolExhaustedByRepeats = freshAdequateCount === 0 && fullPool.length > 0;
   const allowEscape =
     (reselectFromUsed && (!coreAdequate || fullPool.length < limit)) ||
-    (!coreAdequate && (fullPool.length === 0 || escapePages.length < escapeCap));
+    (!coreAdequate && (fullPool.length === 0 || poolExhaustedByRepeats || escapePages.length < escapeCap)) ||
+    (hasCanonicalIntentMiss && escapePages.length < Math.max(escapeCap, 4));
+
   if (allowEscape) {
+    const escExclude = [
+      ...new Set([
+        ...(excludeSlideIds || []),
+        ...(usedTopSlideIds ? [...usedTopSlideIds] : []),
+        ...fullPool.map((c) => c.slideId),
+      ]),
+    ];
     const escRes = searchFn(dbPath, {
       ...pageSearchOpts,
       deckScopeHashes: [],
+      preloadedPoolRows: null,
+      batchIntentRows: Array.isArray(batchIntentRows) ? batchIntentRows : null,
       relaxMmrDeckLock: false,
       strictTonePolarity: Boolean(effectiveTonePolarity),
-      excludeSlideIds: [...new Set([...excludeSlideIds, ...fullPool.map((c) => c.slideId)])],
-      softPenaltyMap: null,
+      excludeSlideIds: escExclude,
       limit: recallPool,
     });
-    const escCands = (escRes.candidates || []).filter((c) =>
-      (!effectiveTonePolarity || !c.tonePolarity || c.tonePolarity === effectiveTonePolarity) &&
-      isCandidateStructurallyAdequate(c, adequacySpec),
-    );
-    const bestEsc = escCands[0] || null;
-    if (bestEsc && (!fullPool[0] || (!coreAdequate && bestEsc.score >= (fullPool[0].score || 0) + 5) || reselectFromUsed)) {
-      bestEsc.fromEscapeHatch = true;
-      if (!coreAdequate) {
-        fullPool = [bestEsc, ...fullPool.filter((c) => c.slideId !== bestEsc.slideId)];
-        if (!reselectFromUsed) escapePages.push(page.pageId || `p${String(page.slideIndex).padStart(2, '0')}`);
-      } else {
-        for (const ec of escCands) {
-          if (fullPool.length >= recallPool) break;
-          ec.fromEscapeHatch = true;
-          fullPool.push(ec);
+    const escCands = (escRes.candidates || []).filter((c) => {
+      if (effectiveTonePolarity && c.tonePolarity && c.tonePolarity !== effectiveTonePolarity) return false;
+      if (effectiveTargetHue) {
+        const cHue = detectHueFamilyFromVisualFields(c.background, c.toneChrome, c.visualTraits, c.rawVisual);
+        if (isHueCompatible(cHue, effectiveTargetHue, effectiveTonePolarity) === 'clash' && Number(c.stars || 0) < 4) return false;
+      }
+      return isCandidateStructurallyAdequate(c, adequacySpec) || (hasCanonicalIntentMiss && Number(c.stars || 0) >= 4 && (c.recallChannels || []).includes('page_intent'));
+    });
+    const topEsc = escCands.slice(0, !coreAdequate || poolExhaustedByRepeats ? 2 : 1);
+    if (topEsc.length > 0) {
+      const bestEsc = topEsc[0];
+      const shouldPromote = !fullPool[0] || !coreAdequate || poolExhaustedByRepeats || reselectFromUsed || (hasCanonicalIntentMiss && Number(bestEsc.stars || 0) >= 4 && (bestEsc.recallChannels || []).includes('page_intent'));
+      if (shouldPromote && (!coreAdequate || poolExhaustedByRepeats || reselectFromUsed || bestEsc.score >= (fullPool[0]?.score || 0) - 4)) {
+        for (const ec of topEsc) ec.fromEscapeHatch = true;
+        const escIds = new Set(topEsc.map((ec) => ec.slideId));
+        if (!coreAdequate || poolExhaustedByRepeats) {
+          fullPool = [...topEsc, ...fullPool.filter((c) => !escIds.has(c.slideId))];
+          if (!reselectFromUsed) {
+            const pid = page.pageId || `p${String(page.slideIndex).padStart(2, '0')}`;
+            if (!escapePages.includes(pid)) escapePages.push(pid);
+          }
+        } else {
+          // Canonical intent match joins Slot #2 (or #1 if decisively stronger) while preserving pool cohesion
+          if (bestEsc.score >= (fullPool[0]?.score || 0) + 5) {
+            fullPool = [bestEsc, ...fullPool.filter((c) => c.slideId !== bestEsc.slideId)];
+          } else {
+            const rest = fullPool.filter((c) => c.slideId !== bestEsc.slideId);
+            rest.splice(Math.min(1, rest.length), 0, bestEsc);
+            fullPool = rest;
+          }
+          if (!reselectFromUsed) {
+            const pid = page.pageId || `p${String(page.slideIndex).padStart(2, '0')}`;
+            if (!escapePages.includes(pid)) escapePages.push(pid);
+          }
         }
       }
     }

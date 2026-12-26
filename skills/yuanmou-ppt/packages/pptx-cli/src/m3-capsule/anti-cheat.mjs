@@ -32,17 +32,168 @@ function normNumBucket(v) {
   return String(Math.round(n));
 }
 
+function hasVisiblePaint(val) {
+  if (!val || val === 'none' || val === false) return false;
+  if (typeof val === 'string') {
+    const s = val.trim().toLowerCase();
+    return Boolean(s && s !== 'none' && s !== 'transparent');
+  }
+  if (typeof val === 'object') {
+    if (val.width === 0) return false;
+    if (val.alpha === 0) return false;
+    return true;
+  }
+  return false;
+}
+
 function isDecorNode(n, type) {
   if (!n || typeof n !== 'object') return false;
-  if (n.decor === true || n.role === 'decor' || type === 'line') return true;
+  if (type === 'line') return true;
+  if (n.isBackdrop === true) return true;
+  const w = Number(n.w ?? n.width ?? n.rect?.w ?? n.box?.w ?? NaN);
+  const h = Number(n.h ?? n.height ?? n.rect?.h ?? n.box?.h ?? NaN);
   if (type === 'shape') {
-    const w = Number(n.w ?? n.width ?? n.rect?.w ?? n.box?.w ?? NaN);
-    const h = Number(n.h ?? n.height ?? n.rect?.h ?? n.box?.h ?? NaN);
     if ((Number.isFinite(w) && w > 0 && w <= 12) || (Number.isFinite(h) && h > 0 && h <= 12)) {
       return true;
     }
+    if (Number.isFinite(w) && Number.isFinite(h) && w <= 28 && h <= 28) {
+      return true;
+    }
+    if (Number.isFinite(w) && Number.isFinite(h) && w >= 1200 && h >= 650) {
+      return true;
+    }
+    // ADR-062 (P0-4): Close the `role:"decor"` stealth hole — substantial card/panel containers
+    // (>=40x40px with visible fill/stroke/shadow) MUST NOT hide from structural container audits.
+    const isSubstantialBox = Number.isFinite(w) && Number.isFinite(h) && w >= 40 && h >= 40
+      && (hasVisiblePaint(n.fill ?? n.background) || hasVisiblePaint(n.stroke ?? n.border) || hasVisiblePaint(n.shadow));
+    if (isSubstantialBox) return false;
   }
+  if (n.decor === true || n.role === 'decor') return true;
   return false;
+}
+
+/**
+ * ADR-062 (P0-4): Compute per-slide container chrome metrics honestly (regardless of `role:"decor"` tags),
+ * detecting roundRect boxes, explicit card strokes, drop shadows, and native charts wrapped inside chrome boxes.
+ */
+export function computeContainerChromeStats(layoutObj) {
+  let totalContainerBoxes = 0;
+  let roundRectBoxCount = 0;
+  let strokedBoxCount = 0;
+  let shadowBoxCount = 0;
+  const chromeBoxes = [];
+  const chartRects = [];
+
+  const walk = (nodes, { inRepeat = false, multiplier = 1 } = {}) => {
+    for (const n of nodes || []) {
+      if (!n || typeof n !== 'object') continue;
+      const type = String(n.type || n.kind || '').trim().toLowerCase();
+      const r = n.rect || n.box || { x: n.x, y: n.y, w: n.w ?? n.width, h: n.h ?? n.height };
+      const x = Number(r?.x ?? 0);
+      const y = Number(r?.y ?? 0);
+      const w = Number(r?.w ?? 0);
+      const h = Number(r?.h ?? 0);
+      if (type === 'chart' && w > 0 && h > 0) {
+        chartRects.push({ x, y, w, h, id: n.id || n.slot || 'chart' });
+      }
+      const hasStroke = hasVisiblePaint(n.stroke ?? n.border);
+      const hasShadow = hasVisiblePaint(n.shadow);
+      const hasFill = hasVisiblePaint(n.fill ?? n.background);
+      // ADR-062: Account for repeat.itemTemplate card shapes that inherit cell dimensions (omit explicit rect)
+      const isExplicitContainer = type === 'shape' && !isDecorNode(n, type) && w >= 40 && h >= 40 && !(w >= 1200 && h >= 650);
+      const isRepeatAutoCard = inRepeat && type === 'shape' && w === 0 && h === 0 && (hasStroke || hasShadow || hasFill);
+      if (isExplicitContainer || isRepeatAutoCard) {
+        const preset = String(n.preset || n.shape || 'rect').trim().toLowerCase();
+        const radius = Number(n.radius ?? n.borderRadius ?? 0);
+        const isRoundRect = preset === 'roundrect' || (preset === 'rect' && radius > 0);
+        totalContainerBoxes += multiplier;
+        if (isRoundRect) roundRectBoxCount += multiplier;
+        if (hasStroke) strokedBoxCount += multiplier;
+        if (hasShadow) shadowBoxCount += multiplier;
+        if ((hasStroke || hasShadow) && w > 0 && h > 0) {
+          chromeBoxes.push({ x, y, w, h, isRoundRect, hasStroke, hasShadow });
+        }
+      }
+      if (type === 'repeat' && n.itemTemplate) {
+        const mult = Math.max(2, Number(n.columns || n.baseCount || 3));
+        walk(Array.isArray(n.itemTemplate) ? n.itemTemplate : [n.itemTemplate], { inRepeat: true, multiplier: mult });
+      }
+      if (Array.isArray(n.children)) walk(n.children, { inRepeat, multiplier });
+      if (Array.isArray(n.items)) walk(n.items, { inRepeat, multiplier });
+    }
+  };
+  walk(Array.isArray(layoutObj?.nodes) ? layoutObj.nodes : []);
+
+  let boxedChartCount = 0;
+  for (const ch of chartRects) {
+    const cx = ch.x + ch.w / 2;
+    const cy = ch.y + ch.h / 2;
+    const wrapped = chromeBoxes.some((b) =>
+      b.x - 6 <= cx && cx <= b.x + b.w + 6
+      && b.y - 6 <= cy && cy <= b.y + b.h + 6
+      && b.w >= ch.w * 0.9 && b.h >= ch.h * 0.9
+      && (b.hasStroke || b.hasShadow),
+    );
+    if (wrapped) boxedChartCount++;
+  }
+
+  return {
+    totalContainerBoxes,
+    roundRectBoxCount,
+    strokedBoxCount,
+    shadowBoxCount,
+    chartCount: chartRects.length,
+    boxedChartCount,
+  };
+}
+
+/**
+ * ADR-062 (P0-4): Incremental container chrome audit against `extract_report.json` `containerDna`.
+ * Zero false positives on legitimately boxed templates; catches both static & `repeat` invented strokes/shadows
+ * even when the source page had 1 minor accent frame (`strokeDelta` comparison).
+ */
+export function auditUnwarrantedBoxChrome(layoutObj, extractReportObj = null) {
+  const stats = computeContainerChromeStats(layoutObj);
+  const dna = extractReportObj?.containerDna || null;
+  const reasons = [];
+  let severity = 'ok';
+
+  if (dna && dna.hasBoxedCards !== true) {
+    const baseStroked = Number(dna.strokedContainerCount || 0);
+    const strokeDelta = stats.strokedBoxCount - baseStroked;
+    const shadowInvented = dna.hasDropShadow === false ? stats.shadowBoxCount : 0;
+    if ((strokeDelta >= 4 && stats.roundRectBoxCount >= 3) || strokeDelta >= 5 || shadowInvented >= 4) {
+      severity = 'error';
+      reasons.push(
+        `Source template containerDna is non-boxed (baseStroked=${baseStroked}, shadow=${Boolean(dna.hasDropShadow)}), yet layout added +${Math.max(0, strokeDelta)} stroked boxes and ${shadowInvented} shadowed boxes (${stats.roundRectBoxCount} roundRects)`,
+      );
+    } else if (strokeDelta >= 2 || shadowInvented >= 2) {
+      severity = 'warn';
+      reasons.push(
+        `Source template is non-boxed (baseStroked=${baseStroked}, shadow=${Boolean(dna.hasDropShadow)}), yet layout added +${Math.max(0, strokeDelta)} stroked / ${shadowInvented} shadowed boxes`,
+      );
+    }
+  } else if (!dna && stats.strokedBoxCount >= 6 && stats.shadowBoxCount >= 6) {
+    severity = 'warn';
+    reasons.push(
+      `Layout uses heavy bordered+shadowed card chrome (${stats.strokedBoxCount} stroked, ${stats.shadowBoxCount} shadowed) without boxed template DNA; verify reference PNG actually uses framed cards`,
+    );
+  }
+  if (stats.boxedChartCount >= 2) {
+    if (severity === 'ok') severity = 'warn';
+    reasons.push(
+      `${stats.boxedChartCount}/${stats.chartCount} native charts are wrapped inside bordered/shadowed card containers; prefer clean frameless chart placement unless reference explicitly frames them`,
+    );
+  }
+
+  return {
+    ok: severity !== 'error',
+    severity,
+    ...(severity !== 'ok' ? { code: 'UNWARRANTED_BOX_CHROME' } : {}),
+    stats,
+    sourceContainerDna: dna,
+    reasons,
+  };
 }
 
 /**
@@ -209,11 +360,16 @@ export function auditCookieCutterLayouts({ rawCapsulesMeta, pagesMetaById, baseD
   const repeatedBoxSlides = dominantUnits.filter((u) => u.maxIdenticalShapeBoxCount >= 2).length;
   const dominantRepeatsBoxes = dominantUnits.length > 0 && (repeatedBoxSlides / dominantUnits.length) >= 0.6;
 
+  // ADR-062 (P0-4): Close the `totalHetero === 0` global paralysis hole — check plain dominant units
+  // directly so 1 unrelated chart/image slide cannot blind Gate A across a 10-50 slide cloned deck,
+  // while preserving 6-slide decks where the 6th slide carries a table (plainDominantCount=5 < 6).
+  const plainDominantCount = dominantUnits.filter((u) => u.heteroCount === 0).length;
+  const plainDominantShare = plainDominantCount / unitCount;
+
   const triggered = (
     unitCount >= 6
-    && dominantCount >= 6
-    && dominantShare >= 0.75
-    && totalHetero === 0
+    && plainDominantCount >= 6
+    && plainDominantShare >= 0.75
     && (distinctTemplates.size >= 4 || dominantRepeatsBoxes)
   );
 

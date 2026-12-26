@@ -19,6 +19,9 @@ import { pxToEmu, normalizeInsetsPx } from '../units.mjs';
 import { sha256Hex } from '../util/bytes.mjs';
 import {
   DEFAULT_THEME_COLORS,
+  rgbToHex6,
+  rgbToHsl,
+  hslToRgb,
   resolveColorToRGBA,
   resolveFillSpec,
   relativeLuminance,
@@ -1762,14 +1765,16 @@ function solveNode(node, parentRect, ctx, outNodes, zCounter, deferredAnchors, d
     const asset = hasExplicitSrc ? ctx.mediaAssets?.get(srcKey) : undefined;
     const natW = asset?.width ?? node.naturalWidth;
     const natH = asset?.height ?? node.naturalHeight;
+    const bindingRequestsPlaceholder = Boolean(binding && typeof binding === 'object' && binding.placeholder === true);
     // Stage 3B explicit binding src always overrides `placeholder: true` (also fixes ir-cache harvest poisoning, ADR-031).
-    const isPlaceholder = hasBindingSrc ? false : (Boolean(node.placeholder) || !hasExplicitSrc);
+    const isPlaceholder = bindingRequestsPlaceholder ? true : (hasBindingSrc ? false : (Boolean(node.placeholder) || !hasExplicitSrc));
     if (hasExplicitSrc && !isPlaceholder && !asset && (!Number.isFinite(natW) || !Number.isFinite(natH))) {
       throw new Error(`IMAGE_ASSET_NOT_FOUND: "${srcKey}" (node "${node.id}")`);
     }
     const grp = ctx.activeGroup;
     if (isPlaceholder) {
-      const desc = node.placeholderLabel || node.label || node.name || node.slot || node.id;
+      const desc = (binding && typeof binding === 'object' && binding.placeholderLabel)
+        || node.placeholderLabel || node.label || node.name || node.slot || node.id;
       const wInt = Math.max(1, Math.round(box.wPx));
       const hInt = Math.max(1, Math.round(box.hPx));
       outNodes.push(Object.freeze({
@@ -2118,6 +2123,107 @@ function solveNode(node, parentRect, ctx, outNodes, zCounter, deferredAnchors, d
         ),
       };
     });
+    const chartType = ch.chartType || 'bar';
+    const isPieLike = chartType === 'pie' || chartType === 'doughnut';
+    const categories = (ch.categories || []).map(String);
+    const isCompactBox = box.hPx < 220 || box.wPx < 260;
+    const isCompactPie = isPieLike && isCompactBox;
+
+    // Normalize legendPos ('r' | 'b' | 't' | 'l' | 'none')
+    const rawLegendPos = ch.legendPos != null ? String(ch.legendPos).trim().toLowerCase() : '';
+    const legendPosMap = { r: 'r', right: 'r', b: 'b', bottom: 'b', t: 't', top: 't', l: 'l', left: 'l', none: 'none' };
+    const explicitLegendPos = legendPosMap[rawLegendPos] || null;
+
+    let showLegend;
+    if (ch.showLegend !== undefined) {
+      showLegend = Boolean(ch.showLegend) && explicitLegendPos !== 'none';
+    } else if (explicitLegendPos === 'none') {
+      showLegend = false;
+    } else if (isCompactPie && categories.length <= 4) {
+      // Compact pie/doughnut: avoid legend starving plotArea; label slices directly
+      showLegend = false;
+    } else if (!isPieLike && chartType !== 'radar' && series.length <= 1) {
+      // Single-series bar/horizontalBar/line/area: omit redundant legend
+      showLegend = false;
+    } else {
+      showLegend = true;
+    }
+
+    const legendPos = explicitLegendPos && explicitLegendPos !== 'none'
+      ? explicitLegendPos
+      : (isPieLike && (isCompactPie || box.wPx >= box.hPx * 1.1) ? 'r' : 'b');
+
+    let showDataLabels = Boolean(ch.showDataLabels);
+    let showPercent = false;
+    let showCatName = ch.showCatName !== undefined ? Boolean(ch.showCatName) : false;
+    let showVal = false;
+    if (isPieLike) {
+      const explicitlyAllOff = ch.showDataLabels === false && ch.showPercent !== true && ch.showCatName !== true && ch.showVal !== true;
+      if (explicitlyAllOff) {
+        showPercent = false;
+        showVal = false;
+        showCatName = false;
+        showDataLabels = false;
+      } else {
+        showPercent = ch.showPercent !== undefined ? Boolean(ch.showPercent) : true;
+        showVal = ch.showVal !== undefined
+          ? Boolean(ch.showVal)
+          : (ch.showPercent === false && Boolean(ch.showDataLabels));
+        showCatName = ch.showCatName !== undefined
+          ? Boolean(ch.showCatName)
+          : (isCompactPie && !showLegend && categories.length <= 4);
+        showDataLabels = showPercent || showVal || showCatName;
+      }
+    } else {
+      showVal = showDataLabels;
+    }
+
+    const rawHole = Number(ch.holeSize);
+    const holeSize = Number.isFinite(rawHole) ? Math.max(10, Math.min(85, Math.round(rawHole))) : 55;
+
+    // Derive brand-harmonious slice colors for pie/doughnut so PowerPoint never renders solid single-color
+    // and LibreOffice never falls back to off-brand theme accent3/accent4 green/orange.
+    let sliceColors;
+    if (isPieLike) {
+      if (Array.isArray(ch.sliceColors) && ch.sliceColors.length > 0) {
+        sliceColors = ch.sliceColors.map((c) => resolveColorToRGBA(remapColorString(c, ctx.recolorMap), ctx.themeMap));
+      } else {
+        const c1 = series[0]?.color || resolveColorToRGBA(remapColorString('theme:accent1', ctx.recolorMap), ctx.themeMap);
+        const c2 = resolveColorToRGBA(remapColorString('theme:accent2', ctx.recolorMap), ctx.themeMap);
+        const h1 = rgbToHsl(c1.r, c1.g, c1.b);
+        const h2 = rgbToHsl(c2.r, c2.g, c2.b);
+        const shiftL = (hsl, deltaL, satScale = 1) => {
+          const rgb = hslToRgb(hsl.h, Math.max(0.06, Math.min(0.95, hsl.s * satScale)), Math.max(0.22, Math.min(0.84, hsl.l + deltaL)));
+          return { r: rgb.r, g: rgb.g, b: rgb.b, a: 1, hex6: rgbToHex6(rgb.r, rgb.g, rgb.b) };
+        };
+        const makeRgb = (r, g, b) => ({ r, g, b, a: 1, hex6: rgbToHex6(r, g, b) });
+        const c2CloseToC1 = Math.abs(c1.r - c2.r) + Math.abs(c1.g - c2.g) + Math.abs(c1.b - c2.b) < 48;
+        const step2 = c2CloseToC1 ? shiftL(h1, h1.l > 0.5 ? -0.22 : 0.22, 0.85) : c2;
+        const step3 = shiftL(h1, h1.l > 0.62 ? -0.18 : 0.20, 0.78);
+        const step4 = shiftL(h2, h2.l > 0.58 ? -0.18 : 0.34, 0.55);
+        const step5 = shiftL(h1, h1.l > 0.45 ? -0.22 : 0.30, 0.55);
+        const ramp = [
+          c1,
+          step2,
+          step3,
+          step4,
+          step5,
+          makeRgb(148, 163, 184),
+          makeRgb(203, 213, 225),
+          makeRgb(100, 116, 139),
+        ];
+        const count = Math.max(categories.length, series[0]?.values?.length || 0, 2);
+        sliceColors = Array.from({ length: count }, (_, i) => ramp[i % ramp.length]);
+      }
+    }
+
+    const labelFontSizePt = Number.isFinite(Number(ch.labelFontSize))
+      ? Math.max(6, Math.min(18, Number(ch.labelFontSize)))
+      : (isCompactBox ? 8 : 9);
+    const legendFontSizePt = Number.isFinite(Number(ch.legendFontSize))
+      ? Math.max(6, Math.min(16, Number(ch.legendFontSize)))
+      : (isCompactBox ? 8 : 9);
+
     const grp = ctx.activeGroup;
     outNodes.push(Object.freeze({
       id: node.id,
@@ -2128,12 +2234,20 @@ function solveNode(node, parentRect, ctx, outNodes, zCounter, deferredAnchors, d
       zIndex,
       box,
       kind: 'chart',
-      chartType: ch.chartType || 'bar',
-      categories: (ch.categories || []).map(String),
+      chartType,
+      categories,
       series,
+      ...(sliceColors ? { sliceColors } : {}),
       ...(ch.secondaryAxis !== undefined ? { secondaryAxis: Boolean(ch.secondaryAxis) } : {}),
-      showLegend: ch.showLegend !== false,
-      showDataLabels: Boolean(ch.showDataLabels),
+      showLegend,
+      legendPos,
+      showDataLabels,
+      showVal,
+      showPercent,
+      showCatName,
+      holeSize,
+      labelFontSizePt,
+      legendFontSizePt,
       ...(ch.valueFormat ? { valueFormat: String(ch.valueFormat) } : {}),
       showGridlines: ch.showGridlines !== false,
     }));

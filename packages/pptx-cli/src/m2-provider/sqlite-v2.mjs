@@ -390,6 +390,7 @@ export function probeIndexCapabilities(db) {
     hasRawVisual: cols.has('raw_visual'),
     hasFileName: cols.has('file_name'),
     hasRawTitle: cols.has('raw_title'),
+    hasDiagramLabels: cols.has('diagram_labels'),
     hasToneChrome: cols.has('tone_chrome'),
     hasSlotV2: cols.has('slot_v2'),
     hasTransferability: cols.has('transferability'),
@@ -478,6 +479,215 @@ function buildSoftFtsBonusMap(db, caps, expandedTerms) {
  *   - Reranking: MMR diversity with hard intra-slide cross-deck mutual exclusion.
  */
 /**
+ * ADR-061: Indexed B-Tree deck hash / cluster ID prefix predicate.
+ * Replaces case-insensitive `LIKE 'prefix%'` (which defeats SQLite indexes and forces 2.4s-9.8s full scans on 127K DBs)
+ * with exact `=` (for 64-char SHA-256 or exact 15-char `dk_<12hex>` cluster IDs) or case-sensitive range `>= p AND < p+1` (0.1ms).
+ */
+export function buildDeckHashPrefixSql(col, rawToken, caps, params) {
+  let token = String(rawToken || '').trim();
+  if (!token) return '1=0';
+  if (/^[0-9A-Fa-f]{6,64}$/.test(token)) token = token.toLowerCase();
+  const isExact = token.length >= 64 || Boolean(caps?.isAnonymousCluster && /^dk_[a-f0-9]{12}$/i.test(token));
+  if (isExact) {
+    params.push(token);
+    return `${col} = ?`;
+  }
+  const lastCode = token.charCodeAt(token.length - 1);
+  const nextPrefix = token.slice(0, -1) + String.fromCharCode(lastCode + 1);
+  params.push(token, nextPrefix);
+  return `(${col} >= ? AND ${col} < ?)`;
+}
+
+/**
+ * ADR-061: Open a single reusable read-only DB context for `batch-search` so 25-slide runs
+ * never open/close an 866MB SQLite file or re-probe PRAGMA/taxonomy/item_quality 25 times.
+ */
+export function openSharedSearchContext(dbPath, { qualityDbPath = undefined } = {}) {
+  const db = new DatabaseSync(dbPath, { open: true, readOnly: true });
+  const caps = probeIndexCapabilities(db);
+  const tax = caps.tableName ? loadDynamicTaxonomy(db) : { domains: [], aliases: {} };
+  const qualityMap = loadObjectiveItemQualityMap(qualityDbPath);
+  return {
+    dbPath,
+    db,
+    caps,
+    tax,
+    qualityMap,
+    close() {
+      try { db.close(); } catch { /* ignore */ }
+    },
+  };
+}
+
+/**
+ * ADR-061: Preload all clean content rows for a 1-3 deck cohesive pool in ONE indexed 0.2ms query
+ * (uses `buildDeckHashPrefixSql` + unary `+s.page_type` to prevent low-selectivity `pages_page_type_idx` hijack).
+ */
+export function preloadCohesivePoolRows(sharedCtx, poolHashes = [], { anchorDeckHash = null, minStars = 3 } = {}) {
+  if (!sharedCtx?.db || !sharedCtx?.caps?.tableName || !sharedCtx?.caps?.deckHashCol || !Array.isArray(poolHashes) || poolHashes.length === 0) {
+    return [];
+  }
+  const { db, caps } = sharedCtx;
+  const tbl = caps.tableName;
+  const selectCols = buildSlideSelectColumns(caps, { alias: 's', includeRowid: true });
+  const params = [];
+  const orScope = poolHashes.map((h) => buildDeckHashPrefixSql(`s.${caps.deckHashCol}`, h, caps, params));
+  const where = [`(${orScope.join(' OR ')})`];
+  if (caps.hasPreviewStatus) {
+    where.push("(s.preview_status IS NULL OR (s.preview_status NOT LIKE '%待补%' AND s.preview_status NOT LIKE '%缺失%' AND s.preview_status NOT LIKE '%受阻%'))");
+  }
+  if (caps.hasPageStatus) {
+    where.push("(s.page_status IS NULL OR s.page_status NOT LIKE '受阻%')");
+  }
+  if (caps.hasPageType) {
+    where.push("+s.page_type IN ('正文页','content')");
+  }
+  const floor = anchorDeckHash ? Math.min(2, Number(minStars) || 3) : Math.min(3, Number(minStars) || 3);
+  where.push(`+s.${caps.tierCol} >= ?`);
+  params.push(floor);
+  return db.prepare(`SELECT ${selectCols.join(', ')} FROM ${tbl} s WHERE ${where.join(' AND ')} ORDER BY s.${caps.tierCol} DESC LIMIT 600`).all(...params);
+}
+
+const INTENT_STOPWORDS = new Set([
+  '策略', '方案', '规划', '内容', '分析', '介绍', '总结', '优化', '提升', '核心', '体系', '打法',
+  '方向', '场景', '趋势', '价值', '方法', '模式', '机制', '路径', '要点', '综述', '总览', '概述',
+  '封面', '目录', '章节', '章节页', '致谢', '收官', '投标', '应标', '提案', '项目', '品牌', '产品',
+  '用户', '人群', '市场', '行业', '平台', '小红书', '抖音', '微博', '微信', '种草', '营销', '传播',
+]);
+
+/**
+ * Extract domain-agnostic high-signal page-intent terms from `page.keywords` + `page.title`
+ * (e.g. `Brief Recap`, `KFS`, `ROADMAP`, `SOP`, `用户画像`, `排期`, `报价`, `团队`, `金字塔`, `关键词`).
+ */
+export function extractPageIntentTerms(page = {}) {
+  const kwArr = Array.isArray(page.keywords)
+    ? page.keywords.map((k) => String(k || '').trim()).filter(Boolean)
+    : (typeof page.keywords === 'string' ? [page.keywords.trim()] : []);
+  const titleStr = String(page.title || '').trim();
+  const titleHead = titleStr.split(/[：:|｜\-—–]/)[0]?.trim() || '';
+  const phrases = [];
+  const seen = new Set();
+  const pushTerm = (raw) => {
+    const t = String(raw || '').replace(/["'()（）「」『』《》【】*:：^~{}[\]\\/+|｜·•—–-]+/g, ' ').trim();
+    if (!t || t.length < 2 || t.length > 24) return;
+    const low = t.toLowerCase();
+    if (seen.has(low) || INTENT_STOPWORDS.has(t)) return;
+    seen.add(low);
+    phrases.push(t);
+  };
+  // Preserve multi-word English structural phrases like "Brief Recap" intact before tokenization
+  for (const src of [...kwArr, titleHead]) {
+    const engMulti = src.match(/[A-Za-z][A-Za-z0-9]*(?:\s+[A-Za-z][A-Za-z0-9]*){1,2}/g) || [];
+    for (const em of engMulti) pushTerm(em);
+  }
+  for (const k of kwArr) {
+    if (k.length <= 12) pushTerm(k);
+    for (const tok of expandQueryTerms(k).rawTerms) pushTerm(tok);
+  }
+  if (titleHead) {
+    for (const tok of expandQueryTerms(titleHead).rawTerms.slice(0, 4)) pushTerm(tok);
+  }
+  // Extract distinctive English acronyms/terms (KFS, KOL, KOC, SOP, ROADMAP, KPI, GTM, ROI, SWOT, Brief) from full title
+  for (const m of titleStr.matchAll(/\b[A-Za-z][A-Za-z0-9]{2,14}\b/g)) {
+    pushTerm(m[0]);
+  }
+  return phrases.slice(0, 8);
+}
+
+/**
+ * ADR-061: Single-pass batch page-intent pre-scan across all selectable content pages.
+ * Runs AT MOST ONCE per `batch-search` (never 18× per-page table scans!) so canonical PPT page types
+ * like `Brief Recap`, `KFS`, `ROADMAP`, `用户画像`, `排期`, `团队介绍` are recalled even on legacy 127K DBs
+ * whose `pages_fts` predates `raw_title` indexing (~300ms once vs 11-30s per-page).
+ */
+export function buildBatchPageIntentRowMap(sharedCtx, pages = [], { minStars = 3, preferredTonePolarity = null } = {}) {
+  const byPageId = new Map();
+  if (!sharedCtx?.db || !sharedCtx?.caps?.tableName || !Array.isArray(pages) || pages.length === 0) return byPageId;
+  const { db, caps } = sharedCtx;
+  if (!caps.hasRawTitle && !caps.hasRawLayout && !caps.hasBusinessTopic) return byPageId;
+
+  const pageTermList = [];
+  const allUniqueTerms = [];
+  const seenGlobal = new Set();
+  for (const p of pages) {
+    const pt = String(p?.pageType || 'content').trim().toLowerCase();
+    if (['cover', 'section', 'ending', 'agenda', 'toc'].includes(pt)) continue;
+    const pid = String(p.pageId || `p${String(p.slideIndex).padStart(2, '0')}`);
+    const terms = extractPageIntentTerms(p);
+    if (terms.length === 0) continue;
+    pageTermList.push({ pid, terms });
+    for (const t of terms.slice(0, 3)) {
+      const low = t.toLowerCase();
+      if (!seenGlobal.has(low) && allUniqueTerms.length < 28) {
+        seenGlobal.add(low);
+        allUniqueTerms.push(t);
+      }
+    }
+  }
+  if (allUniqueTerms.length === 0) return byPageId;
+
+  const tbl = caps.tableName;
+  const selectCols = buildSlideSelectColumns(caps, { alias: 's', includeRowid: true });
+  const params = [Math.max(3, Number(minStars) || 3)];
+  const where = [`s.${caps.tierCol} >= ?`];
+  if (caps.hasPageType) where.push("+s.page_type IN ('正文页','content')");
+  if (caps.hasPreviewStatus) {
+    where.push("(s.preview_status IS NULL OR (s.preview_status NOT LIKE '%待补%' AND s.preview_status NOT LIKE '%缺失%' AND s.preview_status NOT LIKE '%受阻%'))");
+  }
+  if (caps.hasPageStatus) {
+    where.push("(s.page_status IS NULL OR s.page_status NOT LIKE '受阻%')");
+  }
+  if (preferredTonePolarity === 'light' && caps.hasToneChrome) {
+    where.push("(s.tone_chrome IS NULL OR s.tone_chrome NOT LIKE 'dark:%')");
+  } else if (preferredTonePolarity === 'dark' && caps.hasToneChrome) {
+    where.push("(s.tone_chrome IS NULL OR s.tone_chrome NOT LIKE 'light:%')");
+  }
+
+  // Prefer `raw_title` when present (127K private DB) + `raw_layout` fallback (13K public trial DB)
+  const fields = caps.hasRawTitle
+    ? ['s.raw_title', ...(caps.hasDiagramLabels ? ['s.diagram_labels'] : []), ...(caps.hasRawLayout ? ['s.raw_layout'] : [])]
+    : [caps.hasRawLayout ? 's.raw_layout' : null, caps.hasBusinessTopic ? 's.business_topic' : null].filter(Boolean);
+  if (fields.length === 0) return byPageId;
+
+  // Keep single-pass predicate crisp: check `raw_title` for all terms + `raw_layout` for ASCII/compact terms
+  const orParts = [];
+  for (const term of allUniqueTerms) {
+    if (caps.hasRawTitle) {
+      orParts.push('s.raw_title LIKE ?');
+      params.push(`%${term}%`);
+    } else {
+      orParts.push(`(${fields.map((f) => `${f} LIKE ?`).join(' OR ')})`);
+      for (let i = 0; i < fields.length; i++) params.push(`%${term}%`);
+    }
+  }
+  where.push(`(${orParts.join(' OR ')})`);
+  let rows = [];
+  try {
+    rows = db.prepare(`SELECT ${selectCols.join(', ')} FROM ${tbl} s WHERE ${where.join(' AND ')} ORDER BY s.${caps.tierCol} DESC LIMIT 600`).all(...params);
+  } catch {
+    return byPageId;
+  }
+
+  for (const { pid, terms } of pageTermList) {
+    const lowTerms = terms.map((t) => t.toLowerCase());
+    const matched = [];
+    for (const r of rows) {
+      const hay = `${r.raw_title || ''} ${r.diagram_labels || ''} ${r.business_topic || ''} ${r.raw_layout || ''}`.toLowerCase();
+      let hits = 0;
+      for (const lt of lowTerms) {
+        if (hay.includes(lt)) hits++;
+      }
+      if (hits > 0) matched.push({ row: r, hits, stars: Number(r.stars || 0) });
+    }
+    if (matched.length > 0) {
+      matched.sort((a, b) => b.hits - a.hits || b.stars - a.stars);
+      byPageId.set(pid, matched.slice(0, 24).map((m) => m.row));
+    }
+  }
+  return byPageId;
+}
+
+/**
  * Single-source SQL column projection for slide queries across `searchSlidesV2`, `lookupSlideById`,
  * `fetchDeckShellSlides`, and `searchVisualShellTrio` (ADR-042 — prevents column typos like `hasHasLogic`).
  */
@@ -511,6 +721,7 @@ function buildSlideSelectColumns(caps, { alias = '', includeRowid = false, inclu
     caps.hasRawLayout ? `${p}raw_layout` : 'NULL AS raw_layout',
     caps.hasRawVisual ? `${p}raw_visual` : 'NULL AS raw_visual',
     caps.hasRawTitle ? `${p}raw_title` : 'NULL AS raw_title',
+    caps.hasDiagramLabels ? `${p}diagram_labels` : 'NULL AS diagram_labels',
     caps.hasSlotV2 ? `${p}slot_v2` : 'NULL AS slot_v2',
     caps.hasPreviewLocator ? `${p}preview_locator` : 'NULL AS preview_locator',
     caps.hasPreviewFile ? `${p}preview_file` : 'NULL AS preview_file',
@@ -520,12 +731,13 @@ function buildSlideSelectColumns(caps, { alias = '', includeRowid = false, inclu
 }
 
 export function searchSlidesV2(dbPath, query = {}) {
-  const db = new DatabaseSync(dbPath, { open: true, readOnly: true });
+  const sharedCtx = query.sharedContext && query.sharedContext.db ? query.sharedContext : null;
+  const db = sharedCtx ? sharedCtx.db : new DatabaseSync(dbPath, { open: true, readOnly: true });
   try {
-    const caps = probeIndexCapabilities(db);
+    const caps = sharedCtx ? sharedCtx.caps : probeIndexCapabilities(db);
     if (!caps.tableName) return { capabilities: caps, candidates: [] };
 
-    const tax = loadDynamicTaxonomy(db);
+    const tax = sharedCtx ? sharedCtx.tax : loadDynamicTaxonomy(db);
     const profile = resolveStyleProfile(query);
     const effectiveMinStars = query.minStars !== undefined && query.minStars !== null
       ? Number(query.minStars)
@@ -577,8 +789,25 @@ export function searchSlidesV2(dbPath, query = {}) {
     const roleAliases = !isNonContentPage && query.pageRole ? expandPageRoleAliases(query.pageRole) : [];
     const roleAliasesSet = new Set(roleAliases);
 
-    const combinedQueryText = [query.styleQuery, query.visualQuery, query.keywords, query.query].filter(Boolean).join(' ');
-    const { rawTerms, expandedTerms } = expandQueryTerms(combinedQueryText);
+    // ADR-061: Decouple visual `styleQuery` terms from `pageIntentQuery` terms so 9 style adjectives
+    // never truncate page keywords (`Brief Recap`, `KFS`, `ROADMAP`, `用户画像`) at `.slice(0, 12)`.
+    const hasExplicitIntent = Boolean(query.pageIntentQuery && String(query.pageIntentQuery).trim());
+    const styleOnlyText = hasExplicitIntent
+      ? [query.styleQuery].filter(Boolean).join(' ')
+      : [query.styleQuery, query.visualQuery, query.keywords, query.query].filter(Boolean).join(' ');
+    const intentOnlyText = hasExplicitIntent
+      ? [query.pageIntentQuery, query.keywords, query.query].filter(Boolean).join(' ')
+      : '';
+    const { rawTerms: styleRawTerms, expandedTerms: styleExpandedTerms } = expandQueryTerms(styleOnlyText);
+    const { rawTerms: intentRawTerms, expandedTerms: intentExpandedTerms } = hasExplicitIntent
+      ? expandQueryTerms(intentOnlyText)
+      : { rawTerms: [], expandedTerms: [] };
+    const rawTerms = hasExplicitIntent
+      ? [...new Set([...intentRawTerms, ...styleRawTerms])].slice(0, 16)
+      : styleRawTerms;
+    const expandedTerms = hasExplicitIntent
+      ? [...new Set([...intentExpandedTerms, ...styleExpandedTerms])].slice(0, 20)
+      : styleExpandedTerms;
 
     const buildHygieneClauses = (extraParams = null) => {
       const clauses = [];
@@ -592,27 +821,27 @@ export function searchSlidesV2(dbPath, query = {}) {
         clauses.push('(s.image_slots = 0 OR s.image_slots IS NULL)');
       }
       if (deckScopeList.length > 0 && caps.deckHashCol && extraParams) {
-        const orScope = deckScopeList.map((h) => {
-          extraParams.push(h.length >= 64 ? h : `${h}%`);
-          return h.length >= 64 ? `s.${caps.deckHashCol} = ?` : `s.${caps.deckHashCol} LIKE ?`;
-        });
+        const orScope = deckScopeList.map((h) => buildDeckHashPrefixSql(`s.${caps.deckHashCol}`, h, caps, extraParams));
         clauses.push(`(${orScope.join(' OR ')})`);
       }
       return clauses;
     };
 
-    // Channel 2: Full-Library FTS5 Semantic/Style Recall (skipped when scoped to <=3 cohesive decks to avoid global LIMIT 250 starvation)
+    // Channel 2: Full-Library FTS5 Semantic/Style Recall (prioritizes intentTerms when split; skipped when scoped to <=4 cohesive decks)
+    const ftsQueryTerms = hasExplicitIntent && intentExpandedTerms.length > 0
+      ? [...new Set([...intentExpandedTerms.slice(0, 10), ...styleExpandedTerms.slice(0, 6)])]
+      : expandedTerms;
     const ftsNormMap = deckScopeList.length > 0 && deckScopeList.length <= 4
       ? new Map()
-      : buildSoftFtsBonusMap(db, caps, expandedTerms);
+      : buildSoftFtsBonusMap(db, caps, ftsQueryTerms);
     const ftsRecallRows = [];
     if (ftsNormMap.size > 0) {
       const rids = Array.from(ftsNormMap.keys());
       const placeholders = rids.map(() => '?').join(',');
       const params = [...rids, Math.min(effectiveMinStars, profile.fallbackMinStars)];
-      const where = [`s.rowid IN (${placeholders})`, `s.${caps.tierCol} >= ?`, ...buildHygieneClauses(params)];
+      const where = [`s.rowid IN (${placeholders})`, `+s.${caps.tierCol} >= ?`, ...buildHygieneClauses(params)];
       if (caps.hasPageType && mappedPageType) {
-        where.push('s.page_type = ?');
+        where.push('+s.page_type = ?');
         params.push(mappedPageType);
       }
       const sql = `SELECT ${selectCols.join(', ')} FROM ${tbl} s WHERE ${where.join(' AND ')}`;
@@ -626,7 +855,9 @@ export function searchSlidesV2(dbPath, query = {}) {
       const where = [`s.${caps.tierCol} >= ?`, ...buildHygieneClauses(params)];
 
       if (caps.hasPageType && mappedPageType) {
-        where.push('s.page_type = ?');
+        // ADR-061: Unary `+s.page_type` lets SQLite choose `idx_pages_ortho` instead of scanning 100K rows via `pages_page_type_idx` (38x speedup!)
+        const useUnaryPageType = Boolean((includeArchetype && mappedArchetype) || deckScopeList.length > 0);
+        where.push(useUnaryPageType ? '+s.page_type = ?' : 's.page_type = ?');
         params.push(mappedPageType);
       }
       if (
@@ -693,32 +924,46 @@ export function searchSlidesV2(dbPath, query = {}) {
     let structuralCount = 0;
     const anchorDeckHash = query.anchorDeckHash ? String(query.anchorDeckHash).trim() : null;
     if (deckScopeList.length > 0 && caps.deckHashCol) {
-      // ADR-045: Direct scoped-pool scan (2-4 decks = ~40-200 rows, <2ms) so compatible cross-archetype
-      // companion layouts (e.g. event_rundown <-> process_pipeline, tabular matrix_grid) are never starved!
-      const sParams = [];
-      const sWhere = [...buildHygieneClauses(sParams)];
-      if (caps.hasPageType && mappedPageType) {
-        sWhere.push('s.page_type = ?');
-        sParams.push(mappedPageType);
-      }
-      if (caps.hasArchetype && !isNonContentPage && mappedArchetype && mappedArchetype !== 'hero_statement') {
-        sWhere.push("(s.archetype IS NULL OR s.archetype != 'hero_statement')");
-      }
+      // ADR-045 + ADR-061: Direct indexed scoped-pool scan (or in-memory preloaded pool rows in 0.05ms!).
+      // Uses unary `+s.page_type` & `+s.${caps.tierCol}` so SQLite hits `sqlite_autoindex_pages_2` / `pages_cluster_seq_idx` (20,000x faster on 127K!).
       const compFloor = Math.min(effectiveMinStars, 3);
-      if (anchorDeckHash) {
-        const aCond = anchorDeckHash.length >= 64 ? `s.${caps.deckHashCol} = ?` : `s.${caps.deckHashCol} LIKE ?`;
-        sWhere.push(`((${aCond} AND s.${caps.tierCol} >= ?) OR s.${caps.tierCol} >= ?)`);
-        sParams.push(anchorDeckHash.length >= 64 ? anchorDeckHash : `${anchorDeckHash}%`, Math.min(effectiveMinStars, 2), compFloor);
+      const anchorFloor = Math.min(effectiveMinStars, 2);
+      if (Array.isArray(query.preloadedPoolRows) && !isNonContentPage) {
+        for (const r of query.preloadedPoolRows) {
+          if (vectorOnly && Number(r.image_slots || 0) > 0) continue;
+          if (caps.hasArchetype && mappedArchetype && mappedArchetype !== 'hero_statement' && r.archetype === 'hero_statement') continue;
+          const dh = String(r.deck_hash || '');
+          const isAnc = Boolean(anchorDeckHash && dh && (dh === anchorDeckHash || dh.startsWith(anchorDeckHash)));
+          const st = Number(r.stars || 0);
+          if (st < (isAnc ? anchorFloor : compFloor)) continue;
+          recordRow(r, 'cohesive_pool', 1);
+          structuralCount++;
+        }
       } else {
-        sWhere.push(`s.${caps.tierCol} >= ?`);
-        sParams.push(compFloor);
-      }
-      const sRows = db
-        .prepare(`SELECT ${selectCols.join(', ')} FROM ${tbl} s WHERE ${sWhere.join(' AND ')} ORDER BY s.${caps.tierCol} DESC LIMIT 240`)
-        .all(...sParams);
-      for (const r of sRows) {
-        recordRow(r, 'cohesive_pool', 1);
-        structuralCount++;
+        const sParams = [];
+        const sWhere = [...buildHygieneClauses(sParams)];
+        if (caps.hasPageType && mappedPageType) {
+          sWhere.push('+s.page_type = ?');
+          sParams.push(mappedPageType);
+        }
+        if (caps.hasArchetype && !isNonContentPage && mappedArchetype && mappedArchetype !== 'hero_statement') {
+          sWhere.push("(s.archetype IS NULL OR s.archetype != 'hero_statement')");
+        }
+        if (anchorDeckHash) {
+          const aCond = buildDeckHashPrefixSql(`s.${caps.deckHashCol}`, anchorDeckHash, caps, sParams);
+          sWhere.push(`((${aCond} AND +s.${caps.tierCol} >= ?) OR +s.${caps.tierCol} >= ?)`);
+          sParams.push(anchorFloor, compFloor);
+        } else {
+          sWhere.push(`+s.${caps.tierCol} >= ?`);
+          sParams.push(compFloor);
+        }
+        const sRows = db
+          .prepare(`SELECT ${selectCols.join(', ')} FROM ${tbl} s WHERE ${sWhere.join(' AND ')} ORDER BY s.${caps.tierCol} DESC LIMIT 240`)
+          .all(...sParams);
+        for (const r of sRows) {
+          recordRow(r, 'cohesive_pool', 1);
+          structuralCount++;
+        }
       }
     } else {
       for (const t of tiers) {
@@ -731,25 +976,30 @@ export function searchSlidesV2(dbPath, query = {}) {
       }
     }
 
-    // Merge Channel 2 (Full-Library FTS5 Semantic/Style Recall)
+    // Merge Channel 2 (Full-Library FTS5 Semantic/Style Recall + optional single-pass Batch Page-Intent rows)
     for (const r of ftsRecallRows) {
       recordRow(r, 'semantic_fts', 2);
     }
+    if (deckScopeList.length === 0 && Array.isArray(query.batchIntentRows)) {
+      for (const r of query.batchIntentRows) {
+        if (vectorOnly && Number(r.image_slots || 0) > 0) continue;
+        recordRow(r, 'page_intent', 1);
+      }
+    }
 
-    // Channel 3: In-Session Deck Affinity & Anchor-Deck Recall (ADR-026)
+    // Channel 3: In-Session Deck Affinity & Anchor-Deck Recall (ADR-026 + ADR-061 indexed prefix)
     let deckAffinityCount = 0;
     if (deckScopeList.length === 0 && caps.deckHashCol && (preferredDeckSet.size > 0 || anchorDeckHash)) {
       const hashes = Array.from(preferredDeckSet).slice(0, 6);
       if (anchorDeckHash) {
         // ADR-044: Allow ★2+ clean slides from the user's chosen anchor deck into scoring (external recall stays >=★3)
-        const aParams = [anchorDeckHash.length >= 64 ? anchorDeckHash : `${anchorDeckHash}%`, Math.min(effectiveMinStars, 2)];
-        const aWhere = [
-          anchorDeckHash.length >= 64 ? `s.${caps.deckHashCol} = ?` : `s.${caps.deckHashCol} LIKE ?`,
-          `s.${caps.tierCol} >= ?`,
-          ...buildHygieneClauses(aParams),
-        ];
+        const aParams = [];
+        const aPred = buildDeckHashPrefixSql(`s.${caps.deckHashCol}`, anchorDeckHash, caps, aParams);
+        const aWhere = [aPred, `+s.${caps.tierCol} >= ?`];
+        aParams.push(Math.min(effectiveMinStars, 2));
+        aWhere.push(...buildHygieneClauses(aParams));
         if (caps.hasPageType && mappedPageType) {
-          aWhere.push('s.page_type = ?');
+          aWhere.push('+s.page_type = ?');
           aParams.push(mappedPageType);
         }
         const aRows = db.prepare(`SELECT ${selectCols.join(', ')} FROM ${tbl} s WHERE ${aWhere.join(' AND ')} ORDER BY s.${caps.tierCol} DESC LIMIT 60`).all(...aParams);
@@ -762,11 +1012,11 @@ export function searchSlidesV2(dbPath, query = {}) {
         const params = [...hashes, Math.min(effectiveMinStars, 3)];
         const where = [
           `s.${caps.deckHashCol} IN (${hashes.map(() => '?').join(',')})`,
-          `s.${caps.tierCol} >= ?`,
+          `+s.${caps.tierCol} >= ?`,
           ...buildHygieneClauses(params),
         ];
         if (caps.hasPageType && mappedPageType) {
-          where.push('s.page_type = ?');
+          where.push('+s.page_type = ?');
           params.push(mappedPageType);
         }
         const deckRows = db.prepare(`SELECT ${selectCols.join(', ')} FROM ${tbl} s WHERE ${where.join(' AND ')} LIMIT 60`).all(...params);
@@ -791,7 +1041,7 @@ export function searchSlidesV2(dbPath, query = {}) {
           const params = [Math.min(effectiveMinStars, 3)];
           const where = [`s.${caps.tierCol} >= ?`, ...buildHygieneClauses(params)];
           if (caps.hasPageType && mappedPageType) {
-            where.push('s.page_type = ?');
+            where.push(strictArchetype && mappedArchetype && pageNature === 'logic' ? '+s.page_type = ?' : 's.page_type = ?');
             params.push(mappedPageType);
           }
           if (strictArchetype && mappedArchetype && pageNature === 'logic') {
@@ -830,7 +1080,7 @@ export function searchSlidesV2(dbPath, query = {}) {
 
     const qualityMap = query.disableItemQuality === true
       ? new Map()
-      : loadObjectiveItemQualityMap(query.qualityDbPath);
+      : (sharedCtx?.qualityMap || loadObjectiveItemQualityMap(query.qualityDbPath));
     const softPenalizeSet = new Set((query.softPenalizeSlideIds || []).map((s) => String(s)));
     const softPenaltyPts = typeof query.softPenaltyPts === 'number' ? query.softPenaltyPts : 14;
     const softPenaltyMap = query.softPenaltyMap instanceof Map ? query.softPenaltyMap : null;
@@ -852,6 +1102,10 @@ export function searchSlidesV2(dbPath, query = {}) {
         ftsNormScore,
         rawTerms,
         expandedTerms,
+        styleRawTerms,
+        styleExpandedTerms,
+        intentRawTerms,
+        intentExpandedTerms,
         preferredDeckSet,
         anchorDeckHash,
         sessionChromeFamily: effectiveSessionChrome,
@@ -915,6 +1169,8 @@ export function searchSlidesV2(dbPath, query = {}) {
         tonePolarity: detectTonePolarityRich(row.tone_chrome, row.background),
         rawLayout: row.raw_layout ?? null,
         rawVisual: row.raw_visual ?? null,
+        rawTitle: row.raw_title ?? null,
+        diagramLabels: row.diagram_labels ?? null,
         slotV2: row.slot_v2 ?? null,
         previewLocator: row.preview_locator ?? null,
         previewFile: row.preview_file ? String(row.preview_file) : null,
@@ -945,7 +1201,7 @@ export function searchSlidesV2(dbPath, query = {}) {
       candidates,
     };
   } finally {
-    db.close();
+    if (!sharedCtx) db.close();
   }
 }
 
@@ -1009,11 +1265,11 @@ function computeTransferabilityFields(rawTransferability, starsVal, imgSlots, lo
   return { transferability, transferabilityLabel };
 }
 
-export function lookupSlideById(dbPath, slideId, scoreOpts = null) {
-  if (!dbPath || !slideId || !existsSync(dbPath)) return null;
-  const db = new DatabaseSync(dbPath, { open: true, readOnly: true });
+export function lookupSlideById(dbPath, slideId, scoreOpts = null, sharedCtx = null) {
+  if (!slideId || (!sharedCtx?.db && (!dbPath || !existsSync(dbPath)))) return null;
+  const db = sharedCtx?.db || new DatabaseSync(dbPath, { open: true, readOnly: true });
   try {
-    const caps = probeIndexCapabilities(db);
+    const caps = sharedCtx?.caps || probeIndexCapabilities(db);
     if (!caps.tableName) return null;
     const tbl = caps.tableName;
     const sql = `
@@ -1049,7 +1305,15 @@ export function lookupSlideById(dbPath, slideId, scoreOpts = null) {
         diagramFamily: scoreOpts.diagramFamily,
         pageRole: scoreOpts.pageRole,
       });
-      const { rawTerms, expandedTerms } = expandQueryTerms([scoreOpts.styleQuery, scoreOpts.visualQuery].filter(Boolean).join(' '));
+      const hasExpIntent = Boolean(scoreOpts.pageIntentQuery && String(scoreOpts.pageIntentQuery).trim());
+      const { rawTerms: styleRawTerms, expandedTerms: styleExpandedTerms } = expandQueryTerms(
+        hasExpIntent ? String(scoreOpts.styleQuery || '') : [scoreOpts.styleQuery, scoreOpts.visualQuery].filter(Boolean).join(' '),
+      );
+      const { rawTerms: intentRawTerms, expandedTerms: intentExpandedTerms } = hasExpIntent
+        ? expandQueryTerms(String(scoreOpts.pageIntentQuery || ''))
+        : { rawTerms: [], expandedTerms: [] };
+      const rawTerms = hasExpIntent ? [...new Set([...intentRawTerms, ...styleRawTerms])] : styleRawTerms;
+      const expandedTerms = hasExpIntent ? [...new Set([...intentExpandedTerms, ...styleExpandedTerms])] : styleExpandedTerms;
       const roleAliasesSet = new Set(expandPageRoleAliases(scoreOpts.pageRole));
       const scored = scoreCandidateRecSys(r, {
         profile,
@@ -1059,6 +1323,10 @@ export function lookupSlideById(dbPath, slideId, scoreOpts = null) {
         ftsNormScore: 0,
         rawTerms,
         expandedTerms,
+        styleRawTerms,
+        styleExpandedTerms,
+        intentRawTerms,
+        intentExpandedTerms,
         preferredDeckSet: new Set(scoreOpts.preferredDeckHashes || []),
         anchorDeckHash: scoreOpts.anchorDeckHash || null,
         sessionChromeFamily: scoreOpts.sessionChromeFamily || null,
@@ -1096,6 +1364,8 @@ export function lookupSlideById(dbPath, slideId, scoreOpts = null) {
       tonePolarity: detectTonePolarityRich(r.tone_chrome, r.background),
       rawLayout: r.raw_layout ?? null,
       rawVisual: r.raw_visual ?? null,
+      rawTitle: r.raw_title ?? null,
+      diagramLabels: r.diagram_labels ?? null,
       slotV2: r.slot_v2 ?? null,
       previewLocator: r.preview_locator ?? null,
       previewFile: r.preview_file ? String(r.preview_file) : null,
@@ -1104,7 +1374,7 @@ export function lookupSlideById(dbPath, slideId, scoreOpts = null) {
       transferabilityLabel,
     };
   } finally {
-    db.close();
+    if (!sharedCtx?.db) db.close();
   }
 }
 
@@ -1116,7 +1386,9 @@ export function deckOutline(dbPath, deckHash) {
     const hasPhysicalPage = Boolean(caps.pageSeqCol);
     let resolvedHash = String(deckHash || '').trim();
     if (resolvedHash && resolvedHash.length < 64) {
-      const hit = db.prepare(`SELECT DISTINCT ${caps.deckHashCol} AS dh FROM ${caps.tableName} WHERE ${caps.deckHashCol} LIKE ? LIMIT 1`).get(`${resolvedHash}%`);
+      const pParams = [];
+      const pSql = buildDeckHashPrefixSql(caps.deckHashCol, resolvedHash, caps, pParams);
+      const hit = db.prepare(`SELECT DISTINCT ${caps.deckHashCol} AS dh FROM ${caps.tableName} WHERE ${pSql} LIMIT 1`).get(...pParams);
       if (hit?.dh) resolvedHash = String(hit.dh);
     }
     const orderBy = hasPhysicalPage
@@ -1242,14 +1514,14 @@ export function lookupDeckShellSlides(dbPath, deckHashOrPrefix) {
         : null;
     }
     const tbl = caps.tableName;
-    const matchClause = token.length >= 64 ? `${caps.deckHashCol} = ?` : `${caps.deckHashCol} LIKE ?`;
-    const matchVal = token.length >= 64 ? token : `${token}%`;
+    const matchParams = [];
+    const matchClause = buildDeckHashPrefixSql(caps.deckHashCol, token, caps, matchParams);
     const rows = db.prepare(`
       SELECT ${buildSlideSelectColumns(caps, { includePhysicalPage: true }).join(', ')}
       FROM ${tbl}
       WHERE ${matchClause}
       ORDER BY ${caps.tierCol} DESC${caps.pageSeqCol ? `, ${caps.pageSeqCol} ASC` : ''}
-    `).all(matchVal);
+    `).all(...matchParams);
     if (rows.length === 0) return null;
     const cleanRows = rows.filter((r) => {
       const ps = String(r.page_status || '');
@@ -1460,7 +1732,7 @@ export function searchVisualShellsV2(dbPath, opts = {}) {
       const fileNameStr = String(d.file_name || '');
       const isPptxSource = /\.pptx$/i.test(fileNameStr);
       const sourceFormat = isPptxSource ? 'pptx' : (/\.pdf$/i.test(fileNameStr) ? 'pdf' : 'other');
-      const bodyScore = Math.min(9, Math.sqrt(usableContentCount) * 2.2) + (agenda ? 4.5 : 0) + (isPptxSource ? 4.0 : 0) + (borrowedEndingFromTone ? 0 : (allowTwoPieceCluster ? 2.5 : 0));
+      const bodyScore = Math.min(9, Math.sqrt(usableContentCount) * 2.2) + (agenda ? 2.0 : 0) + (isPptxSource ? 3.5 : 0) + (borrowedEndingFromTone ? 0 : (allowTwoPieceCluster ? 2.5 : 0));
 
       const totalScore = Number((styleScore + scenScore + craftScore + bodyScore).toFixed(2));
       const visualClusterKey = `${detectTonePolarityRich(cover.tone_chrome, cover.background) || 'any'}|${String(cover.tone_chrome || '').toLowerCase()}|${String(cover.background || '').slice(0, 6)}`;
@@ -1491,6 +1763,17 @@ export function searchVisualShellsV2(dbPath, opts = {}) {
           ending: formatShellSlideRow(ending),
         },
       });
+    }
+
+    // ADR-061: High-craft shell floor dominance — when >=3 eligible shells have avgShellStars >= 3.8,
+    // penalize low-star shells (< 3.2) so ★2.83 shells cannot invert ahead of ★4+ shells on agenda/filler points.
+    const highCraftShells = scored.filter((s) => s.avgShellStars >= 3.8).length;
+    if (highCraftShells >= 3) {
+      for (const s of scored) {
+        if (s.avgShellStars < 3.2) {
+          s.score = Number((s.score - 8).toFixed(2));
+        }
+      }
     }
 
     scored.sort((a, b) => b.score - a.score || b.avgShellStars - a.avgShellStars || b.usableContentCount - a.usableContentCount);

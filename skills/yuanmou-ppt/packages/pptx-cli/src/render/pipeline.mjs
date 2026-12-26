@@ -99,6 +99,11 @@ export function checkEnvironment() {
       ? ['pdftotext.exe', 'pdftotext']
       : ['pdftotext', '/opt/homebrew/bin/pdftotext', '/usr/local/bin/pdftotext', '/usr/bin/pdftotext'],
   );
+  const pdftohtml = findExecutable(
+    isWin
+      ? ['pdftohtml.exe', 'pdftohtml']
+      : ['pdftohtml', '/opt/homebrew/bin/pdftohtml', '/usr/local/bin/pdftohtml', '/usr/bin/pdftohtml'],
+  );
   const pdfimages = findExecutable(
     isWin
       ? ['pdfimages.exe', 'pdfimages']
@@ -156,6 +161,7 @@ export function checkEnvironment() {
       soffice,
       pdftoppm,
       pdftotext,
+      pdftohtml,
       pdfimages,
       pdftocairo,
       pdfinfo,

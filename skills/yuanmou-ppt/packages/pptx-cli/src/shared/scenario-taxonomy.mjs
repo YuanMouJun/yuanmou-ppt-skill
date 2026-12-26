@@ -340,8 +340,20 @@ export function scoreDeckScenarioDominance(deckTopicsAll, fileName, targetScenar
   const fnSupportsTarget = Boolean(fnRes && fnRes.targetHits > 0 && !fnRes.competingScenario);
   const fnCompetes = Boolean(fnRes && fnRes.competingScenario && fnRes.targetHits === 0);
 
-  // Special case: `pitch` (IMC / brand strategy) naturally spans multiple marketing channels; penalize only pure corporate/training/event-only decks
-  if (targetScenarioId === 'pitch' && !fnCompetes && targetPages === 0 && bestOtherId && ['seeding', 'product', 'data'].includes(bestOtherId) && otherShare < 0.75) {
+  // Special case: `pitch` (IMC / brand strategy) naturally spans multiple marketing channels;
+  // ADR-061: NEVER boost decks where non-marketing scenarios (editorial/event/corporate/training) hold >25% share!
+  const nonMarketingPages = ['editorial', 'event', 'corporate', 'training']
+    .reduce((sum, id) => sum + (countsByScenario.get(id) || 0), 0);
+  const nonMarketingShare = nonMarketingPages / totalSignal;
+  if (
+    targetScenarioId === 'pitch' &&
+    !fnCompetes &&
+    targetPages === 0 &&
+    bestOtherId &&
+    ['seeding', 'product', 'data'].includes(bestOtherId) &&
+    otherShare < 0.75 &&
+    nonMarketingShare <= 0.25
+  ) {
     return {
       affinity: Math.round((0.55 + Math.min(0.25, taggedSlides / 40)) * 1000) / 1000,
       targetHits: Math.max(1, Math.round(taggedSlides * 0.3)),

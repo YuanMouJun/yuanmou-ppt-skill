@@ -67,6 +67,22 @@ export function buildSkeletonOnlyBrief({
     const { surfaceGrammar: _droppedSg, ...restSpec } = globalSpec;
     cleanGlobalSpec = restSpec;
   }
+  // ADR-062 (P1-1): Pure zero-copy structural topology hint so Stage 3A never resorts to defensive
+  // bordered shadow boxes when a raster fallback slide has no extracted vector skeleton.
+  const topo = page.topology && typeof page.topology === 'object' ? page.topology : null;
+  const rawNodes = Array.isArray(page.onSlideNodes) ? page.onSlideNodes : [];
+  const expectedGroups = Number(topo?.nodeCount) || (rawNodes.length >= 2 && rawNodes.length <= 8 ? rawNodes.length : null);
+  const hasTwoLayerNodes = rawNodes.some((x) => typeof x === 'string' && /[：:]/.test(x));
+  const structuralHint = (expectedGroups || topo?.usesTable || Number(topo?.verticalLayers || 0) >= 2)
+    ? {
+        ...(expectedGroups ? { expectedGroups } : {}),
+        ...(hasTwoLayerNodes ? { itemSubLayers: ['heading', 'body'] } : {}),
+        ...(typeof topo?.verticalLayers === 'number' && topo.verticalLayers > 0 ? { verticalLayers: topo.verticalLayers } : {}),
+        usesTable: Boolean(topo?.usesTable),
+        borderlessFirstDefault: true,
+      }
+    : { borderlessFirstDefault: true };
+
   const brief = {
     schemaVersion: '2.3',
     stage: '3A_SKELETON_ONLY',
@@ -74,13 +90,15 @@ export function buildSkeletonOnlyBrief({
     slideIndex: page.slideIndex,
     pageType: page.pageType || bp?.pageType || 'content',
     selectedTemplateId: bp?.selectedTemplateId ?? page.selectedTemplateId ?? null,
+    sourceFormat: bp?.sourceFormat ?? page.sourceFormat ?? null,
     refPngPath: bp?.refPngPath ?? bp?.previewPath ?? page.refPngPath ?? null,
     raw_layout: truncateText(bp?.raw_layout ?? null, 180),
     raw_visual: truncateText(bp?.raw_visual ?? null, 140),
     slot_v2: bp?.slot_v2 ?? null,
     ...(typeof bp?.imageSlots === 'number' ? { refImageSlots: bp.imageSlots } : {}),
     tone_chrome: bp?.tone_chrome ?? null,
-    templateFidelityNote: 'refPngPath is a visual layout blueprint ONLY — redraw its geometry cleanly with native Deck IR vectors/tables/charts/macros + client assets (or extract-pptx-layout when source .pptx exists); NEVER embed refs/*.png as slide images or baked backgrounds, and zero invented cookie-cutter cards/bars/stripes.',
+    structuralHint,
+    templateFidelityNote: 'refPngPath is a visual layout blueprint ONLY — first run `extract-pptx-layout --from-worker-plan` (auto-fetches .pptx and vector .pdf sources by selectedTemplateId even when no local .pptx exists), preserve extracted borderless/frameless geometry (NEVER discard extracted skeletons to hand-draw bordered shadow cards; use --lift-repeats for ±1-2 parallel scaling), NEVER embed refs/*.png as slide images or baked backgrounds.',
     sharedLayoutGroup: page.sharedLayoutGroup || null,
     isSharedLayoutOwner: leadId === page.pageId,
     layoutPath,
@@ -94,7 +112,12 @@ export function buildSkeletonOnlyBrief({
 
 function rankUsableAssetsForPage(assets, page, limit = 24) {
   const isHeroPage = ['cover', 'section', 'ending'].includes(String(page?.pageType || '').trim().toLowerCase());
-  const usable = (assets || []).filter((a) => a && a.usable !== false && (!isHeroPage || a.assetRole !== 'reference_demo'));
+  const usable = (assets || []).filter((a) => (
+    a
+    && a.usable !== false
+    && (!isHeroPage || a.assetRole !== 'reference_demo')
+    && (isHeroPage || a.assetRole !== 'page_backdrop')
+  ));
   if (usable.length === 0) return [];
   const desiredOri = String(page?.imageOrientation || '').toLowerCase();
   const pageContext = `${page?.title || ''} ${page?.coreMessage || ''} ${page?.section || ''}`.toLowerCase();
@@ -531,6 +554,7 @@ export function runPlanWorkers({
       dataPath,
       capsulePath: `${relWorkDir}/slides/${p.pageId}/capsule.json`,
       selectedTemplateId: p.selectedTemplateId || null,
+      sourceFormat: p._bp?.sourceFormat ?? p.sourceFormat ?? null,
       refPngPath: p.refPngPath || null,
       hasPrecompiledIr,
       layoutPreseeded,
@@ -572,6 +596,11 @@ export function runPlanWorkers({
     });
   }
 
+  const nonPreseededUnits = workerUnits.filter((u) => !u.layoutPreseeded && u.selectedTemplateId);
+  const pptxSourceCount = nonPreseededUnits.filter((u) => u.pages?.[0]?.sourceFormat === 'pptx').length;
+  const pdfSourceCount = nonPreseededUnits.filter((u) => u.pages?.[0]?.sourceFormat === 'pdf').length;
+  const unknownSourceCount = nonPreseededUnits.length - pptxSourceCount - pdfSourceCount;
+
   const schedule = {
     schemaVersion: '2.3',
     maxConcurrency: capped,
@@ -581,6 +610,14 @@ export function runPlanWorkers({
     blueprintPath: blueprint ? resolvedBpPath : null,
     sharedLayoutGroups: Object.fromEntries(leadByGroup.entries()),
     preseededCount: preseededLayoutPaths.size,
+    sourceExtractionSummary: {
+      totalExtractableLayouts: nonPreseededUnits.length,
+      pptxCount: pptxSourceCount,
+      pdfCount: pdfSourceCount,
+      unknownFormatCount: unknownSourceCount,
+      note: 'Run extract-pptx-layout --from-worker-plan NEXT (auto-fetches .pptx and vector .pdf sources by selectedTemplateId when a source fetcher is mounted; never skip just because local dir has no .pptx).',
+      recommendedCommand: `node <SKILL_DIR>/scripts/deck_cli.mjs extract-pptx-layout --from-worker-plan ${relWorkDir}/worker_plan.json --deck ${relWorkDir}/deck.json --recolor-accent`,
+    },
     waves,
   };
   if (outPath) {

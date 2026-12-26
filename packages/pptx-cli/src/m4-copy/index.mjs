@@ -21,7 +21,119 @@ import { writeCopyValidationReceipt } from '../shared/copy-receipt.mjs';
 const COPY_SLOP_RE = /不是[^。！？\n]{1,24}而是|深度赋能|生态闭环|核心抓手|打出组合拳|底层逻辑重构|开启新篇章|多维联动|\bgame-?changer\b|\bparadigm shift\b|\bdelve into\b/i;
 const INTERNAL_DRAFT_HINT_RE = /\b(?:TODO|TBD)\b|待拍板|客户点名必留/;
 const META_NOTE_LEAK_RE = /[（(](?:承接|对接|见第?\d+页|沿用|同上页|保留原|供参考|内部备注|主持即用)[^）)\n]{0,24}[）)]/;
+// ADR-062 (P2-2): Context-aware internal governance date leak — catches "4.16红线 / 严守12.25四不红线 / 12.25 严格去医师化合规铁律"
+// while NEVER false-positiving marketing dates ("3.8大促 / 6.18狂欢 / 12.25圣诞") or decimals ("12.5% 转化要求").
+const INTERNAL_DATE_GOV_RE = /(?<![0-9.])(?:(?:0?[1-9]|1[0-2])\.(?:0?[1-9]|[12]\d|3[01])|\d{4}[-./](?:0?[1-9]|1[0-2])[-./](?:0?[1-9]|[12]\d|3[01]))(?![0-9.])(?!\s*[%％万亿元岁倍天小时年])(?!\s*(?:大促|圣诞|女王|女神|双11|双12|狂欢|节点|档期|发售|上线|开售|首秀|周年))[^\n，。！？；：、（）()【】]{0,12}(?:红线|四不|合规|去医师化|指令|改稿|反馈|评审|定版|终版|要求|口径|铁律|治理)/;
+const ORPHAN_BRACKET_TITLE_RE = /^\[(\d{1,2})\]\s*/;
+const UNIT_NUM_LEAK_RE = /(\d+(?:\.\d+)?)\s*(%|万元|万|亿元|亿|元|岁|ml|mL|ML|年|人|名|家|天|小时|倍)/g;
 const NOTE_BRACKET_RE = /【[^】\n]{1,24}】/g;
+
+function normalizeForLeakMatch(str) {
+  return String(str || '')
+    .toLowerCase()
+    .replace(/[\s•·●▪■▸►▶➤◆◇★☆\-–—_.,!?;:，。！？；：、（）()【】[\]「」『』"'“”‘’/\\|+]+/g, '');
+}
+
+function findLongestCommonSubstring(a, b) {
+  const s1 = a.slice(0, 220);
+  const s2 = b.slice(0, 220);
+  if (!s1 || !s2) return '';
+  let bestLen = 0;
+  let bestEnd = 0;
+  let prev = new Uint16Array(s2.length + 1);
+  let curr = new Uint16Array(s2.length + 1);
+  for (let i = 1; i <= s1.length; i++) {
+    for (let j = 1; j <= s2.length; j++) {
+      if (s1[i - 1] === s2[j - 1]) {
+        const v = prev[j - 1] + 1;
+        curr[j] = v;
+        if (v > bestLen) {
+          bestLen = v;
+          bestEnd = i;
+        }
+      } else {
+        curr[j] = 0;
+      }
+    }
+    const tmp = prev;
+    prev = curr;
+    curr = tmp;
+    curr.fill(0);
+  }
+  return bestLen > 0 ? s1.slice(bestEnd - bestLen, bestEnd) : '';
+}
+
+function fourGramOverlapRatio(a, b) {
+  if (a.length < 4 || b.length < 4) return 0;
+  const setA = new Set();
+  for (let i = 0; i <= a.length - 4; i++) setA.add(a.slice(i, i + 4));
+  const setB = new Set();
+  for (let i = 0; i <= b.length - 4; i++) setB.add(b.slice(i, i + 4));
+  let inter = 0;
+  for (const g of setA) {
+    if (setB.has(g)) inter++;
+  }
+  const denom = Math.min(setA.size, setB.size);
+  return denom > 0 ? inter / denom : 0;
+}
+
+function extractUnitNumbers(str) {
+  const out = [];
+  const s = String(str || '');
+  let m;
+  UNIT_NUM_LEAK_RE.lastIndex = 0;
+  while ((m = UNIT_NUM_LEAK_RE.exec(s)) !== null) {
+    const num = Number(m[1]);
+    const unit = m[2];
+    if (unit === '年' && Number.isInteger(num) && num >= 1990 && num <= 2099) continue; // calendar years
+    out.push({ raw: m[0].trim(), norm: `${m[1]}${unit.toLowerCase()}` });
+  }
+  return out;
+}
+
+function buildBoundedReferenceSlotsForBatch(lockDoc, slideDir) {
+  const candidatePath = lockDoc?.referenceSlotsPath || path.join(slideDir, 'reference_slots.json');
+  let refDoc = null;
+  if (candidatePath && existsSync(candidatePath)) {
+    try { refDoc = JSON.parse(readFileSync(candidatePath, 'utf8')); } catch { /* ignore */ }
+  }
+  const refBySlot = new Map();
+  for (const r of refDoc?.slots || []) {
+    if (r?.slot) refBySlot.set(normalizeSlotName(r.slot), r);
+  }
+  const out = {};
+  let totalChars = 0;
+  const MAX_PER_SLOT = 120;
+  const MAX_PER_SLIDE = 1500;
+  const pushEntry = (targetSlot, origText, origCharCount) => {
+    const clean = String(origText || '').replace(/\s+/g, ' ').trim();
+    if (!clean || totalChars >= MAX_PER_SLIDE) return;
+    const remain = MAX_PER_SLIDE - totalChars;
+    const clipped = clean.slice(0, Math.min(MAX_PER_SLOT, remain));
+    out[targetSlot] = {
+      origCharCount: Number(origCharCount || clean.replace(/\s+/g, '').length),
+      origText: clipped,
+    };
+    totalChars += clipped.length;
+  };
+  const bindings = lockDoc?.referenceSlotBindings && typeof lockDoc.referenceSlotBindings === 'object'
+    ? lockDoc.referenceSlotBindings
+    : null;
+  if (bindings && Object.keys(bindings).length > 0) {
+    for (const [slotKey, b] of Object.entries(bindings)) {
+      const fullRec = b?.refSlot ? refBySlot.get(normalizeSlotName(b.refSlot)) : null;
+      pushEntry(slotKey, fullRec?.origText || b?.origTextPreview || '', fullRec?.origCharCount ?? b?.origCharCount);
+    }
+  } else if (refDoc && Array.isArray(refDoc.slots)) {
+    for (const r of refDoc.slots) {
+      if (r?.slot) pushEntry(normalizeSlotName(r.slot), r.origText || '', r.origCharCount);
+    }
+  }
+  return {
+    referenceSlots: Object.keys(out).length > 0 ? out : null,
+    refTotalChars: refDoc?.refTotalChars ?? lockDoc?.refTotalChars ?? null,
+  };
+}
 const REPEATED_CRUTCH_TOKENS = Object.freeze([
   '丝滑', '拉满', '秒切', '破圈', '出圈', '一站式', '全方位', '沉浸式',
   'seamless', 'elevate', 'unlock', 'leverage',
@@ -202,6 +314,8 @@ export function runPlanCopyBatches({
     });
 
     const hasLockedZeroImages = Boolean(lockDoc && Array.isArray(lockDoc.imageSlots) && lockDoc.imageSlots.length === 0);
+    const slideDirForRef = path.dirname(lockPath);
+    const { referenceSlots, refTotalChars } = buildBoundedReferenceSlotsForBatch(lockDoc, slideDirForRef);
     return {
       pageId,
       slideIndex: p.slideIndex ?? idx + 1,
@@ -217,6 +331,7 @@ export function runPlanCopyBatches({
       authorizedGaps: contentBrief?.authorizedGaps || p.authorizedGaps || [],
       ...(hasLockedZeroImages ? {} : { usableAssets: (contentBrief?.assets || []).filter((a) => a && a.usable !== false) }),
       ...(refPngPath ? { refPngPath } : {}),
+      ...(referenceSlots ? { referenceSlots, ...(typeof refTotalChars === 'number' ? { refTotalChars } : {}) } : {}),
       dataPath,
       lockStatus: lockDoc ? 'locked' : 'unlocked',
       ...(lockDoc ? {
@@ -342,19 +457,38 @@ export function runValidateCopy({
   // Load sibling `asset_manifest.json` (if present) for image-path validity, dirty-asset blocking & over-reuse check
   const assetByAbsPath = new Map();
   let totalUsableAssets = 0;
+  let hasAssetManifest = false;
   const siblingManifestPath = path.join(planDir, 'asset_manifest.json');
   if (existsSync(siblingManifestPath)) {
     try {
       const manifest = JSON.parse(readFileSync(siblingManifestPath, 'utf8'));
+      hasAssetManifest = Array.isArray(manifest.assets);
       for (const a of manifest.assets || []) {
         if (!a?.path) continue;
         const absA = path.resolve(a.path);
         assetByAbsPath.set(absA, a);
+        for (const dup of a.duplicateSources || []) {
+          if (dup) assetByAbsPath.set(path.resolve(dup), a);
+        }
         if (a.usable !== false) totalUsableAssets++;
       }
     } catch { /* ignore */ }
   }
+  const isTemplateInternalAsset = (absPath) => {
+    const norm = String(absPath || '').replace(/\\/g, '/');
+    return /\/(?:extracted_media|shared_assets|pdf-vector\/assets)\//i.test(norm);
+  };
   const imageUsageCounts = new Map();
+
+  // ADR-062 (P1-2): Build brief.md + pages.json corpus to whitelist legitimate client terms & figures from reference-leak checks
+  let briefRawText = '';
+  const siblingBriefPath = path.join(planDir, 'brief.md');
+  if (existsSync(siblingBriefPath)) {
+    try { briefRawText = readFileSync(siblingBriefPath, 'utf8'); } catch { /* ignore */ }
+  }
+  const briefPlanRaw = `${briefRawText}\n${JSON.stringify(plan)}`;
+  const briefPlanNorm = normalizeForLeakMatch(briefPlanRaw);
+  const briefPlanNumSet = new Set(extractUnitNumbers(briefPlanRaw).map((x) => x.norm));
 
   const errors = [];
   const warnings = [];
@@ -407,9 +541,11 @@ export function runValidateCopy({
       normSlotMap.set(normalizeSlotName(k), v);
     }
 
+    let parsedLockDoc = null;
     if (existsSync(lockPath)) {
       try {
         const lockDoc = JSON.parse(readFileSync(lockPath, 'utf8'));
+        parsedLockDoc = lockDoc;
         const allowedNorm = new Set((lockDoc.allowedSlots || []).map(normalizeSlotName));
         const requiredNorm = (lockDoc.requiredSlots || []).map(normalizeSlotName);
         if (allowedNorm.size > 0) {
@@ -425,18 +561,23 @@ export function runValidateCopy({
             errors.push(`${pageId}: MISSING_REQUIRED_SLOT "${req}" (declared required in layout.lock.json)`);
           }
         }
+        const multiTextSlotCount = (lockDoc.slotBudgets || []).filter((b) => b.kind !== 'table' && b.kind !== 'image').length;
         const checkBudgetFit = (slotLabel, rawSlotVal, budgetObj, isTableCell = false) => {
           const plain = stripSemanticMarkup(flattenSlotText(rawSlotVal)).trim();
           if (!plain) return;
+          const densityMinOrig = multiTextSlotCount >= 2 ? 12 : 20;
+          const densityLimit = multiTextSlotCount >= 2
+            ? Math.max(Math.round(budgetObj.origCharCount * 1.6), 85)
+            : Math.max(Math.round(budgetObj.origCharCount * 1.8), 180);
           if (
             !isPreservePolicy &&
             !isTableCell &&
             typeof budgetObj?.origCharCount === 'number' &&
-            budgetObj.origCharCount >= 20 &&
-            plain.length > Math.max(Math.round(budgetObj.origCharCount * 2.2), 180)
+            budgetObj.origCharCount >= densityMinOrig &&
+            plain.length > densityLimit
           ) {
             warnings.push(
-              `${pageId} slot "${slotLabel}": DENSITY_OVER_TEMPLATE — ${plain.length} chars vs template baseline ~${budgetObj.origCharCount} chars (>2.2x); tighten phrasing to preserve visual breathing room`,
+              `${pageId} slot "${slotLabel}": DENSITY_OVER_TEMPLATE — ${plain.length} chars vs template baseline ~${budgetObj.origCharCount} chars (>${multiTextSlotCount >= 2 ? '1.6x' : '1.8x'}); tighten phrasing to preserve visual breathing room`,
             );
           }
           const wrapRes = measureCopyFitAgainstBudget(plain, budgetObj, rawSlotVal, fontRegistry);
@@ -532,12 +673,37 @@ export function runValidateCopy({
           );
         }
 
-        // ADR-036: Validate declared imageSlots — block invalid/unusable paths, keep empty slots warning-only (preserve native placeholders!)
-        const checkImageBinding = (slotLabel, rawVal) => {
+        // ADR-036 + ADR-060: Unified image slot contract matching autofix.mjs & resolve.mjs:
+        //   - `null`/`undefined` is valid ONLY on `optional: true` slots (prunes the optional node); required slots fail-fast with MISSING_REQUIRED_SLOT.
+        //   - `{ placeholder: true }` is the explicit authorized syntax to render a native replaceable placeholder frame.
+        const checkImageBinding = (slotLabel, rawVal, { optional = false, inRepeat = false, required = false } = {}) => {
+          const isExplicitPlaceholder = Boolean(rawVal && typeof rawVal === 'object' && rawVal.placeholder === true);
+          if (rawVal === undefined || rawVal === null || rawVal === '') {
+            if (optional) return;
+            if (inRepeat) {
+              errors.push(`${pageId} slot "${slotLabel}": MISSING_REQUIRED_SLOT — required repeat image slot is missing or null (pass an image path, or { "placeholder": true } when no real asset exists)`);
+              return;
+            }
+            if (required) {
+              // Already reported as MISSING_REQUIRED_SLOT in the requiredNorm check above
+              return;
+            }
+            if (totalUsableAssets > 0 && Number(p.imageSlotsNeeded || 0) > 0) {
+              warnings.push(`${pageId} slot "${slotLabel}": empty image slot will render as native replaceable placeholder`);
+            }
+            return;
+          }
+          if (isExplicitPlaceholder) {
+            if (totalUsableAssets > 0 && Number(p.imageSlotsNeeded || 0) > 0) {
+              warnings.push(`${pageId} slot "${slotLabel}": explicit { placeholder: true } will render as native replaceable placeholder`);
+            }
+            return;
+          }
           const imgSrc = typeof rawVal === 'string'
             ? rawVal.trim()
             : (rawVal && typeof rawVal === 'object' ? String(rawVal.src || rawVal.imageSrc || '').trim() : '');
           if (!imgSrc) {
+            if (optional) return;
             if (totalUsableAssets > 0 && Number(p.imageSlotsNeeded || 0) > 0) {
               warnings.push(`${pageId} slot "${slotLabel}": empty image slot will render as native replaceable placeholder`);
             }
@@ -551,14 +717,26 @@ export function runValidateCopy({
             return;
           }
           const assetRec = assetByAbsPath.get(absImg);
+          // ADR-062 (P0-3): Close the unmanifested local image backdoor — when asset_manifest.json exists,
+          // every non-template business image must be registered via collect-assets (--merge) and screened.
+          if (hasAssetManifest && !assetRec && !isTemplateInternalAsset(absImg)) {
+            errors.push(`${pageId} slot "${slotLabel}": UNMANIFESTED_ASSET_FORBIDDEN — "${imgSrc}" is not registered in asset_manifest.json; run collect-assets --merge to register and screen new images before binding`);
+            return;
+          }
           if (assetRec && assetRec.usable === false) {
             errors.push(`${pageId} slot "${slotLabel}": UNUSABLE_ASSET_REFERENCED — "${assetRec.filename || imgSrc}" is marked usable=false in asset_manifest.json`);
             return;
+          }
+          if (assetRec && pages.length >= 6 && !assetRec.sceneNote && assetRec.assetRole !== 'page_backdrop') {
+            warnings.push(`${pageId} slot "${slotLabel}": UNSCREENED_ASSET_NO_SCENENOTE — "${assetRec.filename || imgSrc}" has no visual sceneNote in asset_manifest.json; verify via contact sheet to prevent competitor/off-brand image leakage`);
           }
           const isHeroSlide = ['cover', 'section', 'ending'].includes(String(p.pageType || '').trim().toLowerCase());
           if (isHeroSlide && assetRec && assetRec.assetRole === 'reference_demo') {
             errors.push(`${pageId} slot "${slotLabel}": DEMO_ASSET_ON_HERO_PAGE — "${assetRec.filename || imgSrc}" is tagged assetRole=reference_demo and forbidden on cover/section/ending slides`);
             return;
+          }
+          if (!isHeroSlide && assetRec && assetRec.assetRole === 'page_backdrop') {
+            warnings.push(`${pageId} slot "${slotLabel}": PAGE_BACKDROP_ON_CONTENT_SLOT — "${assetRec.filename || imgSrc}" is a repeating PDF page backdrop; prefer real product/scene photos in content slots`);
           }
           const prevPages = imageUsageCounts.get(absImg) || [];
           if (!prevPages.includes(pageId)) prevPages.push(pageId);
@@ -568,15 +746,22 @@ export function runValidateCopy({
         for (const imgSpec of lockDoc.imageSlots || []) {
           const normImgSlot = normalizeSlotName(imgSpec.slot);
           if (!normImgSlot) continue;
+          const isOpt = Boolean(imgSpec.optional);
           if (imgSpec.inRepeat && normImgSlot.includes('.')) {
             const [repKey, subKey] = normImgSlot.split('.');
             const repVal = normSlotMap.get(repKey);
             const items = Array.isArray(repVal) ? repVal : (Array.isArray(repVal?.items) ? repVal.items : []);
             items.forEach((it, idx) => {
-              if (it && typeof it === 'object') checkImageBinding(`${repKey}[${idx}].${subKey}`, it[subKey]);
+              if (it && typeof it === 'object') {
+                checkImageBinding(`${repKey}[${idx}].${subKey}`, it[subKey], { optional: isOpt, inRepeat: true });
+              }
             });
           } else {
-            checkImageBinding(normImgSlot, normSlotMap.get(normImgSlot));
+            checkImageBinding(normImgSlot, normSlotMap.get(normImgSlot), {
+              optional: isOpt,
+              inRepeat: false,
+              required: requiredNorm.includes(normImgSlot),
+            });
           }
         }
       } catch {
@@ -584,15 +769,123 @@ export function runValidateCopy({
       }
     }
 
+    // ADR-062 (P1-2 + P1-3): Load optional sibling reference_slots.json (supports multi-card allRefSlots on lifted repeats)
+    const refTextsBySlot = new Map();
+    const pushRefText = (slotKey, text) => {
+      if (!slotKey || !text) return;
+      const arr = refTextsBySlot.get(slotKey) || [];
+      if (!arr.includes(text)) arr.push(text);
+      refTextsBySlot.set(slotKey, arr);
+    };
+    let slideRefTotalChars = Number(parsedLockDoc?.refTotalChars || 0);
+    const candidateRefSlotsFile = parsedLockDoc?.referenceSlotsPath || path.join(slideDir, 'reference_slots.json');
+    if (candidateRefSlotsFile && existsSync(candidateRefSlotsFile)) {
+      try {
+        const refDoc = JSON.parse(readFileSync(candidateRefSlotsFile, 'utf8'));
+        if (Number(refDoc?.refTotalChars) > 0) slideRefTotalChars = Number(refDoc.refTotalChars);
+        const rawByRefSlot = new Map();
+        for (const r of refDoc?.slots || []) {
+          if (r?.slot && r?.origText) rawByRefSlot.set(normalizeSlotName(r.slot), String(r.origText));
+        }
+        const bindings = parsedLockDoc?.referenceSlotBindings && typeof parsedLockDoc.referenceSlotBindings === 'object'
+          ? parsedLockDoc.referenceSlotBindings
+          : null;
+        if (bindings) {
+          for (const [lockedKey, b] of Object.entries(bindings)) {
+            const normLocked = normalizeSlotName(lockedKey);
+            const refKeys = Array.isArray(b?.allRefSlots) && b.allRefSlots.length > 0
+              ? b.allRefSlots
+              : (b?.refSlot ? [b.refSlot] : []);
+            for (const rk of refKeys) {
+              const fullOrig = rawByRefSlot.get(normalizeSlotName(rk));
+              if (fullOrig) pushRefText(normLocked, fullOrig);
+            }
+            if (!refTextsBySlot.has(normLocked) && b?.origTextPreview) {
+              pushRefText(normLocked, b.origTextPreview);
+            }
+          }
+        }
+        for (const [rk, rv] of rawByRefSlot.entries()) {
+          if (!refTextsBySlot.has(rk)) pushRefText(rk, rv);
+        }
+      } catch { /* ignore */ }
+    }
+
     const pageTexts = [];
     let pageNoteBracketCount = 0;
+    let hasTableContent = Boolean(parsedLockDoc?.tableSlots?.length > 0);
     for (const [k, v] of Object.entries(slotsObj)) {
+      if (v && typeof v === 'object' && (Array.isArray(v.rows) || Array.isArray(v.table?.rows))) {
+        hasTableContent = true;
+      }
       const txt = stripSemanticMarkup(flattenSlotText(v)).trim();
       if (!txt) continue;
       // Never scan filesystem paths as slide copy (prevents false positives on folder names like `小红书参考案例/`)
       const isFilePathVal = typeof v === 'string' && (/^(?:\/|[a-zA-Z]:\\)/.test(v.trim()) || /\.(?:png|jpe?g|webp|gif|svg)$/i.test(v.trim()));
+      if (!parsedLockDoc && hasAssetManifest) {
+        const rawImgPath = isFilePathVal
+          ? v.trim()
+          : (v && typeof v === 'object' ? String(v.src || v.imageSrc || '').trim() : '');
+        if (rawImgPath && /\.(?:png|jpe?g|webp|gif|svg)$/i.test(rawImgPath)) {
+          const absImg = path.isAbsolute(rawImgPath)
+            ? rawImgPath
+            : (existsSync(path.resolve(planDir, rawImgPath)) ? path.resolve(planDir, rawImgPath) : path.resolve(rawImgPath));
+          if (!isTemplateInternalAsset(absImg) && !assetByAbsPath.has(absImg)) {
+            errors.push(`${pageId} slot "${k}": UNMANIFESTED_ASSET_FORBIDDEN — "${rawImgPath}" is not registered in asset_manifest.json; run collect-assets --merge before binding`);
+          }
+        }
+      }
       if (!isFilePathVal) {
         pageTexts.push(txt);
+        const normSlotKey = normalizeSlotName(k);
+        const checkRefLeakPair = (label, candidateTxt, refOrigText) => {
+          if (!refOrigText || !candidateTxt || isPreservePolicy) return;
+          const origNorm = normalizeForLeakMatch(refOrigText);
+          const newNorm = normalizeForLeakMatch(candidateTxt);
+          if (origNorm.length >= 10 && newNorm.length >= 10) {
+            const lcs = newNorm === origNorm ? newNorm : findLongestCommonSubstring(origNorm, newNorm);
+            const overlap4 = origNorm.length >= 16 ? fourGramOverlapRatio(origNorm, newNorm) : 0;
+            if (newNorm === origNorm || lcs.length >= 12 || (origNorm.length >= 16 && overlap4 >= 0.55)) {
+              const probe = lcs.length >= 10 ? lcs : newNorm;
+              if (!briefPlanNorm.includes(probe)) {
+                errors.push(
+                  `${pageId} slot "${label}": REFERENCE_COPY_VERBATIM_LEAK — copy mirrors reference template wording ("${probe.slice(0, 28)}") absent from brief.md/pages.json; rewrite into target client content`,
+                );
+              }
+            }
+          }
+          const refNums = extractUnitNumbers(refOrigText);
+          if (refNums.length > 0) {
+            const newNumSet = new Set(extractUnitNumbers(candidateTxt).map((x) => x.norm));
+            const seenLeakNum = new Set();
+            for (const rn of refNums) {
+              if (!newNumSet.has(rn.norm) || briefPlanNumSet.has(rn.norm) || seenLeakNum.has(rn.norm)) continue;
+              seenLeakNum.add(rn.norm);
+              const msg = `${pageId} slot "${label}": REFERENCE_NUMBER_LEAK — unit figure "${rn.raw}" matches reference template and is absent from brief.md/pages.json/metricsLedger; verify or replace with target data`;
+              if (strictBudgets) errors.push(msg);
+              else warnings.push(msg);
+            }
+          }
+        };
+        const directRefList = refTextsBySlot.get(normSlotKey) || null;
+        if (directRefList) {
+          for (const refOrig of directRefList) checkRefLeakPair(k, txt, refOrig);
+        } else {
+          const repItems = Array.isArray(v) ? v : (v && typeof v === 'object' && Array.isArray(v.items) ? v.items : null);
+          if (repItems) {
+            repItems.forEach((it, idx) => {
+              if (!it || typeof it !== 'object') return;
+              for (const [subK, subV] of Object.entries(it)) {
+                const subRefList = refTextsBySlot.get(`${normSlotKey}.${subK}`);
+                if (!subRefList || subRefList.length === 0) continue;
+                const subTxt = stripSemanticMarkup(flattenSlotText(subV)).trim();
+                for (const subRef of subRefList) {
+                  checkRefLeakPair(`${k}[${idx}].${subK}`, subTxt, subRef);
+                }
+              }
+            });
+          }
+        }
         if (!isPreservePolicy) {
           const slop = txt.match(COPY_SLOP_RE);
           if (slop) {
@@ -606,6 +899,10 @@ export function runValidateCopy({
           if (metaHit) {
             warnings.push(`${pageId} slot "${k}": META_NOTE_LEAK ("${metaHit[0]}") — strip internal production/design parenthetical from client-facing slide`);
           }
+          const govDateHit = txt.match(INTERNAL_DATE_GOV_RE);
+          if (govDateHit) {
+            errors.push(`${pageId} slot "${k}": INTERNAL_DATE_GOVERNANCE_LEAK ("${govDateHit[0].trim()}") — strip internal revision/compliance date notes from client-facing copy`);
+          }
           const bracketHits = txt.match(NOTE_BRACKET_RE);
           if (bracketHits) pageNoteBracketCount += bracketHits.length;
         }
@@ -618,6 +915,17 @@ export function runValidateCopy({
       mdLines.push(`- **${normalizeSlotName(k)}**：${txt.replace(/\n+/g, ' / ')}`);
     }
     if (!isPreservePolicy) {
+      const slideNonWsChars = pageTexts.join('').replace(/\s+/g, '').length;
+      const isContentSlide = String(p.pageType || 'content').trim().toLowerCase() === 'content';
+      if (isContentSlide && !hasTableContent) {
+        const hardWallLimit = Math.max(380, Math.round(slideRefTotalChars * 1.15));
+        const warnWallLimit = Math.max(280, Math.round(slideRefTotalChars * 1.05));
+        if (slideNonWsChars > hardWallLimit) {
+          errors.push(`${pageId}: SLIDE_TEXT_WALL — ${slideNonWsChars} on-slide chars exceeds ${hardWallLimit}-char hard limit (target <=220–260 chars); move narrative prose to speakerNotes`);
+        } else if (slideNonWsChars > warnWallLimit) {
+          warnings.push(`${pageId}: SLIDE_TEXT_WALL — ${slideNonWsChars} on-slide chars exceeds ${warnWallLimit}-char editorial ceiling (target <=220–260 chars); tighten prose for clean scannability`);
+        }
+      }
       if (pageNoteBracketCount >= 2) {
         warnings.push(`${pageId}: NOTE_BRACKET_OVERUSE — ${pageNoteBracketCount} "【...】" note brackets on one slide; replace with clean typographic hierarchy`);
       }
@@ -654,6 +962,25 @@ export function runValidateCopy({
         warnings.push(
           `CLICHE_REPETITION: crutch buzzword "${tok}" repeated across ${pSet.size} slides (${[...pSet].join(', ')}); replace with concrete client-specific facts`,
         );
+      }
+    }
+
+    // ADR-062 (P2-2): Detect stray bracket-numbered slide titles like "[4] 节点营销..." when deck is NOT sequentially numbered [1]..[N]
+    const prefixedTitles = [];
+    for (const s of auditSlides) {
+      const m = String(s.title || '').trim().match(ORPHAN_BRACKET_TITLE_RE);
+      if (m) prefixedTitles.push({ pageId: s.pageId, num: Number(m[1]), prefix: m[0].trim(), title: s.title });
+    }
+    if (prefixedTitles.length > 0) {
+      const isSequential = prefixedTitles.length >= 3
+        && prefixedTitles[0].num === 1
+        && prefixedTitles.every((item, idx) => item.num === idx + 1);
+      if (!isSequential) {
+        for (const item of prefixedTitles) {
+          errors.push(
+            `${item.pageId}: ORPHAN_TITLE_PREFIX_LEAK — slide title starts with stray bracket prefix "${item.prefix}" ("${item.title.slice(0, 32)}"); strip outline index brackets from client-facing titles`,
+          );
+        }
       }
     }
   }

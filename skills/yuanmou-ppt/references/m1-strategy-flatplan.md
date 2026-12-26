@@ -1,13 +1,14 @@
 # M1 策略总监 Hannah：纯文本翻 ≥3 套成熟方案借壳拼大纲与缺口反哺（`m1-strategy-flatplan.md` · v1.0.0）
 
-> **岗位自包含手册**：执行 M1 仅需本手册，无需读取 `ir-contracts.md` 或翻阅源码。**本阶段 100% 纯文本作业（零拉图、零视觉定调、M2/M3 不介入）**。所有过程产物统一落盘在 **`YuanMouPPT/`** 目录。
+> **岗位自包含手册**：执行 M1 仅需本手册，无需读取 `ir-contracts.md` 或翻阅源码。**本阶段 100% 纯文本作业（零拉图、零视觉定调、M2/M3 不介入）**。所有过程产物统一落盘在 **`YuanMouPPT/`** 目录。**单出口交付纪律**：本岗仅属后台内勤，只落盘契约文件并向阿康汇报路径，严禁直接面向客户发言或呈递任何文件。
 
 ## 岗位目标与硬门禁（先借章骨架防手搓，再落逐页）
 1. **硬门禁：全案（`>= 6` 页）必须至少检索 ≥3 套同类参考方案，并先定「章级骨架 `structurePlan`」（ADR-020 / ADR-043）**：
    - **Step A｜先准确定场景并锁定方案骨架（整案主干或按章嫁接）**：**场景归类以具体业务内容优先于“比稿/竞标/提案”壳词**（小红书/抖音/美妆种草比稿一律标 `seeding`、线下活动标 `event`、新品发布标 `product`、复盘报告标 `data`，仅全渠道整合营销品牌全案才标 `pitch`）。先用 `search-ref-decks --scenario <场景>` 召回**同类场景**成熟方案，再对至少 **3 套不同 `deckHash`** 跑 `ref-deck-outline`——**先横向对比各套返回的 `chapters[]` 章级骨架树**，结合客户 Brief 拍定顶层 `structurePlan`：
      - `whole_deck`（整套主干借壳，按 Brief 裁剪局部）、`backbone_plus_graft`（选 1 套当主干骨架 + 某几章直接嫁接其他参考方案的强章节）、`chapter_stitch`（跨多套成熟方案按章拼装）、或 `user_outline`（仅当客户自带完整详版大纲 `copyPolicy: "preserve"` 时允许）；
      - 必须在 `structurePlan.chapters[]` 逐章写明本案章节、`sourceDeckHash`、`sourceChapter` 与结合 Brief 的取舍适配；`validate-plan` 硬校验 `borrowedDecks >= 3` 且 `structurePlan` 完整，缺项直接打回，并按项目语言以 `--outline-out` 自动将章骨架表与逐页明细合一落盘（中文 `YuanMouPPT/方案大纲.md` / 英文 `YuanMouPPT/Proposal_Outline.md`，不再另出冗余 `ref_decks_summary.md`；纯离线可设 `"offlineMode": true`）。
-   - **薄 Brief 深读原件（ADR-025）**：若客户 Brief 极薄，对最契合的 1–2 套带 `sourceFileId` 参考方案跑 `fetch-ref-source` 抽纯文本落盘 `YuanMouPPT/refs_source/<hash>_text.md` 深读玩法与策略细节，再用客户事实彻底重写。
+   - **参考案骨架与正文深读（ADR-025 / ADR-062）**：`ref-deck-outline` 在 `<=14KB` 紧凑输出内自动携带 7 列结构字段（`archetype / rawLayout / textSlots / imageSlots / stageCount / diagramFamily / diagramLabels`），可直接反哺章节与每页结构（兼容私有库与公共体验库）；**整案（`>=6` 页）默认对最契合的 1–2 套参考方案调用 `fetch-ref-source`**（默认输出 `<=16KB` 去页眉页脚的精简策略摘要 `YuanMouPPT/refs_source/<hash>_text.md`，加 `--full` 抽全文；若当前库无 `sourceFileId` 或未挂载源件下载器则自动友好回退 `ref-deck-outline`，不中断流程），吃透高分方案的说服链路、情绪递进与玩法机制后再用客户事实彻底重写。
+   - **Brief 必交项核对（`briefDeliverables[]`）**：凡客户 Brief 明确点名的核心交付模块（如案例拆解/达人矩阵/预算排期/风险预案），写入 `pages.json` 顶层 `briefDeliverables: [{ requirement, mappedPageIds }]`（主动裁剪须写 `explicitlyRemovedReason`），`validate-plan` 硬校验零漏项（`BRIEF_DELIVERABLE_UNMAPPED`）并在 `方案大纲.md` 顶部自动生成核对表。
 2. **Step B｜吃透用户自有素材并按章落逐页（严禁乱贴单页 `borrowedFrom`！）**：
    - **用户本地调研/案例/前作具名落地（ADR-043）**：凡用户提供参考案例目录/索引文档（如小红书案例索引、客户调研文档）或旧案大纲 `prev_deck_outline.json`，**必须将其中的具名玩法、关键尺寸/参数、亮点案例直接具名落地到对应章节页面**，严禁泛化成空洞抽象套话或漏采！
    - **防伪借鉴纪律**：每页 `borrowedFrom` 必须真实对应**该章所借参考方案中逻辑/页型确实匹配的页面**；凡按 Brief 新增的原创页一律如实标 `borrowMode: "original"`（不填乱凑的 `contentPageId`），**严禁事后把毫不相干的参考页（如拿时间表贴游戏矩阵、拿户外大合照贴分组机制）硬塞进 `borrowedFrom` 污染下游 M2 选版池**！
@@ -31,8 +32,8 @@ node <SKILL_DIR>/scripts/deck_cli.mjs search-ref-decks \
 # 2. 纯文本查看至少 3 套参考方案的章级骨架树 chapters[] 与紧凑逐页标题链
 node <SKILL_DIR>/scripts/deck_cli.mjs ref-deck-outline --deck <full_sha256_or_prefix>
 
-# 2b. 薄 Brief 按需深读 1–2 套最契合参考方案原件纯文本（自动落盘 YuanMouPPT/refs_source/<hash>_text.md）
-node <SKILL_DIR>/scripts/deck_cli.mjs fetch-ref-source --deck <full_sha256_or_prefix> --out YuanMouPPT/refs_source
+# 2b. 深读最契合 1–2 套参考方案原件纯文本（默认产出 <=16KB 精简策略摘要；加 --full 抽全文；无源件时优雅回退）
+node <SKILL_DIR>/scripts/deck_cli.mjs fetch-ref-source --deck <full_sha256_or_prefix> --out YuanMouPPT/refs_source [--full]
 
 # 3. 校验 YuanMouPPT/pages.json（硬检 >=3 套方案 + structurePlan 章骨架 + 按语言落盘大纲）
 node <SKILL_DIR>/scripts/deck_cli.mjs validate-plan \
@@ -45,8 +46,8 @@ node <SKILL_DIR>/scripts/deck_cli.mjs audit-gaps \
 ```
 
 ## 输出契约 `YuanMouPPT/pages.json`（`schemaVersion: "2.3"`）
-- 顶层：`copyPolicy`（`distill|preserve`）、`deckScenario`、`metricsLedger`（中文指标名）、`borrowedDecks`（全案硬门禁 **≥3 套不同 `deckHash`**，每项含 `deckHash`/`fileName`/`usage`）、**`structurePlan`**（`{ mode: "whole_deck|backbone_plus_graft|chapter_stitch|user_outline", backboneDeckHash?, chapters: [{ section, sourceDeckHash?, sourceChapter, adaptation }] }`）、可选 `authorizedGaps`。
-- 单页 `pages[]`：`pageId`、`slideIndex`、`section`、`pageType`（`cover|agenda|section|content|appendix|ending`）、`pageRole`（`洞察诊断|策略规划|实操执行|内容示例|案例与资源|结案复盘`）、`archetype`（`hero_statement|matrix_grid|process_pipeline|event_rundown|comparison_table|layered_architecture|funnel_flow|ecosystem_flow|evidence_showcase`；注意 `layered_architecture` 仅用于系统/分层金字塔架构，活动概况用 `matrix_grid`、空间动线用 `process_pipeline`，非表格双栏图文对比标 `matrix_grid`）、`diagramFamily`（`flow|timeline|matrix|comparison|hierarchy|funnel|cycle`）、`logicType`（优先英文 `parallel|process|timeline|comparison|hierarchy`）、`keywords`（3–5 个结构/场景词）、`title`、`coreMessage`、`hardEntities`、`onSlideNodes`、`topology`（`{ nodeCount, weightMode, verticalLayers, usesTable }`）、`imageSlotsNeeded`（**必须是非负整数 `0/1/2...`，严禁写成数组**）、`missingData`、`missingImages`、`borrowedFrom`（`borrowMode`: `whole_deck|frame_and_logic|title_rhythm|original`）、`speakerNotes`（`<= 300` 字）。
+- 顶层：`copyPolicy`（`distill|preserve`）、`deckScenario`、`metricsLedger`（中文指标名）、`borrowedDecks`（全案硬门禁 **≥3 套不同 `deckHash`**，每项含 `deckHash`/`fileName`/`usage`）、**`structurePlan`**（`{ mode: "whole_deck|backbone_plus_graft|chapter_stitch|user_outline", backboneDeckHash?, chapters: [{ section, sourceDeckHash?, sourceChapter, adaptation }] }`）、推荐 `briefDeliverables`（`[{ requirement, mappedPageIds, explicitlyRemovedReason? }]`）、可选 `authorizedGaps`。
+- 单页 `pages[]`：`pageId`、`slideIndex`、`section`、`pageType`（`cover|agenda|section|content|appendix|ending`）、`pageRole`（`洞察诊断|策略规划|实操执行|内容示例|案例与资源|结案复盘`）、`archetype`（`hero_statement|matrix_grid|process_pipeline|event_rundown|comparison_table|layered_architecture|funnel_flow|ecosystem_flow|evidence_showcase`；注意 `layered_architecture` 仅用于系统/分层金字塔架构，活动概况用 `matrix_grid`、空间动线用 `process_pipeline`，非表格双栏图文对比标 `matrix_grid`）、`diagramFamily`（`flow|timeline|matrix|comparison|hierarchy|funnel|cycle`）、`logicType`（优先英文 `parallel|process|timeline|comparison|hierarchy`）、`keywords`（3–5 个结构/场景词）、`title`、`coreMessage`、`hardEntities`、`onSlideNodes`、`topology`（`{ nodeCount, weightMode, verticalLayers, usesTable }`）、`imageSlotsNeeded`（**必须是非负整数 `0/1/2...`，严禁写成数组；纯表格/排期/报价/方法论/漏斗/金字塔/KFS/关键词/Roadmap 等结构页一律标 `0`，仅确需放实拍/截图/产品图的页面标 `>=1`**）、`missingData`、`missingImages`、`borrowedFrom`（`borrowMode`: `whole_deck|frame_and_logic|title_rhythm|original`）、`speakerNotes`（`<= 300` 字）。
 
 ## 交接产物（中文用中文名，英文用 `Proposal_Outline.md` / `Open_Questions.md`）
 - **首轮确认**：`YuanMouPPT/方案大纲.md`（顶部含章级骨架表 + 逐页明细）+ `YuanMouPPT/待确认缺口清单.md` 交阿康呈用户拍板。

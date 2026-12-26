@@ -107,7 +107,7 @@ function renderChartSvg(node) {
     const r = Math.min(box.wPx, box.hPx) * 0.38;
     const vals = series[0]?.values || [];
     const total = vals.reduce((a, b) => a + Math.max(0, b), 0) || 1;
-    const palette = ['#2563EB', '#0EA5E9', '#10B981', '#F59E0B', '#EF4444', '#8B5CF6'];
+    const fallbackPalette = ['#2563EB', '#0EA5E9', '#10B981', '#F59E0B', '#EF4444', '#8B5CF6'];
     let angle = -Math.PI / 2;
     vals.forEach((v, idx) => {
       const slice = (Math.max(0, v) / total) * Math.PI * 2;
@@ -116,12 +116,15 @@ function renderChartSvg(node) {
       const x2 = cx + r * Math.cos(angle + slice);
       const y2 = cy + r * Math.sin(angle + slice);
       const large = slice > Math.PI ? 1 : 0;
-      const color = palette[idx % palette.length];
+      const color = Array.isArray(node.sliceColors) && node.sliceColors[idx]
+        ? rgbaCss(node.sliceColors[idx])
+        : fallbackPalette[idx % fallbackPalette.length];
       out.push(`<path d="M${cx} ${cy} L${x1.toFixed(1)} ${y1.toFixed(1)} A${r} ${r} 0 ${large} 1 ${x2.toFixed(1)} ${y2.toFixed(1)} Z" fill="${color}"/>`);
       angle += slice;
     });
     if (chartType === 'doughnut') {
-      out.push(`<circle cx="${cx}" cy="${cy}" r="${(r * 0.55).toFixed(1)}" fill="#FFFFFF"/>`);
+      const holeRatio = Math.max(0.1, Math.min(0.85, (Number(node.holeSize) || 55) / 100));
+      out.push(`<circle cx="${cx}" cy="${cy}" r="${(r * holeRatio).toFixed(1)}" fill="#FFFFFF"/>`);
     }
     return out.join('');
   }

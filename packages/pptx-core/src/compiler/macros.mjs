@@ -395,20 +395,21 @@ export function expandConcentricNode(node, binding = undefined) {
         runs: [{ text: String(ringDetail), fontSize: 11.5, color: 'theme:textSecondary' }],
       });
     }
+    // ADR-062 (P1-1): Borderless-first macro callout — omit stroke unless explicitly requested via calloutStroke
     children.push({
       id: `${node.id}__callout_${i}`,
       name: `${node.id}_说明卡_${i + 1}`,
       type: 'shape',
       preset: 'roundRect',
-      radius: 8,
+      radius: 6,
       rect: {
         x: round2(calloutX),
         y: round2(cardY),
         w: round2(calloutW),
         h: round2(cardH),
       },
-      fill: 'theme:surface',
-      stroke: { color, width: 1.2 },
+      fill: merged.calloutFill || 'theme:surface',
+      ...(merged.calloutStroke && merged.calloutStroke !== 'none' ? { stroke: { color: merged.calloutStroke, width: 1.2 } } : {}),
       padding: { top: 8, right: 12, bottom: 8, left: 12 },
       vAlign: 'middle',
       paragraphs: cardParas,
@@ -1031,15 +1032,16 @@ export function expandPyramidNode(node, binding = undefined) {
         });
       }
 
+      // ADR-062 (P1-1): Borderless-first pyramid callout — omit stroke unless explicitly requested via calloutStroke
       children.push({
         id: `${node.id}__callout_${i}`,
         name: `${node.id}_说明卡_${i + 1}`,
         type: 'shape',
         preset: 'roundRect',
-        radius: 8,
+        radius: 6,
         rect: { x: calloutX, y: round2(rect.y + y0), w: calloutW, h: tierH },
         fill: merged.calloutFill || '#F8FAFC',
-        stroke: { color: merged.calloutStroke || '#E2E8F0', width: 1 },
+        ...(merged.calloutStroke && merged.calloutStroke !== 'none' ? { stroke: { color: merged.calloutStroke, width: 1 } } : {}),
         vAlign: 'middle',
         padding: [8, 14, 8, 14],
         paragraphs: cardParagraphs,
@@ -1189,15 +1191,16 @@ export function expandFunnelNode(node, binding = undefined) {
         });
       }
 
+      // ADR-062 (P1-1): Borderless-first funnel callout — omit stroke unless explicitly requested via calloutStroke
       children.push({
         id: `${node.id}__callout_${i}`,
         name: `${node.id}_说明卡_${i + 1}`,
         type: 'shape',
         preset: 'roundRect',
-        radius: 8,
+        radius: 6,
         rect: { x: calloutX, y: round2(rect.y + y0), w: calloutW, h: stageH },
         fill: merged.calloutFill || '#F8FAFC',
-        stroke: { color: merged.calloutStroke || '#E2E8F0', width: 1 },
+        ...(merged.calloutStroke && merged.calloutStroke !== 'none' ? { stroke: { color: merged.calloutStroke, width: 1 } } : {}),
         vAlign: 'middle',
         padding: [8, 14, 8, 14],
         paragraphs: cardParagraphs,
