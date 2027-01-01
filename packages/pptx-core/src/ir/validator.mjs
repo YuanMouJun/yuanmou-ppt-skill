@@ -13,6 +13,7 @@ const CN_PAGE_TYPE_ALIASES = {
   '正文页': 'content',
   '内容页': 'content',
   '封底': 'ending',
+  '致谢': 'ending',
   '尾页': 'ending',
   '附录': 'content',
   '附录页': 'content',
@@ -215,6 +216,17 @@ export function validatePagesPlan(plan) {
   }
   if (plan.copyPolicy !== 'distill' && plan.copyPolicy !== 'preserve') {
     errors.push(`pages.json copyPolicy must be "distill" or "preserve"`);
+  }
+  if (plan.metricsLedger !== undefined && plan.metricsLedger !== null) {
+    if (Array.isArray(plan.metricsLedger) || typeof plan.metricsLedger !== 'object') {
+      errors.push('INVALID_METRICS_LEDGER: pages.json metricsLedger must be a flat key-value object (e.g. { "全年预算": "900万元" }), not an array or primitive');
+    } else {
+      for (const [k, v] of Object.entries(plan.metricsLedger)) {
+        if (v !== null && v !== undefined && typeof v !== 'string' && typeof v !== 'number') {
+          errors.push(`INVALID_METRICS_LEDGER: metricsLedger["${k}"] must be a string or number scalar, got ${Array.isArray(v) ? 'array' : typeof v}`);
+        }
+      }
+    }
   }
   if (!Array.isArray(plan.pages) || plan.pages.length === 0) {
     errors.push('pages.json must contain a non-empty pages array');

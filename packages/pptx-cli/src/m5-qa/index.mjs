@@ -10,6 +10,7 @@ import {
   parseFidelityReport as parseBaseFidelityReport,
   evaluateBlindEvalTrigger as evaluateBaseBlindEvalTrigger,
 } from '../shared/fidelity-helpers.mjs';
+import { evaluateMechanicalAuditBlockers } from '../shared/skeleton-integrity.mjs';
 
 export const BLIND_EVAL_STANDARD = Object.freeze({
   minScore: 80,
@@ -115,15 +116,32 @@ export function runQaAudit({
     requirePriorHistoryForRound2: requirePriorHistory,
     hasPriorFailedReceipt,
   });
+  // ADR-071 / ADR-076: Enforce single-source mechanical fidelity ceiling from sibling `qa/audit_telemetry.json`
+  const mechanicalBlockers = [];
+  const telemetryPath = path.join(path.dirname(absPath), 'qa', 'audit_telemetry.json');
+  if (existsSync(telemetryPath)) {
+    try {
+      const tel = JSON.parse(readFileSync(telemetryPath, 'utf8'));
+      const mfa = tel?.mechanicalFidelityAudit;
+      if (mfa) {
+        mechanicalBlockers.push(...evaluateMechanicalAuditBlockers(mfa));
+      }
+    } catch { /* ignore unparseable telemetry */ }
+  }
+  const finalReasons = [...(parsed.reasons || []), ...mechanicalBlockers];
+  const finalPassed = parsed.passed && mechanicalBlockers.length === 0;
   // ADR-034: Record lightweight failed receipt when qa-audit rejects a round so legitimate Round 2 circuit-breaker flows close cleanly.
-  if (!parsed.passed && optsWriteReceiptSafe(absPath, parsed)) {
+  if (!finalPassed && optsWriteReceiptSafe(absPath, { ...parsed, passed: finalPassed, reasons: finalReasons })) {
     // receipt written silently to qa/history/
   }
   return {
-    ok: parsed.passed,
+    ok: finalPassed,
     role: 'm5-qa-director',
     fidelityPath: absPath,
     ...parsed,
+    passed: finalPassed,
+    reasons: finalReasons,
+    ...(mechanicalBlockers.length > 0 ? { mechanicalBlockers } : {}),
   };
 }
 

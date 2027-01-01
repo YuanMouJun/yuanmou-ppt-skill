@@ -241,7 +241,7 @@ test('ADR-060 #2: vector-extractor schema fixes, Stage 3A normalizer, Guardrails
           ...parsed.slideIr.nodes,
           { id: 'bg1', type: 'image', src: 'assets/bg.png', rect: { x: 0, y: 0, w: 1280, h: 720 } },
           { id: 'mid1', type: 'image', src: 'assets/mid.png', rect: { x: 740, y: 140, w: 440, h: 320 } },
-          ...Array.from({ length: 14 }, (_, i) => ({
+          ...Array.from({ length: 30 }, (_, i) => ({
             id: `tiny_${i}`,
             type: 'image',
             src: 'assets/tiny.png',
@@ -269,7 +269,7 @@ test('ADR-060 #2: vector-extractor schema fixes, Stage 3A normalizer, Guardrails
     assert.equal(norm.report.imageSlotCount, 1, 'mid-size image must become placeholder photo slot');
     const photoSlot = norm.layout.nodes.find((n) => n.slot === 'img_1');
     assert.equal(photoSlot.placeholder, true);
-    assert.ok(norm.report.warnings.some((w) => w.includes('SKIPPED_EXCESS_TINY_RASTERS')), 'must drop >12 tiny rasters');
+    assert.ok(norm.report.warnings.some((w) => w.includes('SKIPPED_EXCESS_TINY_RASTERS')), 'must drop >28 tiny rasters');
     const textSlots = norm.layout.nodes.filter((n) => n.type === 'textbox');
     assert.equal(textSlots.length, 2);
     for (const ts of textSlots) {

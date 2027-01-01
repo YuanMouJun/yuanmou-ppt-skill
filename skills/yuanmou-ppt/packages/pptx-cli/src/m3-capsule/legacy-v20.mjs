@@ -247,14 +247,19 @@ export async function runLegacyV20Command({
   }
 
   if (cmd === 'inspect-ref') {
-    const inPath = String(flags.in || '');
+    const inPath = String(flags.in || flags.ref || '');
     const outDir = String(flags.out || 'YuanMouPPT/ref-inspect');
     if (!inPath) throw new Error('inspect-ref requires --in <image-file-or-dir> --out <dir>');
     const crops = parseCropsFlag(flags.crops ? String(flags.crops) : '');
+    const eraseBoxes = parseAvoidBoxesFlag(flags.erase ? String(flags.erase) : '');
+    const saveCrops = Boolean(flags['save-crops']);
+    const cleanBackdrop = Boolean(flags['clean-backdrop']);
+    const targetHex = flags['target-hex'] ? String(flags['target-hex']) : null;
+    const noDefaultCrops = Boolean(flags['no-default-crops']);
     const targets = existsSync(inPath) && readdirSyncSafe(inPath)
       ? readdirSync(inPath).filter((f) => /\.(png|jpe?g|webp)$/i.test(f)).sort().map((f) => path.join(inPath, f))
       : [inPath];
-    const reports = targets.map((p) => inspectRefImage(p, outDir, { crops }));
+    const reports = targets.map((p) => inspectRefImage(p, outDir, { crops, saveCrops, cleanBackdrop, eraseBoxes, targetHex, noDefaultCrops }));
     const out = { ok: true, count: reports.length, reports };
     console.log(JSON.stringify(out, null, 2));
     return out;

@@ -9,7 +9,7 @@ import { existsSync } from 'node:fs';
 import path from 'node:path';
 import { isDirectCliRun, parseFidelityReport, evaluateBlindEvalTrigger, resolveAutoMasterLockPath } from '../shared/fidelity-helpers.mjs';
 export { parseFidelityReport, evaluateBlindEvalTrigger, resolveAutoMasterLockPath };
-const MULTI_FLAGS = new Set(['dir', 'in', 'docx', 'pptx', 'pdf']);
+const MULTI_FLAGS = new Set(['dir', 'in', 'docx', 'pptx', 'pdf', 'graft']);
 function parseArgs(argv) {
   const cmd = argv[0] || 'help';
   const flags = {};
@@ -61,24 +61,8 @@ export async function runCli(argv = process.argv.slice(2)) {
     if (cmd === 'screen-assets') return emit(m0.runScreenAssets({ manifestPath: String(flags.manifest || flags.in || 'YuanMouPPT/asset_manifest.json'), drop: flags.drop || '', keep: flags.keep || '', demo: flags.demo || '', reason: flags.reason ? String(flags.reason) : null, note: flags.note ? String(flags.note) : null, notesJsonPath: flags['notes-json'] ? String(flags['notes-json']) : null, notes: flags.notes ? String(flags.notes) : null, summaryOutPath: flags['summary-out'] ? String(flags['summary-out']) : null }));
     return emit(await m0.runCollectAssets({ dirs: [...(multi.dir || []), ...(multi.in || [])], docxFiles: multi.docx || [], pptxFiles: multi.pptx || [], pdfFiles: multi.pdf || [], outPath: flags.out ? String(flags.out) : (flags.merge ? String(flags.merge) : 'YuanMouPPT/asset_manifest.json'), mergePath: flags.merge ? String(flags.merge) : null, extractOutline: Boolean(flags['extract-outline']), outlineOutPath: flags['outline-out'] ? String(flags['outline-out']) : null, summaryOutPath: flags['summary-out'] ? String(flags['summary-out']) : null, contactSheet: Boolean(flags['contact-sheet']) }));
   }
-  if (cmd === 'search-ref-decks' || cmd === 'ref-deck-outline' || cmd === 'fetch-ref-source') {
-    const m1 = await import('../m1-strategy/index.mjs');
-    const forcePublicTrial = Boolean(flags['public-trial']) || process.env.YUANMOU_PUBLIC_TRIAL === '1';
-    if (cmd === 'search-ref-decks') return emit(await m1.runSearchRefDecks({ dbPath: String(flags.db || ''), query: String(flags.query || flags.keywords || ''), topic: flags.topic ? String(flags.topic) : null, scenario: flags.scenario ? String(flags.scenario) : null, minPages: flags['min-pages'] ? Number(flags['min-pages']) : 4, limit: flags.limit ? Number(flags.limit) : 8, forcePublicTrial }));
-    if (cmd === 'ref-deck-outline') {
-      const fullRes = await m1.runRefDeckOutline({ dbPath: String(flags.db || ''), deckHash: String(flags.deck || flags['deck-hash'] || ''), compact: !flags.full, forcePublicTrial });
-      console.log(JSON.stringify(flags.full ? fullRes : { ok: fullRes.ok, mode: fullRes.mode, compact: true, structureOnlyNotice: fullRes.structureOnlyNotice, deckHash: fullRes.deckHash, fileName: fullRes.fileName, ...(fullRes.sourceFileId ? { sourceFileId: fullRes.sourceFileId } : {}), slideCount: fullRes.slideCount, chapters: fullRes.chapters, outlineLines: fullRes.outlineLines, pages: fullRes.pages }, null, 2));
-      return fullRes;
-    }
-    return emit(await m1.runFetchRefSource({ dbPath: String(flags.db || ''), deckHash: String(flags.deck || flags['deck-hash'] || ''), outDir: flags.out ? String(flags.out) : 'YuanMouPPT/refs_source', localFilePath: flags.file ? String(flags.file) : null, maxPages: flags['max-pages'] ? Number(flags['max-pages']) : 35, full: Boolean(flags.full), forcePublicTrial }), true);
-  }
-  if (cmd === 'validate-plan') {
-    const { runValidatePlan } = await import('../m1-strategy/index.mjs');
-    return emit(runValidatePlan({ planPath: String(flags.plan || 'YuanMouPPT/pages.json'), minRefDecks: flags['min-ref-decks'] ? Number(flags['min-ref-decks']) : 3, allowFewRefs: Boolean(flags.offline || flags['allow-few-refs']), outlineOutPath: flags['outline-out'] ? String(flags['outline-out']) : null }), true);
-  }
-  if (cmd === 'audit-gaps') {
-    const { runAuditGaps } = await import('../m1-strategy/index.mjs');
-    return emit(runAuditGaps({ planPath: String(flags.plan || 'YuanMouPPT/pages.json'), assetsPath: flags.assets ? String(flags.assets) : 'YuanMouPPT/asset_manifest.json', outPath: flags.out ? String(flags.out) : 'YuanMouPPT/gaps_report.json', mdOutPath: flags['md-out'] ? String(flags['md-out']) : null, summaryOutPath: flags['summary-out'] ? String(flags['summary-out']) : null }));
+  if (cmd === 'search-ref-decks' || cmd === 'ref-deck-outline' || cmd === 'fetch-ref-source' || cmd === 'scaffold-plan' || cmd === 'validate-plan' || cmd === 'audit-gaps') {
+    return (await import('../m1-strategy/index.mjs')).runM1Cli(cmd, flags, multi, emit);
   }
   if (cmd === 'plan-workers') {
     const { runPlanWorkers } = await import('../m3-capsule/workers.mjs');
@@ -89,7 +73,7 @@ export async function runCli(argv = process.argv.slice(2)) {
     const contractPath = String(flags.deck || flags.contract || defaultDeckFile('deck_contract.json'));
     const layoutPath = String(flags.layout || '');
     if (!layoutPath) throw new Error('lock-layout requires --layout <layout.json>');
-    return emit(await runLockLayout({ contractPath, layoutPath, outLockPath: flags.out ? String(flags.out) : null, pageId: flags.page ? String(flags.page) : null, refPng: flags.ref ? String(flags.ref) : null, refDir: flags['ref-dir'] ? String(flags['ref-dir']) : null, qaDir: flags['qa-dir'] ? String(flags['qa-dir']) : null, renderPreview: Boolean(flags.compare || flags.render), dbPath: flags.db ? String(flags.db) : null }), true);
+    return emit(await runLockLayout({ contractPath, layoutPath, outLockPath: flags.out ? String(flags.out) : null, pageId: flags.page ? String(flags.page) : null, refPng: flags.ref ? String(flags.ref) : null, refDir: flags['ref-dir'] ? String(flags['ref-dir']) : null, qaDir: flags['qa-dir'] ? String(flags['qa-dir']) : null, renderPreview: flags['no-compare'] ? false : (flags.compare || flags.render || flags.xray ? true : 'auto'), xray: Boolean(flags.xray), dbPath: flags.db ? String(flags.db) : null }), true);
   }
   if (cmd === 'plan-copy-batches') {
     const { runPlanCopyBatches } = await import('../m4-copy/index.mjs');

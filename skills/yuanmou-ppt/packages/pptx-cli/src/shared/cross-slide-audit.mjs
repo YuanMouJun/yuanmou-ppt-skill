@@ -160,7 +160,19 @@ export function runCrossSlideAudit({ slides = [], metricsLedger = null }) {
         .map((seg) => seg.replace(/^(?:part|section|chapter|第[一二三四五六七八九十\d]+[章节部分]|0?\d+[.\s、:-]*)\s*/i, '').trim().toLowerCase())
         .filter((seg) => (/^[\u4e00-\u9fff]+$/.test(seg) ? seg.length >= 3 : seg.length >= 4)),
     )];
+    const SUBSECTION_NUMBER_TITLE_RE = /^\s*(?:0?\d+\.\d+\b|（[一二三四五六七八九十\d]+）|\(\d+\))/;
     for (const sec of sectionSlides) {
+      // ADR-078: Secondary sub-chapter transition slides (sectionLevel === 2, numbered 1.1/1.2 sub-sections,
+      // or explicit subsection dividers whose parent section already appears in TOC) never trigger TOC_SECTION_DRIFT.
+      if (Number(sec.sectionLevel) === 2 || SUBSECTION_NUMBER_TITLE_RE.test(String(sec.title || ''))) {
+        continue;
+      }
+      if (sec.subsection && sec.section && String(sec.title || '').trim() !== String(sec.section || '').trim()) {
+        const parentKws = extractTitleKeywords(sec.section);
+        const parentInToc = parentKws.some((kw) => tocCombinedText.includes(kw.toLowerCase()))
+          || tocSegments.some((seg) => String(sec.section).toLowerCase().includes(seg));
+        if (parentInToc) continue;
+      }
       const rawSec = `${sec.title || ''} ${sec.text || ''}`.toLowerCase();
       const keywords = extractTitleKeywords(sec.title || sec.text || '');
       if (keywords.length === 0) continue;
@@ -179,8 +191,10 @@ export function runCrossSlideAudit({ slides = [], metricsLedger = null }) {
     }
   }
 
-  if (metricsLedger && typeof metricsLedger === 'object') {
-    const entries = Object.entries(metricsLedger).filter(([k, v]) => String(k).trim() && String(v).trim());
+  if (metricsLedger && typeof metricsLedger === 'object' && !Array.isArray(metricsLedger)) {
+    const entries = Object.entries(metricsLedger).filter(
+      ([k, v]) => (typeof v === 'string' || typeof v === 'number') && String(k).trim() && String(v).trim(),
+    );
     for (const slide of slides) {
       const text = String(slide.text || '');
       if (!text) continue;

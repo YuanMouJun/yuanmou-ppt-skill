@@ -89,7 +89,7 @@ function readRelsMap(files, partPath) {
 const hexToRgb = (hex6) => parseHexColor(hex6) || { r: 0, g: 0, b: 0, a: 1, hex6: '#000000' };
 
 /**
- * RGB Chroma in [0..1]: reliably distinguishes neutral beige/slate (`< 0.16`) from chromatic accents.
+ * RGB Chroma in [0..1]: reliably distinguishes neutral beige/slate (`< 0.20`) from chromatic accents.
  */
 export function computeRgbChroma(hex6) {
   const { r, g, b } = hexToRgb(hex6);
@@ -97,12 +97,24 @@ export function computeRgbChroma(hex6) {
 }
 
 /**
+ * ADR-082: True when a hex color is neutral black, white, charcoal, or cool/warm gray.
+ * Neutral colors MUST NEVER be dyed into saturated brand theme colors during recoloring.
+ */
+export function isNeutralBlackWhiteGrayHex(hex6) {
+  if (!hex6 || typeof hex6 !== 'string' || !/^#[0-9A-Fa-f]{6}$/.test(hex6)) return true;
+  if (computeRgbChroma(hex6) < 0.20) return true;
+  const { r, g, b } = hexToRgb(hex6);
+  const { s, l } = rgbToHsl(r, g, b);
+  return l <= 0.10 || l >= 0.93 || s < 0.20;
+}
+
+/**
  * Lightness-preserving hue/saturation transfer for chromatic literal `<a:srgbClr>` fills/strokes.
- * Never touches neutral colors (`computeRgbChroma(hex) < 0.16`).
+ * Never touches neutral black/white/gray colors (`isNeutralBlackWhiteGrayHex(srcHex)`).
  */
 export function remapChromaticColorPreservingLightness(srcHex, targetAccentHex) {
   if (!srcHex || !targetAccentHex) return srcHex;
-  if (computeRgbChroma(srcHex) < 0.16) return srcHex;
+  if (isNeutralBlackWhiteGrayHex(srcHex)) return srcHex;
   const srcRgb = hexToRgb(srcHex);
   const tgtRgb = hexToRgb(targetAccentHex);
   const srcHsl = rgbToHsl(srcRgb.r, srcRgb.g, srcRgb.b);
@@ -168,7 +180,7 @@ function resolveOoxmlColorNode(parentEl, colorCtx) {
 
   if (srgb && srgb.attrs?.val) {
     hex = `#${srgb.attrs.val.toUpperCase()}`;
-    if (colorCtx.recolorAccent && colorCtx.targetAccent1 && computeRgbChroma(hex) >= 0.16) {
+    if (colorCtx.recolorAccent && colorCtx.targetAccent1 && !isNeutralBlackWhiteGrayHex(hex)) {
       const targetAccent = colorCtx.pickAccentForHex(hex);
       hex = remapChromaticColorPreservingLightness(hex, targetAccent);
     }
@@ -178,8 +190,18 @@ function resolveOoxmlColorNode(parentEl, colorCtx) {
     const isAccentKey = /^accent[1-6]$/.test(mappedKey) || /^accent[1-6]$/.test(rawKey);
     if (isAccentKey && colorCtx.recolorAccent && colorCtx.targetAccent1) {
       const idx = Number((mappedKey.match(/accent([1-6])/) || rawKey.match(/accent([1-6])/))?.[1] || 1);
-      hex = (idx % 2 === 0 && colorCtx.targetAccent2) ? colorCtx.targetAccent2 : colorCtx.targetAccent1;
-      fromSchemeAccent = true;
+      const pickedTarget = (idx % 2 === 0 && colorCtx.targetAccent2) ? colorCtx.targetAccent2 : colorCtx.targetAccent1;
+      const origThemeHex = colorCtx.themeColors[mappedKey] || colorCtx.themeColors[rawKey] || null;
+      if (origThemeHex && isNeutralBlackWhiteGrayHex(origThemeHex)) {
+        // ADR-082: Source theme defined this accent slot (e.g. Office accent3 = #A5A5A5) as neutral gray — keep neutral gray!
+        hex = origThemeHex;
+      } else {
+        // ADR-069: Preserve source theme accent lightness when shifting chromatic accents toward target VIs
+        hex = origThemeHex
+          ? remapChromaticColorPreservingLightness(origThemeHex, pickedTarget)
+          : pickedTarget;
+        fromSchemeAccent = true;
+      }
     } else {
       hex = colorCtx.themeColors[mappedKey] || colorCtx.themeColors[rawKey] || DEFAULT_THEME_COLORS[mappedKey] || '#111827';
     }
@@ -549,16 +571,41 @@ function parseTxBodyToBlankTemplate(txBody, { phType, styleEl, txStyleDefaults, 
   }
 
   const highlightHex = templateRuns.find((r) => r.highlight)?.highlight || null;
+  const paragraphs = [{
+    align,
+    ...(lineHeight ? { lineHeight } : {}),
+    ...(bullet ? { bullet } : {}),
+    runs: templateRuns,
+  }];
+
+  // ADR-071 (B7): Preserve distinct 2nd paragraph styling (e.g. red bold KPI header + muted sub-bullet)
+  if (nonEmptyParas.length >= 2) {
+    const p2 = nonEmptyParas[1];
+    const p2Pr = findChild(p2, 'a:pPr');
+    const p2DefRPr = p2Pr ? findChild(p2Pr, 'a:defRPr') : null;
+    const p2Fallback = p2DefRPr ? parseRunStyle(p2DefRPr, resolvedBaseRun, colorCtx, fontScale) : resolvedBaseRun;
+    const p2REls = childElements(p2, 'a:r').filter((r) => getTextContent(r).length > 0);
+    const p2Run = p2REls.length > 0
+      ? parseRunStyle(findChild(p2REls[0], 'a:rPr'), p2Fallback, colorCtx, fontScale)
+      : parseRunStyle(findChild(p2, 'a:endParaRPr'), p2Fallback, colorCtx, fontScale);
+    const s0 = templateRuns[0] || {};
+    const p2Differs = Boolean(p2Run.bold) !== Boolean(s0.bold)
+      || String(p2Run.color || '').toUpperCase() !== String(s0.color || '').toUpperCase()
+      || Math.abs((Number(p2Run.fontSize) || 14) - (Number(s0.fontSize) || 14)) >= 1.5;
+    if (p2Differs) {
+      const p2Align = (p2Pr?.attrs?.algn && alignMap[p2Pr.attrs.algn]) || align;
+      paragraphs.push({
+        align: p2Align,
+        ...(lineHeight ? { lineHeight } : {}),
+        runs: [{ ...p2Run, text: '' }],
+      });
+    }
+  }
 
   return {
     vAlign,
     padding,
-    paragraphs: [{
-      align,
-      ...(lineHeight ? { lineHeight } : {}),
-      ...(bullet ? { bullet } : {}),
-      runs: templateRuns,
-    }],
+    paragraphs,
     highlightHex,
     origCharCount: fullTextRaw.replace(/\s+/g, '').length,
     origLineCount: nonEmptyParas.length,
@@ -593,6 +640,7 @@ function parseTableGraphicFrame(gf, rect, colorCtx, fontScale) {
   let headerStyle;
   let cellStyle;
   const origPreviewRows = [];
+  const origRows = [];
 
   for (let r = 0; r < trEls.length; r++) {
     const tcs = childElements(trEls[r], 'a:tc');
@@ -625,6 +673,7 @@ function parseTableGraphicFrame(gf, rect, colorCtx, fontScale) {
         if (r > 0 && !cellStyle) cellStyle = st;
       }
     }
+    origRows.push(rowTxt);
     if (origPreviewRows.length < 3) origPreviewRows.push(rowTxt.join(' | ').slice(0, 70));
   }
 
@@ -643,6 +692,7 @@ function parseTableGraphicFrame(gf, rect, colorCtx, fontScale) {
     },
     rowCount: trEls.length,
     colCount: columns.length,
+    origRows,
     origTextPreview: origPreviewRows.join(' // '),
   };
 }
@@ -674,6 +724,8 @@ export async function extractPptxSlideToLayoutIr(pptxBytes, opts = {}) {
     mediaPrefix = 'extracted_media',
     recolorAccent = false,
     targetPalette = null,
+    photoDependency = null,
+    stripCornerLogos = Boolean(selectedTemplateId || recolorAccent),
   } = opts;
 
   const files = await readZip(pptxBytes);
@@ -709,6 +761,8 @@ export async function extractPptxSlideToLayoutIr(pptxBytes, opts = {}) {
   }
   const layoutDoc = layoutPart && files.has(layoutPart) ? parseXml(utf8Decode(files.get(layoutPart))) : null;
   const layoutRels = layoutPart ? readRelsMap(files, layoutPart) : new Map();
+  const layoutIdxMatch = String(layoutPart || '').match(/slideLayout(\d+)\.xml$/i);
+  const sourceSlideLayoutIndex = layoutIdxMatch ? Number(layoutIdxMatch[1]) : null;
 
   let masterPart = null;
   for (const rel of layoutRels.values()) {
@@ -810,6 +864,7 @@ export async function extractPptxSlideToLayoutIr(pptxBytes, opts = {}) {
   const extractedHighlights = new Set();
   const slottedTextMeta = [];
   const reportEntries = [];
+  const tableReferenceSlots = [];
   const extractedBackdrops = [];
   let nodeSeq = 0;
   let imgSlotCounter = 0;
@@ -1007,6 +1062,33 @@ export async function extractPptxSlideToLayoutIr(pptxBytes, opts = {}) {
         }
 
         if (parsedText) {
+          // ADR-080: When recolorAccent recolored a solid-filled shape, auto-flip any low-contrast text runs (<3.0:1 WCAG)
+          if (colorCtx.recolorAccent && typeof fill === 'string' && /^#[0-9A-Fa-f]{6}$/.test(fill)) {
+            const bgRgb = parseHexColor(fill);
+            if (bgRgb) {
+              const srgbLin = (v) => {
+                const c = (v ?? 0) / 255;
+                return c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
+              };
+              const bgLum = 0.2126 * srgbLin(bgRgb.r) + 0.7152 * srgbLin(bgRgb.g) + 0.0722 * srgbLin(bgRgb.b);
+              const contrastWith = (hexStr) => {
+                const fg = parseHexColor(hexStr);
+                if (!fg) return 21;
+                const fgLum = 0.2126 * srgbLin(fg.r) + 0.7152 * srgbLin(fg.g) + 0.0722 * srgbLin(fg.b);
+                const hi = Math.max(bgLum, fgLum);
+                const lo = Math.min(bgLum, fgLum);
+                return (hi + 0.05) / (lo + 0.05);
+              };
+              const bestFlip = contrastWith('#FFFFFF') >= contrastWith('#0F172A') ? '#FFFFFF' : '#0F172A';
+              for (const para of parsedText.paragraphs || []) {
+                for (const run of para?.runs || []) {
+                  if (run && typeof run.color === 'string' && /^#[0-9A-Fa-f]{6}$/.test(run.color)) {
+                    if (contrastWith(run.color) < 3.0) run.color = bestFlip;
+                  }
+                }
+              }
+            }
+          }
           baseNode.rect = clampForegroundRect(rect);
           baseNode.vAlign = parsedText.vAlign;
           if (parsedText.padding) baseNode.padding = parsedText.padding;
@@ -1080,10 +1162,23 @@ export async function extractPptxSlideToLayoutIr(pptxBytes, opts = {}) {
         const areaRatio = (rect.w * rect.h) / canvasArea;
         const aspect = rect.w / Math.max(1, rect.h);
 
+        // ADR-080: Automatically strip 4-corner small donor/agency logo watermarks (e.g. Nestlé / charm)
+        const inExtremeCorner = (rect.x <= 150 || rect.x + rect.w >= targetWidthPx - 150)
+          && (rect.y <= 88 || rect.y + rect.h >= targetHeightPx - 88);
+        if (stripCornerLogos && areaRatio > 0 && areaRatio < 0.026 && inExtremeCorner && aspect >= 0.4 && aspect <= 8.5) {
+          continue;
+        }
+
         nodeSeq++;
-        // ADR-043: Copy ALL full-bleed background images (areaRatio >= 0.75, JPG/PNG/WEBP) losslessly as backdrops
-        // instead of discarding full-bleed JPGs into empty placeholders; M3 visually confirms or clean-plates if baked-in text exists.
-        const isStaticDecor = isMasterOrLayout || areaRatio >= 0.75 || areaRatio < 0.04 || aspect > 5 || aspect < 0.2;
+        // ADR-043 + ADR-080: Copy full-bleed background images (areaRatio >= 0.75) as backdrops;
+        // when `photoDependency === 'brand_product_photo'`, lower replaceable slot floor to 0.012 so former-brand product thumbnails never leak as decor_pic!
+        const minPhotoSlotArea = photoDependency === 'brand_product_photo' ? 0.012 : 0.04;
+        const isStaticDecor = (isMasterOrLayout && areaRatio >= 0.70)
+          || (isMasterOrLayout && photoDependency !== 'brand_product_photo')
+          || areaRatio >= 0.75
+          || areaRatio < minPhotoSlotArea
+          || aspect > 5
+          || aspect < 0.2;
         if (isStaticDecor) {
           const media = extractMediaAsset(targetPart, areaRatio >= 0.75 ? 'backdrop' : 'decor');
           if (!media) continue;
@@ -1157,6 +1252,19 @@ export async function extractPptxSlideToLayoutIr(pptxBytes, opts = {}) {
             rowCount: tblRes.rowCount,
             colCount: tblRes.colCount,
             origTextPreview: tblRes.origTextPreview,
+          });
+          const tblOrigChars = tblRes.origRows.flat().join('').replace(/\s+/g, '').length;
+          tableReferenceSlots.push({
+            slot: slotName,
+            nodeId: tNode.id,
+            kind: 'table',
+            rect,
+            spatialZone: computeSpatialZone(rect, targetWidthPx, targetHeightPx),
+            rowCount: tblRes.rowCount,
+            colCount: tblRes.colCount,
+            origCharCount: tblOrigChars,
+            origRows: tblRes.origRows,
+            origText: tblRes.origRows.map((row) => row.join(' | ')).join('\n'),
           });
         } else {
           const cNvPr = findAll(ch, 'p:cNvPr')[0];
@@ -1258,6 +1366,10 @@ export async function extractPptxSlideToLayoutIr(pptxBytes, opts = {}) {
       origText: String(item.origText || item.origTextPreview || ''),
     });
   }
+  for (const tr of tableReferenceSlots) {
+    referenceSlots.push(tr);
+    refTotalChars += Number(tr.origCharCount || 0);
+  }
 
   // Only keep extractedMedia that is actually referenced by a static node in `nodes[]`
   const usedSrcs = new Set(nodes.filter((n) => n.type === 'image' && n.src).map((n) => n.src));
@@ -1267,13 +1379,107 @@ export async function extractPptxSlideToLayoutIr(pptxBytes, opts = {}) {
   const firstHl = [...extractedHighlights][0];
   if (firstHl) inlineStyles.hl = { bold: true, highlight: firstHl };
 
+  // ADR-077: If a full-bleed photo backdrop sits underneath a large translucent overlay shape/mask,
+  // expose optional `slot: "bg_img"` (keeping default `src`) so M4 can replace client-specific underlying photos
+  // while keeping the translucent dark/gradient overlay locked on top.
+  const fullBleedPicIndices = [];
+  for (let ni = 0; ni < nodes.length; ni++) {
+    const n = nodes[ni];
+    if (n?.type === 'image' && n.isBackdrop === true && n.src) fullBleedPicIndices.push(ni);
+  }
+  if (fullBleedPicIndices.length >= 1) {
+    const baseIdx = fullBleedPicIndices[0];
+    const hasTranslucentOverlayAbove = nodes.slice(baseIdx + 1).some((n) => {
+      if (!n || !n.rect) return false;
+      const ar = (n.rect.w * n.rect.h) / Math.max(1, canvasArea);
+      if (ar < 0.40) return false;
+      if (n.type === 'shape' && n.fill && typeof n.fill === 'object') {
+        if (typeof n.fill.alpha === 'number' && n.fill.alpha > 0.04 && n.fill.alpha < 0.96) return true;
+        if (Array.isArray(n.fill.stops) && n.fill.stops.some((st) => typeof st?.alpha === 'number' && st.alpha < 0.96)) return true;
+      }
+      return false;
+    });
+    if (hasTranslucentOverlayAbove && !nodes[baseIdx].slot) {
+      nodes[baseIdx].slot = 'bg_img';
+      nodes[baseIdx].optional = true;
+      nodes[baseIdx].replaceableBackdrop = true;
+    }
+  }
+
+  // ADR-080: Sibling-overlay WCAG >=3.0:1 contrast auto-flip after --recolor-accent
+  // (covers floating textboxes sitting on top of separate recolored card shapes, not just inline shape text).
+  if (colorCtx.recolorAccent) {
+    const srgbLin = (v) => {
+      const c = (v ?? 0) / 255;
+      return c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
+    };
+    const hexLum = (hexStr) => {
+      const rgb = parseHexColor(hexStr);
+      if (!rgb) return null;
+      return 0.2126 * srgbLin(rgb.r) + 0.7152 * srgbLin(rgb.g) + 0.0722 * srgbLin(rgb.b);
+    };
+    const extractFillHex = (f) => {
+      if (typeof f === 'string' && /^#[0-9A-Fa-f]{6}$/.test(f)) return f;
+      if (f && typeof f === 'object') {
+        if (typeof f.alpha === 'number' && f.alpha < 0.7) return null;
+        if (typeof f.color === 'string' && /^#[0-9A-Fa-f]{6}$/.test(f.color)) return f.color;
+        if (Array.isArray(f.stops) && f.stops.length > 0 && typeof f.stops[0]?.color === 'string') return f.stops[0].color;
+      }
+      return null;
+    };
+    for (let ti = 0; ti < nodes.length; ti++) {
+      const tn = nodes[ti];
+      if (!tn?.rect || !Array.isArray(tn.paragraphs)) continue;
+      const cx = tn.rect.x + tn.rect.w / 2;
+      const cy = tn.rect.y + tn.rect.h / 2;
+      let underHex = extractFillHex(tn.fill);
+      let blockedByRaster = false;
+      if (!underHex) {
+        for (let si = ti - 1; si >= 0; si--) {
+          const sn = nodes[si];
+          if (!sn?.rect) continue;
+          if (cx < sn.rect.x || cx > sn.rect.x + sn.rect.w || cy < sn.rect.y || cy > sn.rect.y + sn.rect.h) continue;
+          if (sn.type === 'image') {
+            blockedByRaster = true;
+            break;
+          }
+          const shHex = extractFillHex(sn.fill);
+          if (shHex) {
+            underHex = shHex;
+            break;
+          }
+        }
+      }
+      if (!underHex && !blockedByRaster && typeof background === 'string' && /^#[0-9A-Fa-f]{6}$/.test(background)) {
+        underHex = background;
+      }
+      const bgLum = underHex ? hexLum(underHex) : null;
+      if (bgLum === null) continue;
+      const ratioWith = (fgHex) => {
+        const fl = hexLum(fgHex);
+        if (fl === null) return 21;
+        return (Math.max(bgLum, fl) + 0.05) / (Math.min(bgLum, fl) + 0.05);
+      };
+      const bestFlip = ratioWith('#FFFFFF') >= ratioWith('#0F172A') ? '#FFFFFF' : '#0F172A';
+      for (const para of tn.paragraphs) {
+        for (const run of para?.runs || []) {
+          if (run && typeof run.color === 'string' && /^#[0-9A-Fa-f]{6}$/.test(run.color)) {
+            if (ratioWith(run.color) < 3.0) run.color = bestFlip;
+          }
+        }
+      }
+    }
+  }
+
   const layout = {
     schemaVersion: '2.3',
     pageId,
     slideIndex: targetIdx,
     pageType,
     ...(selectedTemplateId ? { selectedTemplateId } : {}),
+    ...(sourceSlideLayoutIndex ? { sourceSlideLayoutIndex } : {}),
     extractedFromPptx: true,
+    _provenance: 'pptx_native',
     background,
     ...(Object.keys(inlineStyles).length > 0 ? { inlineStyles } : {}),
     nodes,

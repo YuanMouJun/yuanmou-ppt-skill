@@ -272,6 +272,7 @@ test('M3 v1.0.0: build-slide --compare --replica disables autoFix & computes pix
       pageId: 'p01_rep',
       slideIndex: 1,
       selectedTemplateId: 'CP_CLEAN_1',
+      _provenance: 'pptx_native',
       background: '#FFFFFF',
       nodes: [
         { id: 'title', slot: 'slot:title', type: 'textbox', rect: { x: 64, y: 80, w: 800, h: 64 }, paragraphs: [{ runs: [{ text: '标题占位', fontSize: 28, bold: true, color: '#0F172A' }] }] },

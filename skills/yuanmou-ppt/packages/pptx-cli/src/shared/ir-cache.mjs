@@ -7,6 +7,7 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { isCacheableExtractedProvenance } from './governance-rules.mjs';
 
 export function getIrCacheDir() {
   if (process.env.YUANMOU_IR_CACHE_DIR && process.env.YUANMOU_IR_CACHE_DIR.trim()) {
@@ -120,9 +121,37 @@ export function hasLocalExtractedMediaDependency(layoutObj) {
   return found;
 }
 
-export function saveIrToLocalCache(templateId, layoutObj) {
+function hasCacheCorruption(layoutObj) {
+  const rawJson = JSON.stringify(layoutObj);
+  return /"id"\s*:\s*"[^"]*_enh_/.test(rawJson) || /"dash"\s*:\s*"\d+[\s,]+\d+"/.test(rawJson);
+}
+
+/**
+ * ADR-075: Strict v2 cache compatibility guard.
+ * Rejects stale pre-v2 files, cross-template overwrites, non-cacheable OCR layouts,
+ * and sourceFormat <-> _provenance mismatches (e.g. pdf_vector cached for a .pptx template).
+ */
+export function isCachedIrCompatible(cached, { templateId = null, expectedSourceFormat = null } = {}) {
+  if (!cached || typeof cached !== 'object') return false;
+  if (Number(cached._irCacheMeta?.schemaVersion || 0) < 2) return false;
+  if (templateId && String(cached._irCacheMeta?.templateId || '') !== String(templateId)) return false;
+  if (!isCacheableExtractedProvenance(cached)) return false;
+  if (expectedSourceFormat === 'pptx' && cached._provenance === 'pdf_vector') return false;
+  if (expectedSourceFormat === 'pdf' && cached._provenance === 'pptx_native') return false;
+  if (hasLocalExtractedMediaDependency(cached)) return false;
+  if (hasCacheCorruption(cached)) return false;
+  return true;
+}
+
+export function saveIrToLocalCache(templateId, layoutObj, { expectedSourceFormat = null, rawExtractedSha256 = null } = {}) {
   if (!templateId || !layoutObj) return null;
+  if (!isCacheableExtractedProvenance(layoutObj)) return null;
+  if (layoutObj.selectedTemplateId && String(layoutObj.selectedTemplateId) !== String(templateId)) return null;
+  if (expectedSourceFormat === 'pptx' && layoutObj._provenance === 'pdf_vector') return null;
+  if (expectedSourceFormat === 'pdf' && layoutObj._provenance === 'pptx_native') return null;
   if (hasLocalExtractedMediaDependency(layoutObj)) return null;
+  // ADR-071 (B8): Reject mutated/hand-patched cache entries (e.g. `*_enh_*` nodes or invalid numeric dasharrays)
+  if (hasCacheCorruption(layoutObj)) return null;
   const guard = detectUnslottedBusinessCopy(layoutObj);
   if (!guard.clean) return null;
   const sanitized = sanitizeLayoutForIrCache(layoutObj);
@@ -130,28 +159,34 @@ export function saveIrToLocalCache(templateId, layoutObj) {
   const dir = getIrCacheDir();
   mkdirSync(dir, { recursive: true });
   const filePath = path.join(dir, `${safeCacheFileName(templateId)}.layout.json`);
+  const provenance = layoutObj._provenance || (layoutObj.extractedFromPptx ? 'pptx_native' : null);
   writeFileSync(filePath, JSON.stringify({
     ...sanitized,
     _irCacheMeta: {
+      schemaVersion: 2,
       templateId: String(templateId),
+      provenance,
+      sourceFormat: expectedSourceFormat || (provenance === 'pdf_vector' ? 'pdf' : 'pptx'),
+      ...(rawExtractedSha256 ? { rawExtractedSha256 } : {}),
       cachedAt: new Date().toISOString(),
     },
   }, null, 2), 'utf8');
   return filePath;
 }
 
-export function loadIrFromLocalCache(templateId) {
+export function loadIrFromLocalCache(templateId, { expectedSourceFormat = null } = {}) {
   if (!templateId) return null;
   const filePath = path.join(getIrCacheDir(), `${safeCacheFileName(templateId)}.layout.json`);
   if (!existsSync(filePath)) return null;
   try {
-    return JSON.parse(readFileSync(filePath, 'utf8'));
+    const parsed = JSON.parse(readFileSync(filePath, 'utf8'));
+    return isCachedIrCompatible(parsed, { templateId, expectedSourceFormat }) ? parsed : null;
   } catch {
     return null;
   }
 }
 
-export async function harvestTemplateIr({ templateId, layoutObj, dbPath = null }) {
+export async function harvestTemplateIr({ templateId, layoutObj, dbPath = null, expectedSourceFormat = null, rawExtractedSha256 = null }) {
   if (!templateId || !layoutObj) return { harvested: false };
   if (hasLocalExtractedMediaDependency(layoutObj)) {
     return {
@@ -169,7 +204,14 @@ export async function harvestTemplateIr({ templateId, layoutObj, dbPath = null }
       offendingNodes: guard.offendingNodes,
     };
   }
-  const cachePath = saveIrToLocalCache(templateId, layoutObj);
+  const cachePath = saveIrToLocalCache(templateId, layoutObj, { expectedSourceFormat, rawExtractedSha256 });
+  if (!cachePath) {
+    return {
+      harvested: false,
+      templateId: String(templateId),
+      reason: 'not-cacheable',
+    };
+  }
   let dbHarvested = false;
   if (dbPath && existsSync(dbPath)) {
     try {

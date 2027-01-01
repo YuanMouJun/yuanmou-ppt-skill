@@ -723,11 +723,30 @@ function normalizeSurfaceGrammar(rawSg) {
 /**
  * Convert Deck IR stroke spec into `ResolvedStroke`.
  */
+const VALID_PRST_DASH_SET = new Set(['solid', 'dot', 'dash', 'lgDash', 'dashDot', 'lgDashDot', 'lgDashDotDot', 'sysDash', 'sysDot', 'sysDashDot', 'sysDashDotDot']);
+
+function normalizeStrokeDash(raw) {
+  if (!raw || raw === 'none' || raw === 'solid') return 'solid';
+  const s = String(raw).trim();
+  if (VALID_PRST_DASH_SET.has(s)) return s;
+  const nums = s.split(/[\s,]+/).map(Number).filter((n) => Number.isFinite(n) && n > 0);
+  if (nums.length >= 2) {
+    if (nums[0] <= 2.5) return 'dot';
+    if (nums[0] >= 9) return 'lgDash';
+    if (nums.length >= 4) return 'dashDot';
+    return 'dash';
+  }
+  if (/dot/i.test(s) && /dash/i.test(s)) return 'dashDot';
+  if (/dot/i.test(s)) return 'dot';
+  if (/dash/i.test(s)) return 'dash';
+  return 'solid';
+}
+
 function resolveStroke(stroke, themeMap, recolorMap, useThemeScheme = false) {
   if (!stroke || stroke === 'none' || stroke === false || stroke.width === 0) return undefined;
   const rawColor = remapColorString(stroke.color || '#CBD5E1', recolorMap);
   const schemeClr = useThemeScheme ? extractSchemeClr(rawColor) : undefined;
-  const color = resolveColorToRGBA(rawColor, themeMap, stroke.alpha);
+  const color = resolveColorToRGBA(rawColor, themeMap, stroke.alpha ?? stroke.opacity);
   if (color.a === 0) return undefined;
   const widthPx = typeof stroke.width === 'number' ? stroke.width : 1;
   return Object.freeze({
@@ -735,7 +754,7 @@ function resolveStroke(stroke, themeMap, recolorMap, useThemeScheme = false) {
     ...(schemeClr ? { schemeClr } : {}),
     widthPx,
     widthEmu: pxToEmu(widthPx),
-    dash: stroke.dash || 'solid',
+    dash: normalizeStrokeDash(stroke.dash),
     lineCap: stroke.lineCap || undefined,
     lineJoin: stroke.lineJoin || undefined,
   });
@@ -1857,23 +1876,6 @@ function solveNode(node, parentRect, ctx, outNodes, zCounter, deferredAnchors, d
       : (directTableBinding
         ? { ...node, ...binding }
         : (Array.isArray(binding) ? { ...node, rows: binding } : node));
-    const normalizeTplRows = (arr) => (Array.isArray(arr) ? arr : []).map((r) => {
-      if (Array.isArray(r)) {
-        return {
-          cells: r.map((cellVal) => (
-            cellVal && typeof cellVal === 'object' && !Array.isArray(cellVal)
-              ? cellVal
-              : { paragraphs: [{ runs: [{ text: String(cellVal ?? '') }] }] }
-          )),
-        };
-      }
-      return r || { cells: [] };
-    });
-    const tplRows = normalizeTplRows(node.rows);
-    const hasBoundRows = Boolean(binding?.table?.rows || binding?.table?.headers || directTableBinding || Array.isArray(binding));
-    const boundHeaders = Array.isArray(tbl.headers) && tbl.headers.length > 0 ? tbl.headers : null;
-    const rawBodyRows = Array.isArray(tbl.rows) ? tbl.rows : [];
-    const rawRows = boundHeaders ? [boundHeaders, ...rawBodyRows] : rawBodyRows;
     const baseCellFontSize = typeof node.fontSize === 'number' ? node.fontSize : undefined;
     const buildTemplateDefaultCellParas = (rIdx, cIdx) => {
       const styleObj = rIdx === 0 && node.headerStyle
@@ -1892,6 +1894,57 @@ function solveNode(node, parentRect, ctx, outNodes, zCounter, deferredAnchors, d
       };
       return [para];
     };
+    const normalizeTplCell = (cellVal, rIdx, cIdx) => {
+      const defaultParas = buildTemplateDefaultCellParas(rIdx, cIdx);
+      if (cellVal && typeof cellVal === 'object' && !Array.isArray(cellVal)) {
+        if (!Array.isArray(cellVal.paragraphs)) {
+          return {
+            ...cellVal,
+            paragraphs: cellVal.text !== undefined
+              ? mergeSlotBindingParagraphs(defaultParas, String(cellVal.text ?? ''), activeInlineStyles)
+              : defaultParas,
+          };
+        }
+        const defPara = defaultParas[0] || {};
+        const defRun = defPara.runs?.[0] || {};
+        const patchedParas = cellVal.paragraphs.map((p) => ({
+          ...(defPara.align && !p?.align ? { align: defPara.align } : {}),
+          ...(defPara.lineHeight && !p?.lineHeight ? { lineHeight: defPara.lineHeight } : {}),
+          ...p,
+          runs: (Array.isArray(p?.runs) && p.runs.length > 0 ? p.runs : [{ text: '' }]).map((rn) => ({
+            ...(defRun.fontSize !== undefined && rn?.fontSize === undefined ? { fontSize: defRun.fontSize } : {}),
+            ...(defRun.bold !== undefined && rn?.bold === undefined ? { bold: defRun.bold } : {}),
+            ...(defRun.italic !== undefined && rn?.italic === undefined ? { italic: defRun.italic } : {}),
+            ...(defRun.color !== undefined && rn?.color === undefined ? { color: defRun.color } : {}),
+            ...(defRun.fontFamily !== undefined && rn?.fontFamily === undefined ? { fontFamily: defRun.fontFamily } : {}),
+            ...rn,
+          })),
+        }));
+        return { ...cellVal, paragraphs: patchedParas };
+      }
+      return {
+        paragraphs: mergeSlotBindingParagraphs(defaultParas, String(cellVal ?? ''), activeInlineStyles),
+      };
+    };
+    const normalizeTplRows = (arr) => (Array.isArray(arr) ? arr : []).map((r, rIdx) => {
+      if (Array.isArray(r)) {
+        return {
+          cells: r.map((cellVal, cIdx) => normalizeTplCell(cellVal, rIdx, cIdx)),
+        };
+      }
+      if (r && typeof r === 'object' && Array.isArray(r.cells)) {
+        return {
+          ...r,
+          cells: r.cells.map((cellVal, cIdx) => normalizeTplCell(cellVal, rIdx, cIdx)),
+        };
+      }
+      return r || { cells: [] };
+    });
+    const tplRows = normalizeTplRows(node.rows);
+    const hasBoundRows = Boolean(binding?.table?.rows || binding?.table?.headers || directTableBinding || Array.isArray(binding));
+    const boundHeaders = Array.isArray(tbl.headers) && tbl.headers.length > 0 ? tbl.headers : null;
+    const rawBodyRows = Array.isArray(tbl.rows) ? tbl.rows : [];
+    const rawRows = boundHeaders ? [boundHeaders, ...rawBodyRows] : rawBodyRows;
     const rows = rawRows.map((r, rIdx) => {
       const tplRow = tplRows.length > 0
         ? (rIdx === 0 ? tplRows[0] : tplRows[Math.min(rIdx, tplRows.length - 1)])
@@ -2884,7 +2937,13 @@ export function resolveDeckToSceneGraph({ contract, slides, fontRegistry = new F
         return { surf, overBackdropImage };
       };
       const sampleRectSurfaces = (r) => {
-        const xs = [r.x + r.w * 0.1, r.x + r.w * 0.5, r.x + r.w * 0.9];
+        // ADR-071: Include leftmost text-anchor band so dark left panels (e.g. split covers/recaps) are never missed
+        const xs = [...new Set([
+          r.x + Math.min(12, r.w * 0.05),
+          r.x + Math.min(180, r.w * 0.25),
+          r.x + r.w * 0.5,
+          r.x + r.w * 0.9,
+        ])];
         const ys = [r.y + Math.min(2, r.h * 0.2), r.y + r.h - Math.min(2, r.h * 0.2)];
         const surfaces = [];
         let overBackdropImage = false;
@@ -3029,6 +3088,14 @@ export function resolveDeckToSceneGraph({ contract, slides, fontRegistry = new F
       slideIndex: slide.slideIndex,
       ...(slide.pageId ? { pageId: slide.pageId } : {}),
       pageType: rawPageType,
+      ...(Number.isInteger(slide.sourceSlideLayoutIndex) ? { sourceSlideLayoutIndex: slide.sourceSlideLayoutIndex } : {}),
+      isSourceExtracted: Boolean(
+        slide._provenance === 'pptx_native'
+        || slide._provenance === 'pdf_vector'
+        || slide._provenance === 'pdf_raster_ocr'
+        || slide._provenance === 'bitmap_ocr'
+        || slide.extractedFromPptx === true,
+      ),
       phase: slide.phase || 'phase2',
       mode: slide.mode || 'compose',
       sourceSlideIndex: slide.sourceSlideIndex,

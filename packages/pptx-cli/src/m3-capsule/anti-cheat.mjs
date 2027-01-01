@@ -158,7 +158,8 @@ export function auditUnwarrantedBoxChrome(layoutObj, extractReportObj = null) {
   const reasons = [];
   let severity = 'ok';
 
-  if (dna && dna.hasBoxedCards !== true) {
+  const isHeuristicRasterDna = extractReportObj?.extractionMode === 'raster_ocr_geometry';
+  if (dna && dna.hasBoxedCards !== true && !isHeuristicRasterDna) {
     const baseStroked = Number(dna.strokedContainerCount || 0);
     const strokeDelta = stats.strokedBoxCount - baseStroked;
     const shadowInvented = dna.hasDropShadow === false ? stats.shadowBoxCount : 0;

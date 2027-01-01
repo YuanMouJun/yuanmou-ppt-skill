@@ -1,10 +1,10 @@
 # M3 单页胶囊 IR 开箱即用速查 (`ir-contracts.md` · v1.0.0)
 
-> **3A 视觉设计师照本速查写纯骨架 `layout.json`（跑 `lock-layout` 上锁），勿翻 `packages/pptx-core` 源码**（严禁 `script`/`js`/`eval`/`code` 键）。
+> **3A 照本速查写 `layout.json` 并跑 `lock-layout` 上锁，勿翻源码**（禁 `script`/`js`/`eval`/`code` 键）。
 
-## 1. 最小可编译完整样板（3A 纯骨架 + 3B 纯内容）
+## 1. 最小可编译样板（3A 纯骨架 + 3B 纯内容）
 ```json
-// layout.json（Stage 3A 纯视觉骨架：锁定几何、色板与空白槽排版基线；极简模板切勿凭空加荧光黄 inlineStyles）
+// layout.json（Stage 3A 纯视觉骨架：锁定几何、色板与空白槽排版基线）
 {
   "schemaVersion": "2.3", "pageId": "p01_cover", "slideIndex": 1, "pageType": "cover", "background": "#FFFFFF",
   "nodes": [
@@ -20,18 +20,19 @@
 }
 ```
 ```json
-// data.json（Stage 3B 文案与框内排版：硬锁定外框几何/填色/边框/字体族，放开框内字号/粗细/颜色/对齐/行距）
+// data.json（Stage 3B：硬锁外框几何/填色/边框/字体族，放开框内字号/粗细/颜色/对齐/行距）
 {
   "schemaVersion": "2.3", "pageId": "p01_cover",
   "slots": { "title": "精炼**主标题**", "subtitle": { "text": "一行副标题", "fontSize": 20, "align": "left" }, "heroImg": "/path/to/photo.jpg" },
-  "speakerNotes": "被精简的主办方/数据细节等沉淀于此。"
+  "speakerNotes": "补充细节沉淀于此。"
 }
 ```
-- **绑定与权责边界（ADR-038）**：`layout.json` 写 `"slot": "key"`，注入 `data.json` `slots[key]`。`data.json` **硬拦截外框/主题键**（`rect/x/y/w/h/fill/stroke/radius/padding/shadow/background/layout/columns/gap/staggerY/fontFamily/headerFill/stripeFill/borderColor/highlight`），**放开框内文本排版**（`fontSize/fontWeight/bold/italic/underline/strike/cap/color/alpha/align/vAlign/lineHeight/letterSpacing/spaceBefore/spaceAfter/bullet`）。支持 `：` 双段自动拆润、`**em**`/`==hl==`/`*it*`；`optional: true` 传 `null` 裁剪；`image` 缺 `src` 或 `placeholder: true` 生成原生 `<p:pic>`。
+- **绑定与权责边界（ADR-038）**：`layout.json` 写 `"slot": "key"` 注入 `data.json` `slots[key]`。`data.json` **硬拦外框/主题键**（`rect/x/y/w/h/fill/stroke/radius/padding/shadow/background/layout/columns/gap/staggerY/fontFamily/headerFill/stripeFill/borderColor/highlight`），**放开框内排版**（`fontSize/fontWeight/bold/italic/underline/strike/cap/color/alpha/align/vAlign/lineHeight/letterSpacing/spaceBefore/spaceAfter/bullet`）。支持 `：` 双段拆润、`**em**`/`==hl==`/`*it*`；`optional: true` 传 `null` 裁剪；`image` 缺 `src` 或 `placeholder: true` 生成原生 `<p:pic>`。
 
-## 2. 精确属性语法速查
+## 2. 精确属性语法速查（单图形承载底色与富文本铁律）
+- **单图形承载底色与文字**：圆球、卡片、胶囊标签必在**同一 `shape`** 上写 `fill`、`stroke`、`slot`、`slotMeta: { "origText": "原图旧字" }` 与 `paragraphs`（禁底色 `shape` + 悬浮 `textbox` 硬叠；纯字用 `textbox`）。
 - **`fill`**：`"#RRGGBB"` | `"theme:accent1"` | `"none"` | `{ "type": "solid", "color": "#0F172A", "alpha": 0.85 }` | `{ "type": "linear"|"radial", "angle": 90, "stops": [{ "pos": 0, "color": "#8B111C" }, { "pos": 1, "color": "#C8102E", "alpha": 0.9 }] }`
-- **`stroke` / `shadow`（无框优先 · ADR-062）**：默认靠留白、字号与 `1px` 细线分区（勿默认套带边框/投影的 `roundRect` 卡片，仅参考图确有才加）；`stroke`：`"none"` | `{ "color": "#CBD5E1", "width": 1.5, "alpha": 1, "dash": "solid"|"dash"|"sysDash"|"dot"|"sysDot"|"dashDot"|"lgDash", "lineCap": "flat"|"rnd"|"sq", "lineJoin": "round"|"bevel"|"miter" }`；`shadow`：`"none"`（默认）| `"soft"` | `"elevated"` | `{ "blurPx": 12, "distPx": 4, "angleDeg": 90, "alpha": 0.12, "color": "#0F172A" }`
+- **`stroke` / `shadow`（1:1 忠于原图）**：按 `refs/*.png` 与 `inspect-ref` 实测还原；`stroke`：`"none"` | `{ "color": "#CBD5E1", "width": 1.5, "alpha": 1, "dash": "solid"|"dash"|"sysDash"|"dot"|"sysDot"|"dashDot"|"lgDash", "lineCap": "flat"|"rnd"|"sq", "lineJoin": "round"|"bevel"|"miter" }`；`shadow`：`"none"` | `"soft"` | `"elevated"` | `{ "blurPx": 12, "distPx": 4, "angleDeg": 90, "alpha": 0.12, "color": "#0F172A" }`
 - **`shape`（同义键 `preset` / `geometry`）**：`rect` | `roundRect`（`radius` px）| `ellipse`（别名 `circle`/`oval`）| `triangle` | `chevron` | `homePlate`（左平右尖五边形箭头）| `trapezoid` | `line` | `custom`（`svgPath` 支持 `M/L/H/V/C/Q/Z`，局部 `0..w,0..h` 坐标；支持 `flipH`/`flipV`/`adjustmentList`）
 - **`textbox` 与完整排版基因**：纯文字用 `textbox`（带底色/边框卡片或胶囊优先用 `shape`）；支持 `padding`、`vAlign`/`valign`（`"top"|"middle"|"bottom"`）、`inlineStyles`、`color: "auto"`、`peerSyncGroup`；run 支持 `fontSize`、`fontWeight`（`300..900`）、`bold`、`italic`、`underline`、`strike`（`true|"dblStrike"`）、`cap`（`"all"|"small"`）、`highlight`（原生 `<a:highlight>` 底色）、`letterSpacing`；段落支持 `align`、`lineHeight`、`spaceBefore`、`spaceAfter`、`bullet: { "kind": "char"|"autoNum" }`；`typeScale`：`title`=26pt、`h1`=22pt、`h2`=18pt、`h3`=15pt、`body`=13pt、`badge`=11.5pt、`caption`=10.5pt
 - **`image`**：`fit: "cover"|"contain"|"fill"`、`radius` px；仅模板有相框时用 `frameStyle: "phone"|"browser"|"card"`

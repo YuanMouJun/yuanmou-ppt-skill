@@ -33,6 +33,12 @@ import {
   scoreCandidateRecSys,
 } from './recsys.mjs';
 import { classifyPageNature, detectScenario, scoreDeckScenarioDominance, scoreScenarioAffinity } from '../shared/scenario-taxonomy.mjs';
+import { classifySlidePhotoDependency } from '../shared/photo-dependency.mjs';
+import {
+  clientWantsPlatformMediaSalesKit,
+  detectIndustryVertical,
+  scoreIndustryVerticalAffinity,
+} from '../shared/industry-vertical.mjs';
 import { resolveCustomProviderPaths } from '../shared/public-trial.mjs';
 import { lookupSyntheticToneClusterShell, synthesizeToneClusteredShells } from './companion-pool.mjs';
 
@@ -394,6 +400,7 @@ export function probeIndexCapabilities(db) {
     hasToneChrome: cols.has('tone_chrome'),
     hasSlotV2: cols.has('slot_v2'),
     hasTransferability: cols.has('transferability'),
+    hasPhotoDependency: cols.has('photo_dependency'),
   };
 }
 
@@ -727,6 +734,7 @@ function buildSlideSelectColumns(caps, { alias = '', includeRowid = false, inclu
     caps.hasPreviewFile ? `${p}preview_file` : 'NULL AS preview_file',
     caps.hasPrecompiledIr ? `${p}precompiled_ir` : 'NULL AS precompiled_ir',
     caps.hasTransferability ? `${p}transferability` : 'NULL AS transferability',
+    caps.hasPhotoDependency ? `${p}photo_dependency` : 'NULL AS photo_dependency',
   ];
 }
 
@@ -1169,8 +1177,10 @@ export function searchSlidesV2(dbPath, query = {}) {
         tonePolarity: detectTonePolarityRich(row.tone_chrome, row.background),
         rawLayout: row.raw_layout ?? null,
         rawVisual: row.raw_visual ?? null,
+        localGraphics: row.local_graphics ?? null,
         rawTitle: row.raw_title ?? null,
         diagramLabels: row.diagram_labels ?? null,
+        photoDependency: classifySlidePhotoDependency(row),
         slotV2: row.slot_v2 ?? null,
         previewLocator: row.preview_locator ?? null,
         previewFile: row.preview_file ? String(row.preview_file) : null,
@@ -1364,8 +1374,10 @@ export function lookupSlideById(dbPath, slideId, scoreOpts = null, sharedCtx = n
       tonePolarity: detectTonePolarityRich(r.tone_chrome, r.background),
       rawLayout: r.raw_layout ?? null,
       rawVisual: r.raw_visual ?? null,
+      localGraphics: r.local_graphics ?? null,
       rawTitle: r.raw_title ?? null,
       diagramLabels: r.diagram_labels ?? null,
+      photoDependency: classifySlidePhotoDependency(r),
       slotV2: r.slot_v2 ?? null,
       previewLocator: r.preview_locator ?? null,
       previewFile: r.preview_file ? String(r.preview_file) : null,
@@ -1541,6 +1553,19 @@ export function lookupDeckShellSlides(dbPath, deckHashOrPrefix) {
       const hit = eRows.find((e) => detectTonePolarityRich(e.tone_chrome, e.background) === covPol) || eRows[0] || null;
       if (hit) ending = formatShellSlideRow(hit);
     }
+    const SHELL_CONTENT_SET = new Set(['正文页', '正文', 'content']);
+    const contentHits = cleanRows.filter((r) => SHELL_CONTENT_SET.has(String(r.page_type || '').trim().toLowerCase()) || SHELL_CONTENT_SET.has(String(r.page_type || '').trim()));
+    const stdContentHit = contentHits.find((r) => {
+      const arch = String(r.archetype || '').trim().toLowerCase();
+      const imgCnt = Number(r.image_slots || 0);
+      const txtCnt = Number(r.text_slots || 0);
+      return arch !== 'hero_statement' && arch !== 'evidence_showcase' && imgCnt <= 1 && txtCnt >= 3;
+    }) || contentHits[0] || null;
+    const moodContentHit = contentHits.find((r) => {
+      const arch = String(r.archetype || '').trim().toLowerCase();
+      const txtCnt = Number(r.text_slots || 0);
+      return (arch === 'hero_statement' || (txtCnt > 0 && txtCnt <= 3)) && r !== stdContentHit;
+    }) || null;
     return {
       deckHash: resolvedHash,
       shortHash: resolvedHash.slice(0, 12),
@@ -1548,6 +1573,8 @@ export function lookupDeckShellSlides(dbPath, deckHashOrPrefix) {
       cover,
       agenda: pickBest(SHELL_AGENDA_SET),
       section: pickBest(SHELL_SECTION_SET),
+      contentMaster: stdContentHit ? formatShellSlideRow(stdContentHit) : null,
+      moodMaster: moodContentHit ? formatShellSlideRow(moodContentHit) : null,
       ending,
     };
   } finally {
@@ -1569,9 +1596,12 @@ export function searchVisualShellsV2(dbPath, opts = {}) {
     scenario = null,
     styleQuery = '',
     visualQuery = '',
+    verticalContext = '',
+    verticalTitleText = '',
     minShellStars = 2.5,
     limit = 3,
     excludeDeckHashes = [],
+    hasHdHeroAssets = null,
   } = opts;
   const db = new DatabaseSync(dbPath, { open: true, readOnly: true });
   try {
@@ -1598,6 +1628,11 @@ export function searchVisualShellsV2(dbPath, opts = {}) {
     const combinedStyleText = [styleQuery, visualQuery].filter(Boolean).join(' ');
     const { rawTerms, expandedTerms } = expandQueryTerms(combinedStyleText);
     const activeScenario = detectScenario(`${scenario || ''} ${combinedStyleText}`, scenario);
+    const combinedVertText = [verticalContext, combinedStyleText].filter(Boolean).join(' ');
+    const targetVertical = verticalContext
+      ? detectIndustryVertical(combinedVertText, { titleText: verticalTitleText })
+      : detectIndustryVertical(combinedStyleText, { isDeckProbe: true, minHits: 1 });
+    const wantsMediaKit = clientWantsPlatformMediaSalesKit(`${verticalTitleText} ${combinedVertText}`);
 
     // ADR-043: Exclude shells lacking preview locators when the index populates preview_locator (preserves offline synthetic test DBs)
     let requirePreviewLocator = false;
@@ -1658,8 +1693,7 @@ export function searchVisualShellsV2(dbPath, opts = {}) {
     for (const d of eligibleDecks) {
       const dh = String(d.deck_hash);
       if (excludeSet.has(dh) || [...excludeSet].some((ex) => ex && dh.startsWith(ex))) continue;
-      const avgStars = Number(d.avg_shell_stars || 0);
-      if (avgStars < minShellStars) continue;
+      const rawAvgStars = Number(d.avg_shell_stars || 0);
 
       const sRows = shellRowsByDeck.get(dh) || [];
       const hasPreview = (r) => !requirePreviewLocator || Boolean(r?.preview_locator && String(r.preview_locator).trim());
@@ -1676,6 +1710,18 @@ export function searchVisualShellsV2(dbPath, opts = {}) {
       }
       const agenda = pick(SHELL_AGENDA_SET);
       if (!cover || !section || !ending) continue;
+
+      // ADR-079: Evaluate shell craft on the picked 3-piece core (exempting a 1★ thank-you slide carrying a strippable
+      // QR/watermark tag when BOTH Cover >= 3★ and Section >= 3★, so top 4A beauty proposals aren't disqualified by ending=1★)
+      const coverStar = Number(cover.stars || 0);
+      const sectionStar = Number(section.stars || 0);
+      const rawEndingStar = Number(ending.stars || 0);
+      const effectiveEndingStar = (rawEndingStar <= 1 && coverStar >= 3 && sectionStar >= 3)
+        ? Math.min(3, (coverStar + sectionStar) / 2)
+        : rawEndingStar;
+      const pickedCoreAvgStars = Number(((coverStar + sectionStar + effectiveEndingStar) / 3).toFixed(2));
+      const avgStars = Math.max(rawAvgStars, pickedCoreAvgStars);
+      if (avgStars < minShellStars) continue;
 
       const GENERIC_SHELL_STYLE_FILLERS = new Set(['高级', '简约', '现代', '质感', '专业', '大气']);
       const shellVisualBlob = [
@@ -1720,27 +1766,63 @@ export function searchVisualShellsV2(dbPath, opts = {}) {
       }
 
       // 3. Shell aesthetic craft (0..32 pts — clearly rewards genuine 4-5★ covers & shells)
-      const shellMinStar = Math.min(Number(cover.stars || 0), Number(section.stars || 0), Number(ending.stars || 0));
-      const coverStar = Number(cover.stars || 0);
+      const shellMinStar = Math.min(coverStar, sectionStar, effectiveEndingStar);
       const craftScore = Math.min(
         32,
         ((avgStars - 1) / 4) * 22 + (coverStar >= 5 ? 9 : coverStar >= 4 ? 7 : 0) + (shellMinStar >= 3 ? 2 : -4),
       );
 
-      // 4. Structured content body richness + 4-piece shell completeness + native .pptx extractability (ADR-043 / ADR-058)
+      // 4. Structured content body richness + 4-piece shell completeness (ADR-072: content & craft first, zero format bias)
       const usableContentCount = Number(d.usable_content_cnt || 0);
       const fileNameStr = String(d.file_name || '');
       const isPptxSource = /\.pptx$/i.test(fileNameStr);
       const sourceFormat = isPptxSource ? 'pptx' : (/\.pdf$/i.test(fileNameStr) ? 'pdf' : 'other');
-      const bodyScore = Math.min(9, Math.sqrt(usableContentCount) * 2.2) + (agenda ? 2.0 : 0) + (isPptxSource ? 3.5 : 0) + (borrowedEndingFromTone ? 0 : (allowTwoPieceCluster ? 2.5 : 0));
+      const bodyScore = Math.min(9, Math.sqrt(usableContentCount) * 2.2) + (agenda ? 2.0 : 0) + (borrowedEndingFromTone ? 0 : (allowTwoPieceCluster ? 2.5 : 0));
 
-      const totalScore = Number((styleScore + scenScore + craftScore + bodyScore).toFixed(2));
+      // 5. Universal industry-vertical affinity, soft proposal-vs-report kind alignment & cutout guard across ALL scenarios (ADR-079)
+      const vertAff = (targetVertical || wantsMediaKit)
+        ? scoreIndustryVerticalAffinity(
+            targetVertical?.id || null,
+            fileNameStr,
+            d.deck_topics_all || cover.business_topic || '',
+            { clientWantsMediaKit: wantsMediaKit },
+          )
+        : { relation: 'neutral', deckVertical: null, scoreForShell: 0 };
+      let kindShellAdj = 0;
+      if (activeScenario && ['seeding', 'pitch', 'product', 'event'].includes(activeScenario.id)) {
+        const wantsReportOrGuide = /月报|周报|季报|结案|复盘|攻略|指南|课件|培训/.test(combinedVertText);
+        if (!wantsReportOrGuide) {
+          if (/月报|周报|季报|结案|复盘报告|攻略|大赛|培训课件/.test(fileNameStr)) kindShellAdj = -14;
+        }
+      }
+      const verticalScore = vertAff.scoreForShell + kindShellAdj;
+
+      // ADR-076 + ADR-078 + ADR-079: Symmetric physical hero-cutout check when client has 0 clean HD hero photos (brand_clean === 0):
+      //   - Clashing-vertical product/hardware/vehicle/bottle cutouts get -12
+      //   - Non-vertical corporate/event/training/data decks (`targetVertical === null`) still down-rank consumer product cutouts (-10)
+      //   - Same-vertical shells receive only a mild -2 nudge toward typography/texture shells so 4A same-industry shells stay eligible
+      const heroCutoutBlob = [
+        cover.raw_layout, cover.raw_visual, cover.layout,
+        section.raw_layout, section.raw_visual, section.layout,
+      ].filter(Boolean).join(' ');
+      const requiresHdHeroAsset = /(?:瓶身|水瓶|瓶装|矿泉水|水花|酒瓶|饮料|口红|粉底|香水瓶|手机|智能手机|闪钻手机|数码|耳机|家电|冰箱|洗衣机|空调|产品图|产品特写|电动车|两轮车|车型|车身|汽车|鞋靴|人物特写|模特|巨型产品|瓶体)/.test(heroCutoutBlob);
+      let hdHeroAdj = 0;
+      if (hasHdHeroAssets === false && requiresHdHeroAsset) {
+        if (vertAff.relation === 'clash') hdHeroAdj = -12;
+        else if (vertAff.relation === 'same') hdHeroAdj = -2;
+        else if (vertAff.relation === 'sibling') hdHeroAdj = -5;
+        else hdHeroAdj = -10;
+      }
+
+      const totalScore = Number((styleScore + scenScore + craftScore + bodyScore + verticalScore + hdHeroAdj).toFixed(2));
       const visualClusterKey = `${detectTonePolarityRich(cover.tone_chrome, cover.background) || 'any'}|${String(cover.tone_chrome || '').toLowerCase()}|${String(cover.background || '').slice(0, 6)}`;
       scored.push({
         deckHash: dh,
         shortHash: dh.slice(0, 12),
         fileName: fileNameStr,
         sourceFormat,
+        ...(targetVertical ? { industryRelation: vertAff.relation, ...(vertAff.deckVertical ? { deckVertical: vertAff.deckVertical } : {}) } : {}),
+        ...(requiresHdHeroAsset ? { requiresHdHeroAsset: true } : {}),
         totalPages: Number(d.total_pages || 0),
         usableContentCount,
         avgShellStars: avgStars,
@@ -1754,6 +1836,7 @@ export function searchVisualShellsV2(dbPath, opts = {}) {
           scenario: Number(scenScore.toFixed(1)),
           craft: Number(craftScore.toFixed(1)),
           body: Number(bodyScore.toFixed(1)),
+          ...(targetVertical ? { vertical: Number(verticalScore.toFixed(1)) } : {}),
         },
         visualClusterKey,
         slides: {
@@ -1800,6 +1883,7 @@ export function searchVisualShellsV2(dbPath, opts = {}) {
     return {
       ok: true,
       detectedScenario: activeScenario ? { id: activeScenario.id, label: activeScenario.label } : null,
+      ...(targetVertical ? { detectedVertical: { id: targetVertical.id, label: targetVertical.label } } : {}),
       styleQuery: combinedStyleText || null,
       totalEligibleDecks: eligibleDecks.length,
       shells: chosen.map((s, idx) => {
@@ -1868,6 +1952,7 @@ export function composeVisualShellsByDecks(dbPath, deckHashes = [], customTitles
           cover: sh.cover,
           ...(sh.agenda ? { agenda: sh.agenda } : {}),
           section: sh.section,
+          ...(sh.contentMaster ? { contentMaster: sh.contentMaster } : {}),
           ending: sh.ending,
         },
       });

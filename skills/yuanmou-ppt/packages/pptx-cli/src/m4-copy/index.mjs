@@ -7,24 +7,35 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { resolveAssetsSummaryPath } from '../shared/assets-summary.mjs';
 import {
+  bindDataToLayout,
   computeLibreOfficeEffectiveOverflowPx,
   isAppendixPage,
+  isAuthorizedGapText,
   layoutParagraphs,
+  PLACEHOLDER_LEAK_RE,
   resolveColorToRGBA,
+  resolveDeckToSceneGraph,
+  runV21HealthChecksSync,
   UNLOCKED_DATA_TYPOGRAPHY_KEYS,
   validateSlideData,
 } from '../../../pptx-core/index.mjs';
 import { loadSystemFontRegistry } from '../font/system-fonts.mjs';
 import { runCrossSlideAudit } from '../shared/cross-slide-audit.mjs';
 import { writeCopyValidationReceipt } from '../shared/copy-receipt.mjs';
+import {
+  INTERNAL_DRAFT_HINT_RE,
+  INTERNAL_GOVERNANCE_ECHO_RE,
+  isSourceExtractedProvenance,
+  parseBriefDualChannels,
+} from '../shared/governance-rules.mjs';
 
-const COPY_SLOP_RE = /不是[^。！？\n]{1,24}而是|深度赋能|生态闭环|核心抓手|打出组合拳|底层逻辑重构|开启新篇章|多维联动|\bgame-?changer\b|\bparadigm shift\b|\bdelve into\b/i;
-const INTERNAL_DRAFT_HINT_RE = /\b(?:TODO|TBD)\b|待拍板|客户点名必留/;
+const COPY_SLOP_RE = /不是[^。！？\n]{1,24}而是|深度赋能|全面赋能|双向赋能|生态闭环|闭环生态|核心抓手|打出组合拳|底层逻辑重构|开启新篇章|重塑新格局|多维联动|——[^\n]{1,40}——|\S+\s+•\s+\S+\s+•\s+\S+|\bgame-?changer\b|\bparadigm shift\b|\bdelve into\b/i;
 const META_NOTE_LEAK_RE = /[（(](?:承接|对接|见第?\d+页|沿用|同上页|保留原|供参考|内部备注|主持即用)[^）)\n]{0,24}[）)]/;
-// ADR-062 (P2-2): Context-aware internal governance date leak — catches "4.16红线 / 严守12.25四不红线 / 12.25 严格去医师化合规铁律"
+// ADR-062 (P2-2) / ADR-074: Context-aware internal governance date leak — catches "4.16红线 / 严守12.25红线 / 12.25 合规铁律"
 // while NEVER false-positiving marketing dates ("3.8大促 / 6.18狂欢 / 12.25圣诞") or decimals ("12.5% 转化要求").
-const INTERNAL_DATE_GOV_RE = /(?<![0-9.])(?:(?:0?[1-9]|1[0-2])\.(?:0?[1-9]|[12]\d|3[01])|\d{4}[-./](?:0?[1-9]|1[0-2])[-./](?:0?[1-9]|[12]\d|3[01]))(?![0-9.])(?!\s*[%％万亿元岁倍天小时年])(?!\s*(?:大促|圣诞|女王|女神|双11|双12|狂欢|节点|档期|发售|上线|开售|首秀|周年))[^\n，。！？；：、（）()【】]{0,12}(?:红线|四不|合规|去医师化|指令|改稿|反馈|评审|定版|终版|要求|口径|铁律|治理)/;
+const INTERNAL_DATE_GOV_RE = /(?<![0-9.])(?:(?:0?[1-9]|1[0-2])\.(?:0?[1-9]|[12]\d|3[01])|\d{4}[-./](?:0?[1-9]|1[0-2])[-./](?:0?[1-9]|[12]\d|3[01]))(?![0-9.])(?!\s*[%％万亿元岁倍天小时年])(?!\s*(?:大促|圣诞|女王|女神|双11|双12|狂欢|节点|档期|发售|上线|开售|首秀|周年))[^\n，。！？；：、（）()【】]{0,12}(?:红线|合规|指令|改稿|反馈|评审|定版|终版|要求|口径|铁律|治理)/;
 const ORPHAN_BRACKET_TITLE_RE = /^\[(\d{1,2})\]\s*/;
+const RAW_MARKDOWN_SYNTAX_RE = /```|^\s*#{1,4}\s+\S/m;
 const UNIT_NUM_LEAK_RE = /(\d+(?:\.\d+)?)\s*(%|万元|万|亿元|亿|元|岁|ml|mL|ML|年|人|名|家|天|小时|倍)/g;
 const NOTE_BRACKET_RE = /【[^】\n]{1,24}】/g;
 
@@ -91,29 +102,82 @@ function extractUnitNumbers(str) {
   return out;
 }
 
-function buildBoundedReferenceSlotsForBatch(lockDoc, slideDir) {
+function formatCompactSlotPosition(extra, budget) {
+  const r = extra?.rect || budget?.boxPx || null;
+  const zone = extra?.spatialZone || null;
+  if (!r && !zone) return undefined;
+  if (r && Number.isFinite(Number(r.x)) && Number.isFinite(Number(r.y))) {
+    const xp = Math.round((Number(r.x) / 1280) * 100);
+    const yp = Math.round((Number(r.y) / 720) * 100);
+    const zLabel = zone || `${yp < 25 ? 'top' : (yp > 78 ? 'bottom' : 'mid')}-${xp < 33 ? 'left' : (xp > 67 ? 'right' : 'center')}`;
+    return `${zLabel}(${xp}%,${yp}%)`;
+  }
+  return String(zone);
+}
+
+function formatCompactSlotStyle(extra, budget) {
+  const fs = Number(extra?.fontSize ?? budget?.fontSizePt ?? 0);
+  if (!(fs > 0)) return undefined;
+  const isBold = Boolean(extra?.bold || (Number(extra?.fontWeight || 0) >= 600) || budget?.bold);
+  const align = String(extra?.align || budget?.align || 'left').toLowerCase();
+  return `${Math.round(fs)}pt${isBold ? ' bold' : ''}${align !== 'left' ? ` ${align}` : ''}`;
+}
+
+function buildBoundedReferenceSlotsForBatch(lockDoc, slideDir, { isDirectReuse = false } = {}) {
   const candidatePath = lockDoc?.referenceSlotsPath || path.join(slideDir, 'reference_slots.json');
+  const resolvedRefPath = candidatePath && existsSync(candidatePath) ? candidatePath : null;
   let refDoc = null;
-  if (candidatePath && existsSync(candidatePath)) {
-    try { refDoc = JSON.parse(readFileSync(candidatePath, 'utf8')); } catch { /* ignore */ }
+  if (resolvedRefPath) {
+    try { refDoc = JSON.parse(readFileSync(resolvedRefPath, 'utf8')); } catch { /* ignore */ }
   }
   const refBySlot = new Map();
   for (const r of refDoc?.slots || []) {
     if (r?.slot) refBySlot.set(normalizeSlotName(r.slot), r);
   }
+  const budgetBySlot = new Map();
+  for (const b of lockDoc?.slotBudgets || []) {
+    if (b?.slot) budgetBySlot.set(normalizeSlotName(b.slot), b);
+  }
   const out = {};
   let totalChars = 0;
-  const MAX_PER_SLOT = 120;
-  const MAX_PER_SLIDE = 1500;
-  const pushEntry = (targetSlot, origText, origCharCount) => {
+  // ADR-081 Source 3: Zero truncation of individual textbox original copy (`360` chars/slot, `4200` chars/slide)
+  // so M4 sees 100% of every box's original role & phrasing for 1-to-1 adaptation!
+  const MAX_PER_SLOT = isDirectReuse ? 1000 : 360;
+  const MAX_PER_SLIDE = isDirectReuse ? 6000 : 4200;
+  const pushEntry = (targetSlot, origText, origCharCount, extra = null) => {
     const clean = String(origText || '').replace(/\s+/g, ' ').trim();
-    if (!clean || totalChars >= MAX_PER_SLIDE) return;
+    if ((!clean && !extra?.origRows?.length) || totalChars >= MAX_PER_SLIDE) return;
     const remain = MAX_PER_SLIDE - totalChars;
     const clipped = clean.slice(0, Math.min(MAX_PER_SLOT, remain));
-    out[targetSlot] = {
-      origCharCount: Number(origCharCount || clean.replace(/\s+/g, '').length),
-      origText: clipped,
-    };
+    const normKey = normalizeSlotName(targetSlot);
+    const budget = budgetBySlot.get(normKey) || null;
+    const pos = formatCompactSlotPosition(extra, budget);
+    const style = formatCompactSlotStyle(extra, budget);
+    if (extra?.kind === 'table' && Array.isArray(extra.origRows)) {
+      const safeRows = [];
+      let rowBudget = Math.min(MAX_PER_SLOT, remain);
+      for (const row of extra.origRows) {
+        if (rowBudget <= 0) break;
+        const cells = Array.isArray(row) ? row.map((c) => String(c ?? '')) : [];
+        const rowLen = cells.join('').length;
+        safeRows.push(cells);
+        rowBudget -= rowLen;
+      }
+      out[targetSlot] = {
+        kind: 'table',
+        ...(pos ? { pos } : {}),
+        origCharCount: Number(origCharCount || clean.replace(/\s+/g, '').length),
+        origRows: safeRows,
+        origText: clipped,
+      };
+    } else {
+      out[targetSlot] = {
+        ...(pos ? { pos } : {}),
+        ...(style ? { style } : {}),
+        origCharCount: Number(origCharCount || clean.replace(/\s+/g, '').length),
+        origText: clipped,
+      };
+    }
     totalChars += clipped.length;
   };
   const bindings = lockDoc?.referenceSlotBindings && typeof lockDoc.referenceSlotBindings === 'object'
@@ -122,16 +186,24 @@ function buildBoundedReferenceSlotsForBatch(lockDoc, slideDir) {
   if (bindings && Object.keys(bindings).length > 0) {
     for (const [slotKey, b] of Object.entries(bindings)) {
       const fullRec = b?.refSlot ? refBySlot.get(normalizeSlotName(b.refSlot)) : null;
-      pushEntry(slotKey, fullRec?.origText || b?.origTextPreview || '', fullRec?.origCharCount ?? b?.origCharCount);
+      pushEntry(slotKey, fullRec?.origText || b?.origTextPreview || '', fullRec?.origCharCount ?? b?.origCharCount, fullRec);
+    }
+    // Always pass through extracted `.pptx` table origRows even when bindings didn't map table slots
+    for (const r of refDoc?.slots || []) {
+      if (r?.slot && r?.kind === 'table' && Array.isArray(r.origRows)) {
+        const normKey = normalizeSlotName(r.slot);
+        if (!out[normKey]) pushEntry(normKey, r.origText || '', r.origCharCount, r);
+      }
     }
   } else if (refDoc && Array.isArray(refDoc.slots)) {
     for (const r of refDoc.slots) {
-      if (r?.slot) pushEntry(normalizeSlotName(r.slot), r.origText || '', r.origCharCount);
+      if (r?.slot) pushEntry(normalizeSlotName(r.slot), r.origText || '', r.origCharCount, r);
     }
   }
   return {
     referenceSlots: Object.keys(out).length > 0 ? out : null,
     refTotalChars: refDoc?.refTotalChars ?? lockDoc?.refTotalChars ?? null,
+    referenceSlotsPath: resolvedRefPath,
   };
 }
 const REPEATED_CRUTCH_TOKENS = Object.freeze([
@@ -140,7 +212,7 @@ const REPEATED_CRUTCH_TOKENS = Object.freeze([
 ]);
 const TRAILING_PUNCT_RE = /[。！？；，、：…—.,!?;:）)】」』"'\s]+$/g;
 const CJK_SINGLE_CHAR_RE = /^[\u4e00-\u9fff]$/;
-const FLATTEN_IGNORE_KEYS = new Set(['src', 'imageSrc', 'iconName', 'role', ...UNLOCKED_DATA_TYPOGRAPHY_KEYS]);
+const FLATTEN_IGNORE_KEYS = new Set(['src', 'imageSrc', 'iconName', 'role', 'placeholder', 'placeholderLabel', ...UNLOCKED_DATA_TYPOGRAPHY_KEYS]);
 
 /**
  * Shared real-font wrap + Kinsoku single-char orphan probe for Stage 3B `validate-copy` (ADR-040).
@@ -207,6 +279,7 @@ function flattenSlotText(val) {
   if (typeof val === 'string' || typeof val === 'number') return String(val);
   if (Array.isArray(val)) return val.map(flattenSlotText).filter(Boolean).join('\n');
   if (typeof val === 'object') {
+    if (val.placeholder === true) return '';
     if (typeof val.text === 'string') return val.text;
     if (Array.isArray(val.paragraphs)) return val.paragraphs.map(flattenSlotText).filter(Boolean).join('\n');
     if (Array.isArray(val.runs)) return val.runs.map((r) => (typeof r === 'string' ? r : String(r?.text ?? ''))).join('');
@@ -266,6 +339,14 @@ export function runPlanCopyBatches({
   const assetsSummaryPath = resolveAssetsSummaryPath(planDir, assetManifest);
   const siblingBriefPath = path.join(planDir, 'brief.md');
   const briefPath = existsSync(siblingBriefPath) ? siblingBriefPath : null;
+  let effectiveCreativeGuardrails = Array.isArray(plan.creativeGuardrails)
+    ? plan.creativeGuardrails.map((x) => String(x || '').trim()).filter(Boolean)
+    : [];
+  if (effectiveCreativeGuardrails.length === 0 && briefPath) {
+    try {
+      effectiveCreativeGuardrails = parseBriefDualChannels(readFileSync(briefPath, 'utf8')).creativeGuardrails;
+    } catch { /* ignore */ }
+  }
 
   const resolvedWpPath = workerPlanPath
     ? path.resolve(workerPlanPath)
@@ -313,13 +394,22 @@ export function runPlanCopyBatches({
       return guide ? { ...b, ...guide } : b;
     });
 
-    const hasLockedZeroImages = Boolean(lockDoc && Array.isArray(lockDoc.imageSlots) && lockDoc.imageSlots.length === 0);
+    const hasReplaceableBgSlot = Boolean(
+      lockDoc && (lockDoc.allowedSlots || []).some((s) => normalizeSlotName(s) === 'bg_img'),
+    );
+    const hasLockedZeroImages = Boolean(
+      lockDoc && Array.isArray(lockDoc.imageSlots) && lockDoc.imageSlots.length === 0 && !hasReplaceableBgSlot,
+    );
     const slideDirForRef = path.dirname(lockPath);
-    const { referenceSlots, refTotalChars } = buildBoundedReferenceSlotsForBatch(lockDoc, slideDirForRef);
+    const pageBorrowMode = p.borrowedFrom?.borrowMode || contentBrief?.borrowMode || null;
+    const isDirectReuse = pageBorrowMode === 'direct_reuse';
+    const { referenceSlots, refTotalChars, referenceSlotsPath } = buildBoundedReferenceSlotsForBatch(lockDoc, slideDirForRef, { isDirectReuse });
     return {
       pageId,
       slideIndex: p.slideIndex ?? idx + 1,
       section: p.section || contentBrief?.section || null,
+      ...(p.subsection || contentBrief?.subsection ? { subsection: p.subsection || contentBrief?.subsection } : {}),
+      ...(p.sectionLevel ? { sectionLevel: p.sectionLevel } : {}),
       pageType: p.pageType || contentBrief?.pageType || 'content',
       pageRole: p.pageRole || contentBrief?.pageRole || null,
       title: p.title || contentBrief?.title || '',
@@ -329,6 +419,9 @@ export function runPlanCopyBatches({
       onSlideNodes: contentBrief?.onSlideNodes ?? p.onSlideNodes ?? null,
       narrativeScript: contentBrief?.narrativeScript || p.speakerNotes || null,
       authorizedGaps: contentBrief?.authorizedGaps || p.authorizedGaps || [],
+      ...(pageBorrowMode ? { borrowMode: pageBorrowMode } : {}),
+      ...(isDirectReuse && referenceSlotsPath ? { referenceSlotsPath } : {}),
+      ...(hasReplaceableBgSlot ? { replaceableBackdropSlot: 'bg_img' } : {}),
       ...(hasLockedZeroImages ? {} : { usableAssets: (contentBrief?.assets || []).filter((a) => a && a.usable !== false) }),
       ...(refPngPath ? { refPngPath } : {}),
       ...(referenceSlots ? { referenceSlots, ...(typeof refTotalChars === 'number' ? { refTotalChars } : {}) } : {}),
@@ -349,8 +442,27 @@ export function runPlanCopyBatches({
     };
   });
 
-  // Compact full-deck headline outline so isolated 3-slide batches maintain register & narrative arc (ADR-046)
-  const deckOutline = enrichedPages.map((ep) => `${ep.pageId} (${ep.pageType}): ${ep.title || '-'}`);
+  // Compact full-deck headline outline + chapter spine so isolated 3-slide batches maintain register, backbone chapter intent & narrative arc (ADR-046 / ADR-063 / ADR-065 / ADR-078)
+  const deckOutline = enrichedPages.map(
+    (ep) => `${ep.pageId} (${ep.pageType}${ep.section ? ` · ${ep.section}` : ''}${ep.subsection ? ` / ${ep.subsection}` : ''}): ${ep.title || '-'}`,
+  );
+  const rawArc = plan.structurePlan?.narrativeArc;
+  const narrativeArc = Array.isArray(rawArc)
+    ? rawArc.map((x) => String(x || '').trim()).filter(Boolean)
+    : (typeof rawArc === 'string' && rawArc.trim() ? [rawArc.trim()] : null);
+  const chapterSpine = Array.isArray(plan.structurePlan?.chapters) && plan.structurePlan.chapters.length > 0
+    ? plan.structurePlan.chapters
+        .slice(0, 12)
+        .map((c) => {
+          const sec = String(c?.section || c?.title || '').trim();
+          const subs = Array.isArray(c?.subsections) && c.subsections.length > 0
+            ? `[${c.subsections.join(' / ')}] `
+            : '';
+          const adapt = String(c?.adaptation || c?.notes || '').trim().slice(0, 60);
+          return sec ? (adapt ? `${sec} ${subs}：${adapt}` : `${sec} ${subs}`.trim()) : '';
+        })
+        .filter(Boolean)
+    : null;
   const batches = [];
   for (let i = 0; i < enrichedPages.length; i += effectiveBatchSize) {
     const slice = enrichedPages.slice(i, i + effectiveBatchSize);
@@ -369,8 +481,12 @@ export function runPlanCopyBatches({
       ...(plan.audience ? { audience: plan.audience } : {}),
       ...(plan.register ? { register: plan.register } : {}),
       ...(briefPath ? { briefPath } : {}),
+      ...(effectiveCreativeGuardrails.length > 0 ? { creativeGuardrails: effectiveCreativeGuardrails } : {}),
+      slotAdaptationRule: '1:1 Per-Slot Role Inheritance — inspect refPngPath + each slot in referenceSlots ({ pos, style, origText }) and rewrite box-by-box into Brief facts while preserving every box original content role & methodology anchors (use onSlideNodes/hardEntities strictly as factual ammunition, never to override box roles).',
       ...(deckPalette ? { palette: deckPalette } : {}),
       ...(assetsSummaryPath ? { assetsSummaryPath } : {}),
+      ...(narrativeArc && narrativeArc.length > 0 ? { narrativeArc } : {}),
+      ...(chapterSpine && chapterSpine.length > 0 ? { chapterSpine } : {}),
       deckOutline,
       metricsLedger: plan.metricsLedger || {},
       prevSlideHook: prevSlide,
@@ -404,6 +520,30 @@ export function runPlanCopyBatches({
  * Stage 3A `layout.lock.json` slot schemas & character budgets, `metricsLedger` consistency,
  * and AI-slop clichés; simultaneously compiles human-readable `YuanMouPPT/copy_deck.md`.
  */
+const ENGLISH_4A_HEADER_RE = /\b(BRIEF\s+RECAP|CONSUMER\s+INSIGHT|TA\s+INSIGHT|PHASE\s*[1-9]|PART\s*0?[1-9]|CONTENTS|TIMELINE|SLOGAN|ROADMAP|BENCHMARK)\b/i;
+
+function checkUnjustifiedTypographyOverride(pageId, slotKey, rawVal, lockDoc, errors) {
+  if (!rawVal || typeof rawVal !== 'object' || Array.isArray(rawVal)) return;
+  if (!isSourceExtractedProvenance(lockDoc)) return;
+  const reason = String(rawVal.overrideReason || '').trim().toLowerCase();
+  if (reason === 'overflow' || reason === 'contrast') return;
+
+  const hasColorOrWeightOverride = rawVal.color !== undefined || rawVal.bold !== undefined || rawVal.fontWeight !== undefined;
+  let bigFontShrink = false;
+  if (typeof rawVal.fontSize === 'number' && Number.isFinite(rawVal.fontSize)) {
+    const budget = (lockDoc.slotBudgets || []).find((b) => normalizeSlotName(b.slot) === normalizeSlotName(slotKey));
+    const baseFs = Number(budget?.fontSizePt || 0);
+    if (baseFs >= 10 && rawVal.fontSize < baseFs * 0.8) {
+      bigFontShrink = true;
+    }
+  }
+  if (hasColorOrWeightOverride || bigFontShrink) {
+    errors.push(
+      `${pageId} slot "${slotKey}": M4_UNJUSTIFIED_TYPOGRAPHY_OVERRIDE — extracted 1:1 slide prohibits overriding color/bold/fontWeight or shrinking fontSize >20% without overrideReason: "overflow" | "contrast"`,
+    );
+  }
+}
+
 export function runValidateCopy({
   planPath = 'YuanMouPPT/pages.json',
   slidesDir = null,
@@ -441,18 +581,26 @@ export function runValidateCopy({
     } catch { /* ignore */ }
   }
 
-  // Load sibling `deck.json` forbiddenTerms (if present) for copy-only sanitization (never scans image file paths)
+  // Load sibling `deck.json` forbiddenTerms, full contract & footer guard (if present)
   let deckForbiddenTerms = [];
+  let unrequestedFooterText = '';
+  let parsedDeckContract = null;
   const siblingDeckPath = path.join(planDir, 'deck.json');
   if (existsSync(siblingDeckPath)) {
     try {
       const dk = JSON.parse(readFileSync(siblingDeckPath, 'utf8'));
+      parsedDeckContract = dk;
       if (Array.isArray(dk?.forbiddenTerms)) {
         deckForbiddenTerms = dk.forbiddenTerms.map((t) => String(t || '').trim()).filter(Boolean);
       }
-    } catch { /* ignore */ }
+      // ADR-071 (P1-5) / ADR-074: Block unrequested non-empty footer text on full decks (no globalThis leak)
+      const fText = String(dk?.chrome?.footer?.text || '').trim();
+      if (fText && pages.length >= 6 && dk?.chrome?.footer?.clientRequested !== true) {
+        unrequestedFooterText = fText;
+      }
+    } catch { unrequestedFooterText = ''; }
   }
-  const fontRegistry = loadSystemFontRegistry();
+  const fontRegistry = loadSystemFontRegistry(parsedDeckContract || undefined);
 
   // Load sibling `asset_manifest.json` (if present) for image-path validity, dirty-asset blocking & over-reuse check
   const assetByAbsPath = new Map();
@@ -492,6 +640,9 @@ export function runValidateCopy({
 
   const errors = [];
   const warnings = [];
+  if (unrequestedFooterText) {
+    errors.push(`UNREQUESTED_FOOTER_TEXT: deck.json sets chrome.footer.text ("${unrequestedFooterText.slice(0, 40)}") without clientRequested: true — leave footer empty "" (page number only) by default.`);
+  }
   const auditSlides = [];
   const isPreservePolicy = String(plan.copyPolicy || 'distill').toLowerCase() === 'preserve';
   const crutchPageSets = new Map();
@@ -508,10 +659,14 @@ export function runValidateCopy({
   }
 
   let validatedSlides = 0;
+  let hasAnyDirectReusePage = false;
+  const currentYear = new Date().getFullYear();
 
   for (let i = 0; i < pages.length; i++) {
     const p = pages[i];
     const pageId = p.pageId || `p${String(p.slideIndex ?? i + 1).padStart(2, '0')}`;
+    const isDirectReusePage = String(p.borrowedFrom?.borrowMode || '').trim() === 'direct_reuse';
+    if (isDirectReusePage) hasAnyDirectReusePage = true;
     const slideDir = path.join(effectiveSlidesDir, pageId);
     const dataPath = path.join(slideDir, 'data.json');
     const localLockPath = path.join(slideDir, 'layout.lock.json');
@@ -531,7 +686,6 @@ export function runValidateCopy({
     if (!dCheck.ok) {
       for (const e of dCheck.errors) errors.push(`${pageId}: ${e}`);
     }
-
     const slotsObj = {
       ...(data.slotBindings && typeof data.slotBindings === 'object' ? data.slotBindings : {}),
       ...(data.slots && typeof data.slots === 'object' ? data.slots : {}),
@@ -545,7 +699,19 @@ export function runValidateCopy({
     if (existsSync(lockPath)) {
       try {
         const lockDoc = JSON.parse(readFileSync(lockPath, 'utf8'));
-        parsedLockDoc = lockDoc;
+        // ADR-074: Prefer provenance persisted in `layout.lock.json`; fall back to sibling `layout.json` only for legacy lock files lacking both fields
+        let lockIsExtracted = isSourceExtractedProvenance(lockDoc);
+        const lockHasProvenanceFields = lockDoc?.isSourceExtracted !== undefined || lockDoc?._provenance !== undefined;
+        if (!lockHasProvenanceFields) {
+          const siblingLayoutPath = path.join(slideDir, 'layout.json');
+          if (existsSync(siblingLayoutPath)) {
+            try {
+              const layObj = JSON.parse(readFileSync(siblingLayoutPath, 'utf8'));
+              lockIsExtracted = isSourceExtractedProvenance(layObj);
+            } catch { /* ignore */ }
+          }
+        }
+        parsedLockDoc = lockIsExtracted ? { ...lockDoc, isSourceExtracted: true } : lockDoc;
         const allowedNorm = new Set((lockDoc.allowedSlots || []).map(normalizeSlotName));
         const requiredNorm = (lockDoc.requiredSlots || []).map(normalizeSlotName);
         if (allowedNorm.size > 0) {
@@ -565,9 +731,9 @@ export function runValidateCopy({
         const checkBudgetFit = (slotLabel, rawSlotVal, budgetObj, isTableCell = false) => {
           const plain = stripSemanticMarkup(flattenSlotText(rawSlotVal)).trim();
           if (!plain) return;
-          const densityMinOrig = multiTextSlotCount >= 2 ? 12 : 20;
+          const densityMinOrig = multiTextSlotCount >= 2 ? 16 : 20;
           const densityLimit = multiTextSlotCount >= 2
-            ? Math.max(Math.round(budgetObj.origCharCount * 1.6), 85)
+            ? Math.max(Math.round(budgetObj.origCharCount * 2.0), 96)
             : Math.max(Math.round(budgetObj.origCharCount * 1.8), 180);
           if (
             !isPreservePolicy &&
@@ -577,7 +743,7 @@ export function runValidateCopy({
             plain.length > densityLimit
           ) {
             warnings.push(
-              `${pageId} slot "${slotLabel}": DENSITY_OVER_TEMPLATE — ${plain.length} chars vs template baseline ~${budgetObj.origCharCount} chars (>${multiTextSlotCount >= 2 ? '1.6x' : '1.8x'}); tighten phrasing to preserve visual breathing room`,
+              `${pageId} slot "${slotLabel}": DENSITY_OVER_TEMPLATE — ${plain.length} chars vs template baseline ~${budgetObj.origCharCount} chars (>${multiTextSlotCount >= 2 ? '2.0x' : '1.8x'}); tighten phrasing to preserve visual breathing room`,
             );
           }
           const wrapRes = measureCopyFitAgainstBudget(plain, budgetObj, rawSlotVal, fontRegistry);
@@ -639,6 +805,13 @@ export function runValidateCopy({
         let pageUnsupportedHlHits = 0;
         for (const [sk, sv] of normSlotMap.entries()) {
           const rawTxt = flattenSlotText(sv);
+          if (RAW_MARKDOWN_SYNTAX_RE.test(rawTxt)) {
+            errors.push(`${pageId} slot "${sk}": RAW_MARKDOWN_SYNTAX_LEAK — slide copy contains raw Markdown heading/fence syntax ("#" or "\`\`\`"); strip Markdown markers`);
+          }
+          const strippedPairedHl = rawTxt.replace(/==([^\s=](?:[^=]*[^\s=])?)==/g, '');
+          if (strippedPairedHl.includes('==')) {
+            errors.push(`${pageId} slot "${sk}": RAW_MARKDOWN_SYNTAX_LEAK — slide copy contains unmatched/raw "==" marker; strip raw "=="`);
+          }
           const guide = slotGuides[sk] || null;
           const slotSupported = Array.isArray(guide?.supportedInlineRoles)
             ? new Set([...(supportedRoles || []), ...guide.supportedInlineRoles])
@@ -671,6 +844,76 @@ export function runValidateCopy({
           errors.push(
             `${pageId}: UNSUPPORTED_INLINE_MARKUP — ${pageUnsupportedHlHits} unsupported ==hl== highlight marker(s) on template without highlight styling; strip ==...==`,
           );
+        }
+
+        // ADR-080: Unified `H01_SPATIAL_FIT` & `H02_EXPLICIT_CONTRAST` Ruler!
+        // Directly invoke `@yuanmou/pptx-core`'s exact scene-graph layout & collision/contrast check (zero cross-role imports,
+        // zero image disk I/O) whenever the locked `layout.json` is present so `validate-copy` and `build-slide` NEVER disagree!
+        const candidateLayoutPath = (lockDoc.layoutPath && existsSync(lockDoc.layoutPath))
+          ? lockDoc.layoutPath
+          : path.join(path.dirname(lockPath), 'layout.json');
+        if (candidateLayoutPath && existsSync(candidateLayoutPath)) {
+          try {
+            const rawLayoutForProbe = JSON.parse(readFileSync(candidateLayoutPath, 'utf8'));
+            const effContract = {
+              ...(parsedDeckContract || {}),
+              schemaVersion: '2.3',
+              canvas: parsedDeckContract?.canvas || { widthPx: 1280, heightPx: 720 },
+              palette: parsedDeckContract?.palette || { bg: '#FFFFFF', textPrimary: '#111827', accent1: '#2563EB' },
+              fonts: parsedDeckContract?.fonts || { latin: ['Inter', 'Arial'], ea: ['PingFang SC', 'Microsoft YaHei'] },
+              safeArea: parsedDeckContract?.safeArea || { top: 40, right: 48, bottom: 36, left: 48 },
+            };
+            const mergedGaps = [
+              ...(Array.isArray(plan.authorizedGaps) ? plan.authorizedGaps : []),
+              ...(Array.isArray(effContract.authorizedGaps) ? effContract.authorizedGaps : []),
+              ...(Array.isArray(data.authorizedGaps) ? data.authorizedGaps : []),
+            ];
+            const boundProbe = bindDataToLayout(rawLayoutForProbe, { ...data, authorizedGaps: mergedGaps });
+            const stubImageDims = (nodes) => {
+              for (const nd of nodes || []) {
+                if (!nd || typeof nd !== 'object') continue;
+                if (nd.type === 'image') {
+                  if (!Number.isFinite(nd.naturalWidth)) nd.naturalWidth = Math.max(64, Math.round(Number(nd.rect?.w) || 800));
+                  if (!Number.isFinite(nd.naturalHeight)) nd.naturalHeight = Math.max(64, Math.round(Number(nd.rect?.h) || 600));
+                }
+                if (Array.isArray(nd.children)) stubImageDims(nd.children);
+                if (nd.itemTemplate) stubImageDims([nd.itemTemplate]);
+              }
+            };
+            stubImageDims(boundProbe.nodes);
+            const resolvedProbe = resolveDeckToSceneGraph({
+              contract: effContract,
+              slides: [{
+                ...boundProbe,
+                pageId,
+                slideIndex: p.slideIndex ?? i + 1,
+                autoFix: true,
+                authorizedGaps: mergedGaps,
+              }],
+              fontRegistry,
+            });
+            const probeHealth = runV21HealthChecksSync({
+              resolvedDeck: resolvedProbe,
+              dirtySlideIndices: [p.slideIndex ?? i + 1],
+              authorizedGaps: mergedGaps,
+            });
+            const alreadyHasOverflowErr = errors.some((e) => e.startsWith(`${pageId} `) && e.includes('COPY_LAYOUT_OVERFLOW'));
+            for (const chk of probeHealth.checks || []) {
+              if (chk.status !== 'fail') continue;
+              if (chk.check === 'H01_SPATIAL_FIT') {
+                for (const iss of chk.issues || []) {
+                  if (alreadyHasOverflowErr && /text overflows box by/.test(iss) && !/table/.test(iss)) continue;
+                  errors.push(`${pageId}: H01_SPATIAL_FIT — ${iss}`);
+                }
+              } else if (chk.check === 'H02_EXPLICIT_CONTRAST') {
+                for (const iss of chk.issues || []) {
+                  errors.push(`${pageId}: H02_EXPLICIT_CONTRAST — ${iss}`);
+                }
+              }
+            }
+          } catch {
+            // Non-fatal if synthetic test lock file omits a full layout.json
+          }
         }
 
         // ADR-036 + ADR-060: Unified image slot contract matching autofix.mjs & resolve.mjs:
@@ -838,8 +1081,21 @@ export function runValidateCopy({
       if (!isFilePathVal) {
         pageTexts.push(txt);
         const normSlotKey = normalizeSlotName(k);
+        const pageTopicProbe = `${p.title || ''} ${p.coreMessage || ''}`;
         const checkRefLeakPair = (label, candidateTxt, refOrigText) => {
-          if (!refOrigText || !candidateTxt || isPreservePolicy) return;
+          if (!refOrigText || !candidateTxt || isPreservePolicy || isDirectReusePage) return;
+          const trimOrig = String(refOrigText).trim();
+          const trimCand = String(candidateTxt).trim();
+          if (/^[A-Z0-9-]{1,4}$/.test(trimOrig)) {
+            const kfsAnchor = /\bKFS\b/i.test(pageTopicProbe) && /^(?:K|F|S|FS)$/.test(trimOrig);
+            const swotAnchor = /\bSWOT\b/i.test(pageTopicProbe) && /^(?:S|W|O|T)$/.test(trimOrig);
+            const a5Anchor = /\bA1[-~—]A5\b/i.test(pageTopicProbe) && /^A[1-5]$/.test(trimOrig);
+            if ((kfsAnchor || swotAnchor || a5Anchor) && !new RegExp(`\\b${trimOrig}\\b`, 'i').test(trimCand)) {
+              const msg = `${pageId} slot "${label}": METHODOLOGY_ANCHOR_OVERWRITTEN — original methodology anchor badge "${trimOrig}" was overwritten with "${trimCand.slice(0, 16)}" on a matching methodology slide; preserve each box's original methodology role 1:1`;
+              if (strictBudgets) errors.push(msg);
+              else warnings.push(msg);
+            }
+          }
           const origNorm = normalizeForLeakMatch(refOrigText);
           const newNorm = normalizeForLeakMatch(candidateTxt);
           if (origNorm.length >= 10 && newNorm.length >= 10) {
@@ -895,6 +1151,15 @@ export function runValidateCopy({
           if (draftHit) {
             warnings.push(`${pageId} slot "${k}": INTERNAL_DRAFT_HINT ("${draftHit[0]}") — rewrite into client-facing proposal language`);
           }
+          const phHit = txt.match(PLACEHOLDER_LEAK_RE);
+          if (phHit) {
+            const authorized = isAuthorizedGapText(txt, plan.authorizedGaps, { pageId, slideIndex: p.slideIndex, slot: k });
+            if (authorized) {
+              warnings.push(`${pageId} slot "${k}": AUTHORIZED_GAP_PLACEHOLDER ("${phHit[0]}") — authorized gap marker; resolve before strict-final delivery`);
+            } else {
+              errors.push(`${pageId} slot "${k}": UNAUTHORIZED_PLACEHOLDER_LEAK ("${phHit[0]}") — remove unfinished placeholder or declare it in pages.json authorizedGaps`);
+            }
+          }
           const metaHit = txt.match(META_NOTE_LEAK_RE);
           if (metaHit) {
             warnings.push(`${pageId} slot "${k}": META_NOTE_LEAK ("${metaHit[0]}") — strip internal production/design parenthetical from client-facing slide`);
@@ -902,6 +1167,23 @@ export function runValidateCopy({
           const govDateHit = txt.match(INTERNAL_DATE_GOV_RE);
           if (govDateHit) {
             errors.push(`${pageId} slot "${k}": INTERNAL_DATE_GOVERNANCE_LEAK ("${govDateHit[0].trim()}") — strip internal revision/compliance date notes from client-facing copy`);
+          }
+          // ADR-071 (B9): Catch un-dated internal governance/prompt echoes on client-facing slides
+          const govEchoHit = txt.match(INTERNAL_GOVERNANCE_ECHO_RE);
+          if (govEchoHit) {
+            errors.push(`${pageId} slot "${k}": INTERNAL_GOVERNANCE_ECHO_LEAK ("${govEchoHit[0]}") — remove internal rule/instruction echo from client-facing copy`);
+          }
+          // ADR-071 / ADR-074: Enforce typography lock on source-extracted slides unless overrideReason is declared
+          if (isSourceExtractedProvenance(parsedLockDoc) && v && typeof v === 'object' && !Array.isArray(v) && v.placeholder !== true) {
+            checkUnjustifiedTypographyOverride(pageId, k, v, parsedLockDoc, errors);
+          }
+          // ADR-071 (P0-3): Warn when iconic English 4A heading is replaced with pure Chinese
+          if (refTextsBySlot.has(normSlotKey)) {
+            const refEngList = refTextsBySlot.get(normSlotKey) || [];
+            const refEngMatch = refEngList.map((r) => String(r || '').match(ENGLISH_4A_HEADER_RE)).find(Boolean);
+            if (refEngMatch && !/[A-Za-z]{3,}/.test(txt) && /[\u4e00-\u9fff]{2,}/.test(txt)) {
+              warnings.push(`${pageId} slot "${k}": ENGLISH_4A_HEADER_LOST — reference uses iconic English header "${refEngMatch[0]}" but copy replaced it with pure Chinese "${txt.slice(0, 24)}"`);
+            }
           }
           const bracketHits = txt.match(NOTE_BRACKET_RE);
           if (bracketHits) pageNoteBracketCount += bracketHits.length;
@@ -921,9 +1203,26 @@ export function runValidateCopy({
         const hardWallLimit = Math.max(380, Math.round(slideRefTotalChars * 1.15));
         const warnWallLimit = Math.max(280, Math.round(slideRefTotalChars * 1.05));
         if (slideNonWsChars > hardWallLimit) {
-          errors.push(`${pageId}: SLIDE_TEXT_WALL — ${slideNonWsChars} on-slide chars exceeds ${hardWallLimit}-char hard limit (target <=220–260 chars); move narrative prose to speakerNotes`);
+          if (isDirectReusePage && slideRefTotalChars === 0) {
+            warnings.push(`${pageId}: SLIDE_TEXT_WALL — ${slideNonWsChars} on-slide chars exceeds ${hardWallLimit}-char ceiling on direct_reuse slide without reference_slots.json; verify visual readability`);
+          } else {
+            errors.push(`${pageId}: SLIDE_TEXT_WALL — ${slideNonWsChars} on-slide chars exceeds ${hardWallLimit}-char hard limit (target <=220–260 chars); move narrative prose to speakerNotes`);
+          }
         } else if (slideNonWsChars > warnWallLimit) {
           warnings.push(`${pageId}: SLIDE_TEXT_WALL — ${slideNonWsChars} on-slide chars exceeds ${warnWallLimit}-char editorial ceiling (target <=220–260 chars); tighten prose for clean scannability`);
+        }
+      }
+      if (isDirectReusePage) {
+        const joinedForYear = pageTexts.join('\n');
+        const seenStaleYears = new Set();
+        const yearRe = /\b(20\d{2})\b/g;
+        let ym;
+        while ((ym = yearRe.exec(joinedForYear)) !== null) {
+          const yr = Number(ym[1]);
+          if (yr >= 2018 && yr <= currentYear - 3 && !seenStaleYears.has(yr) && !briefRawText.includes(String(yr))) {
+            seenStaleYears.add(yr);
+            warnings.push(`DIRECT_REUSE_STALE_DATA_YEAR: ${pageId} 原样沿用页包含历史年份 ${yr}（未见于 brief.md），请确认行业数据未过时。`);
+          }
         }
       }
       if (pageNoteBracketCount >= 2) {
@@ -950,10 +1249,19 @@ export function runValidateCopy({
     auditSlides.push({
       pageId,
       pageType: p.pageType || 'content',
+      section: p.section || null,
+      subsection: p.subsection || null,
+      sectionLevel: p.sectionLevel || null,
       isAppendix: isAppendixPage(p),
       title: resolvedTitle,
       text: pageTexts.join('\n'),
     });
+  }
+
+  if (hasAnyDirectReusePage && deckForbiddenTerms.length === 0) {
+    warnings.push(
+      'DIRECT_REUSE_MISSING_FORBIDDEN_TERMS: 全案包含 direct_reuse 原样沿用页，但 deck.json 未配置 forbiddenTerms，请务必将参考案旧品牌名加入 forbiddenTerms 以防残留。',
+    );
   }
 
   if (!isPreservePolicy) {

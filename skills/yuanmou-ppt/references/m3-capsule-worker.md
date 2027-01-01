@@ -1,78 +1,69 @@
-# M3 视觉设计师 Luna：Stage 3A 盲抄锁骨（1:1 复刻与排版基因锁定）及合包（`m3-capsule-worker.md` · v1.0.0）
+# M3 视觉设计师 Luna：Stage 3A 盲抄锁骨与验收合包（`m3-capsule-worker.md` · v1.0.0）
 
-> **岗位自包含手册**：编写单页 `layout.json` 时**只加读 `references/ir-contracts.md`**。**严禁**开局成批翻阅 `packages/pptx-core` 源码。支持最多 **4 路并行**。**单出口交付纪律**：本岗仅属后台内勤，只落盘契约文件与产物并向阿康汇报路径，严禁直接面向客户发言或呈递任何文件。
+> **岗位自包含手册**：写单页 `layout.json` 时**只加读 `references/ir-contracts.md`**，勿成批翻阅源码。支持最多 **4 路并行**，**每个 3A 子 Agent 单批严控 `3–5` 页独立版式高清精修（严禁单个子 Agent 吞几十页或写 `work/generate_*.mjs` 批处理循环脚本糊弄！）**。**单出口交付纪律**：本岗仅属后台内勤，只落盘契约文件与产物并向阿康汇报路径，严禁直接面向客户发言或呈递任何文件。
 
-## 岗位物理分工红线（ADR-016 / ADR-017 / ADR-037 / ADR-038）
-- **Stage 3A（你只管 1:1 复刻图形、框线、底纹与空白槽坐标，不碰业务文案！）**：
-  1. **只读 `YuanMouPPT/worker_plan.json`、`YuanMouPPT/slides/<pageId>/skeleton_brief.json` 与参考图 `YuanMouPPT/refs/<pageId>.png`**（**严禁读取 `deck_blueprint.json` 或 `pages.json`**；若 `layoutPreseeded: true` 则直接跳过该页 3A）。
-  2. **先 `plan-workers` 再一键并发直抽 `.pptx` + 矢量 `.pdf` 源件物理骨架与底图（最高还原度通道，ADR-037 / ADR-043 / ADR-060）**：
-     - 全案阶段**务必先跑 `plan-workers` 生成 `worker_plan.json`**，随后**立即运行一次 `extract-pptx-layout --from-worker-plan YuanMouPPT/worker_plan.json --deck YuanMouPPT/deck.json --recolor-accent`**（自动跳过已预热页、按源件去重并 4 路并发按 `selectedTemplateId` 拉取并 1:1 抽离 **`.pptx` 与矢量 `.pdf`** 的坐标、自定义路径、色块、原生表、空白文字槽与图片占位槽，**严禁因本地目录看不到 `.pptx` 或模板源件是 `.pdf` 就擅自跳过本步改手画！**）；
-     - **一级底图（无损直拷，0 重绘）**：目视确认源件拷出的全幅底图纯净无旧字/旧 Logo/错生肖后**直接原样沿用**；纯色/双色渐变底仍用原生矢量 `background`，不调生图；
-     - **二级底图（AI 擦字抽纯底）**：遇到扫描版/转曲 PDF、用户模板截图，或拷出的复杂高质感底图上焊死了旧大字 / 他人 Logo / 前景图 / 错生肖时，将原图交宿主可用的生图/修图工具执行纯净底图提取（「严格保留原图材质、纹理、光影与构图，彻底抹除全部文字、Logo、前景图与特定主题元素，自然补全背景纹理，输出 16:9 纯净无字底图」），存至 `YuanMouPPT/shared_assets/bg_<kind>_clean.png` 并设 `isBackdrop: true`，**同套封面/章节/封底共享复用**（全案通常只需 1–3 张，零重复生图，上面正常叠可编辑框线与文字）；无生图工具环境自动降级矢量底纹；
-     - 仅对 `extract_report.json` 中返回 `PDF_RASTER_OR_OUTLINED` / `NO_LOCAL_SOURCE_FETCHER`（或纯截图无源件）的剩余页面走 `inspect-ref` + 1:1 手绘 `layout.json`。
-  3. **纯视觉 1:1 复刻铁律（核心灵魂、零加戏、无框优先 · ADR-062）**：
-     - **1:1 模板骨架复刻是全场景唯一核心灵魂**：已直抽成功的 `.pptx` / 矢量 `.pdf` 骨架必须忠实保留其原始视觉 DNA（`extract_report.json` 记录 `containerDna`），**严禁把直抽骨架推倒重写成带描边/阴影的统一圆角卡片网**（`lock-layout` 硬拦截 `UNWARRANTED_BOX_CHROME`，`pack` 硬拦截把实体盒子伪装成 `role: "decor"` 的同质克隆）；
-     - 严格忠实还原参考图的构图比例、阶梯错落（阶梯递进用 `repeat.staggerY` + `staggerMode`，左平右尖箭条用 `preset: "homePlate"`）、无框留白或实底色块、以及中性黑/白字体基色；**绝不凭空新增参考图没有的红横线、白圆角卡、投影盒、斑马纹或白色页脚垫条**（`chrome.footer.color: "auto"` 自动反色）；**`refs/*.png` 仅为布局参考蓝图，必须用原生矢量/表格/图表/宏 + 客户实图干净重绘，引擎会硬拦截直接将 `refs/*.png` 贴入幻灯片图片/底图**；
-     - **平行模块弹性扩缩（`--lift-repeats` / `--lift-layout`）**：若业务内容比模板多或少 1–2 个平行分栏/卡片，优先在提取时加 `--lift-repeats`（或对现有骨架执行 `extract-pptx-layout --lift-layout <layout.json>`）把静态平行组原地升级为弹性 `repeat` 节点，严禁推倒重画；直抽同步落盘只读 `slides/<pageId>/reference_slots.json` 供 M4 平行借鉴（严禁将业务文案写进 `layout.json`）；
-     - **不要写主观中文 `slotGuide` 教文案写什么**！你的产出只有精准的图形、框线、装饰底纹、空白槽坐标与字号/颜色基线，文字语种与框内精排全部交由 M4 文案指导对照 `refs/<pageId>.png` 独立完成；表格写成 `type: "table"`（仅原表有斑马纹才设 `stripeFill`）。
-  4. **物理签锁 `lock-layout`**：每页骨架完成后立刻运行 `lock-layout --compare`，核对 `compare_skeleton_<pageId>.png` 确认视觉框架 1:1 达标并生成 `layout.lock.json`，**随后立刻交棒 M4 文案指导执行 Stage 3B！**
-- **Stage 3B 后半（验收合包）**：待 M4 交付全部 `data.json` 并通过 `validate-copy` 后，M3 负责 `build-slide --require-lock --compare` 与 `pack --prepare-audit` 交棒 **M5 质检总监**。
+## 岗位分工、L2/L3 按需分级与 `CP_*.png` 1:1 复刻铁律（严禁一刀切每页切图/叠 X 光浪费 Token · ADR-080 / ADR-081）
+- **Stage 3A（单图形承载底色与文字 + 常规页单步并排审图 + 仅 L3 复杂页/返工页按需 `2×` 采色与 `50% X光叠影` 精校）**：
+  1. 只读 `YuanMouPPT/worker_plan.json`、`YuanMouPPT/slides/<pageId>/skeleton_brief.json` 与**高清阅读 `YuanMouPPT/refs/<pageId>.png`（`CP_*.png` 单页原图）**（禁读 `deck_blueprint.json` 或 `pages.json`；`layoutPreseeded: true` 页跳过 3A）。
+  2. **【铁律 1】单图形承载底色与富文本（严禁框中套框或悬浮文本框）**：
+     - 凡圆球、圆角卡片、色带、胶囊标签、步骤箭头等带底色/渐变/描边的节点，**必须在同一个 `shape` 节点上同时定义几何 `rect`、`fill`、`stroke`、`slot`、`slotMeta.origText` 与 `paragraphs`**（标题与正文不同字号/颜色用同一 `shape` 内的多 `paragraphs` / `runs`）；**严禁“先画底色矩形，再在上面叠一个悬浮透明 `textbox`”双层硬叠**！表格文字直接进原生 `table`。
+  3. **【铁律 2】中性黑白灰原色保留，变主题色只变黑白灰以外的有彩色（严禁满屏同色 · `NEUTRAL_GRAY_DYED_TO_THEME` · ADR-082）**：
+     - 换品牌主题色时，**原页中的纯黑/深炭黑文字、冷灰/中灰几何块（如灰圆球、灰金字塔、灰标签）、浅灰卡片底与分隔线、纯白画布必须 100% 保持原黑白灰中性色层次**，**只把原页原本的高饱和有彩色（红/橙/绿/紫/青/旧主题蓝）替换成品牌主题色**，严禁把灰球、灰塔、浅灰底板和黑字全染成浅蓝/深蓝造成满屏同色！若 `deck.json` 显式开启 `"canvasTonePolicy": "uniform_white"`，暗底原页画布统一翻为 `#FFFFFF`、深底白字反转为中性深炭黑 `#111827/#1E293B`，同时完整保留原页拼贴图槽与几何层次。
+  4. **【铁律 3】1:1 前景图槽守恒与高频微矢量 `svgPath` 精描（`IMAGE_SLOTS_CASTRATED` · 禁 `◀ ▶` 字符糊弄）**：
+     - 凡原页含社媒搜索截图、爆文笔记封面卡、达人头像、产品抠图或章节照片墙，**必须 1:1 保留前景 `image` 槽**（`placeholder: true` + `slotMeta.mediaHint` 写清具体画面，**严禁因怕空框删图改画纯色块、严禁用 `isBackdrop` 冒充前景图槽或把多图槽全标 `optional: true` 逃避检查**！）；
+     - 原页左上角标志性 `↗` 页眉角标、双向虚线圆弧、分叉贝塞尔流向线、漏斗多边形与向心箭头必须用 `svgPath` / `connector` 原生重绘，**严禁用 `◀ ▶` 字符三角或穿模直线替代**。
+  5. **【铁律 4】原生 `.pptx` 直抽 vs `CP_*.png` 按 L2/L3 复杂度分级 1:1 复刻（省 Token 且高保真）**：
+     - 先跑 `plan-workers` 与 `extract-pptx-layout --from-worker-plan`：原生 `.pptx` 自动直抽；无 `.pptx` 源件页（`SOURCE_IS_PDF`）以 **`YuanMouPPT/refs/<pageId>.png` 为唯一真值**，严禁一刀切对每页跑局部切图：
+       - **L2 常规页（默认，占大多数：多栏卡片、原生 `table`、原生 `chart`、常规时间轴/矩阵/圆球）**：直接看高清 `refs/<pageId>.png` 单步写 `layout.json`（记下 `slotMeta.origText` / `origRows`），跑 **`lock-layout`** 核对**全页左右并排图 `compare_skeleton_<pageId>.png`** 吻合即一次过锁（不切 `2×` 局部图、不出三联 X 光叠影图）；
+       - **仅 L3 高难异形页（半透明玻璃叠层、锥体/分层椭圆、圆角倒梯形、复杂穿插流程图）或全页并排审图发现偏差需返工校准时**：才按需调 `inspect-ref --crops "zone:x,y,w,h"`（切 `2×` 局部放大图 + 测 `topHex/midHex/bottomHex` 渐变透底与 `darkestInkHex` 文字墨色）及 **`lock-layout --xray`**（或门禁打回返工时自动生成）查看**三联 `50% X光半透明叠影图` `overlay_3panel_<pageId>.png`** 精校对齐（1 轮收敛）；
+       - **局部示意图与氛围底板（按需）**：原页有无字通用平台示意图/图标（`demo_or_icon`）加 `inspect-ref --crops "name:x,y,w,h" --save-crops` 直裁进 `extracted_media/crop_<name>.png`；满版丝绸光晕/肌理底图加 `--clean-backdrop --erase "x,y,w,h;..." [--target-hex <VI色>]` 擦字导出 `extracted_media/clean_backdrop.png`（`isBackdrop: true`）；`zero_photo` 禁挖图片占位框；`brand_product_photo` 撤掉他牌产品旧图设为可替换 `image` 槽（`placeholder: true`），四角旧小 Logo 一律剥除。
+- **Stage 3B 后半（`3–4` 页填词对照闭环与合包）**：待 M4 通过 `validate-copy`（已前置跑通同款 `H01/H02`）后执行 `build-slide --from-worker-plan ... --require-lock --compare --replica`，**每批 `3–4` 页必须逐张肉眼核验填词后的 `qa/compare_<pageId>.png`（左原页 | 右成稿）确认零职责跑偏、零满屏同色与零图槽丢失**，随后跑 `pack --prepare-audit`（自动导出 `qa/missing_assets_plan.json` 三路补图工单）交棒 **M5 质检总监**。
 
 ## 首次渲染前环境自检
-- 首次渲染前运行一次 `node <SKILL_DIR>/scripts/deck_cli.mjs check-env` 确认 Tier-1 LibreOffice 可用（渲染器已自动注入 `FONTCONFIG_FILE`）。
+- 运行一次 `node <SKILL_DIR>/scripts/deck_cli.mjs check-env` 确认 Tier-1 LibreOffice 可用。
 
-## 路线 A：全案编绘 / 局部几页 / 丢截图填内容 / 源件与矢量 PDF 复刻
-1. **拆出物理隔离的 3A `skeleton_brief.json` 与 3B `content_brief.json`（必须先于批抽执行）**：
+## 路线 A：全案编绘 / 局部几页 / 截图与源件复刻
+1. **拆出物理隔离的 3A/3B 任务包（必须先于批抽执行）**：
    ```bash
    node <SKILL_DIR>/scripts/deck_cli.mjs plan-workers --plan YuanMouPPT/pages.json --blueprint YuanMouPPT/deck_blueprint.json --deck YuanMouPPT/deck.json --concurrency 4
    ```
-2. **统一物理提取 `.pptx` + 矢量 `.pdf` 源件（首选）与回退网格预处理**：
-   - **全案首选（4 路并发统一提取 `.pptx` 与矢量 `.pdf`）**：支持 `--from-worker-plan` 自动按 `selectedTemplateId` 拉取源件、单模板 `--template-id` 或本地 `--pptx`：
+2. **并发提取源件（`.pptx` / 矢量 `.pdf` / 位图 `.pdf` 自动识别）与按需预处理**：
+   ```bash
+   # 全案首选：自动跳过预热页，按源件去重 4 路并发提取（按需加 --lift-repeats）
+   node <SKILL_DIR>/scripts/deck_cli.mjs extract-pptx-layout --from-worker-plan YuanMouPPT/worker_plan.json --deck YuanMouPPT/deck.json --recolor-accent [--lift-repeats]
+   # 单页本地 .pptx / .pdf / 截图，或升级静态平行组为弹性 repeat：
+   node <SKILL_DIR>/scripts/deck_cli.mjs extract-pptx-layout --pptx <source.pptx|pdf|png> --page <1based> --deck YuanMouPPT/deck.json --recolor-accent --out YuanMouPPT/slides/<pageId>/layout.json
+   node <SKILL_DIR>/scripts/deck_cli.mjs extract-pptx-layout --lift-layout YuanMouPPT/slides/<pageId>/layout.json [--group-index 0]
+   ```
+   - 仅 L3 复杂异形页/返工校准页，或需裁无字示意图/擦字氛围底板时按需执行：
      ```bash
-     # 全案首选：自动跳过预热页，按源件去重 4 路并发 1:1 抽离 .pptx 与矢量 .pdf 骨架（按需加 --lift-repeats 升格平行组）
-     node <SKILL_DIR>/scripts/deck_cli.mjs extract-pptx-layout --from-worker-plan YuanMouPPT/worker_plan.json --deck YuanMouPPT/deck.json --recolor-accent [--lift-repeats]
-     # 或针对单张本地 .pptx / 将已有静态 layout.json 的平行分栏升级为弹性 repeat：
-     node <SKILL_DIR>/scripts/deck_cli.mjs extract-pptx-layout --pptx <source.pptx> --page <1based> --deck YuanMouPPT/deck.json --recolor-accent --out YuanMouPPT/slides/<pageId>/layout.json
-     node <SKILL_DIR>/scripts/deck_cli.mjs extract-pptx-layout --lift-layout YuanMouPPT/slides/<pageId>/layout.json [--group-index 0]
+     node <SKILL_DIR>/scripts/deck_cli.mjs inspect-ref --in YuanMouPPT/refs/<pageId>.png --out YuanMouPPT/slides/<pageId>/extracted_media [--crops "funnel:680,150,520,480" --save-crops] [--clean-backdrop --erase "72,220,680,180" --target-hex "#1D4E9E"]
      ```
-   - 仅当某页返回 `PDF_RASTER_OR_OUTLINED` / `NO_LOCAL_SOURCE_FETCHER` 或属纯截图无源件复刻时，跑坐标网格图辅助 1:1 手绘：
-     ```bash
-     node <SKILL_DIR>/scripts/deck_cli.mjs inspect-ref --in <ref.png|jpg> --out YuanMouPPT/ref-inspect
-     ```
-   - 客户单独丢来本地矢量 `.pdf` 标杆（不经模板库）时走纯 JS 矢量提取器（严禁 LibreOffice `impress_pdf_import` 失真中转）：
+   - 客户单独提供的本地矢量 `.pdf` 标杆（不经模板库）：
      ```bash
      node <SKILL_DIR>/scripts/deck_cli.mjs pdf-extract-layout --in <source.pdf> --out YuanMouPPT/pdf-vector [--pages 1-5] [--compile-pptx]
      ```
-3. **Stage 3A：纯骨架验净 + 算字数预算 + 物理加锁 `layout.lock.json`**：
+3. **Stage 3A：骨架验净 + 字数预算 + 加锁 `layout.lock.json`**：
    ```bash
+   # 常规 L2 页默认只出全页左右并排图一次过；仅 L3 复杂页或返工精校时加 --xray 出三联 50% X光叠影图
    node <SKILL_DIR>/scripts/deck_cli.mjs lock-layout \
      --deck YuanMouPPT/deck.json \
      --layout YuanMouPPT/slides/<pageId>/layout.json \
-     --page <pageId> --compare --ref YuanMouPPT/refs/<pageId>.png
+     --page <pageId> --compare [--xray] --ref YuanMouPPT/refs/<pageId>.png
    ```
-   - 直接查看 `YuanMouPPT/qa/compare_skeleton_<pageId>.png` 确认 1:1 骨架还原达标后，交阿康派发 **M4 文案指导**！
-4. **Stage 3B 完稿后：一键并发验锁编译（严禁手写 `node -e` 批处理脚本）**：
+4. **Stage 3B 完稿后：并发验锁编译（禁手写 `node -e` 批处理）**：
    ```bash
-   # 全案 / 定点多页推荐：按 worker_plan.json 4 路并发验锁编译（纯改文案时阿康也可直接跑，无需惊动 M3）
    node <SKILL_DIR>/scripts/deck_cli.mjs build-slide \
      --deck YuanMouPPT/deck.json --from-worker-plan YuanMouPPT/worker_plan.json \
      --require-lock --compare [--replica] [--pages P05,P10] --concurrency 4
-   # 单页调试：
-   node <SKILL_DIR>/scripts/deck_cli.mjs build-slide \
-     --deck YuanMouPPT/deck.json --layout YuanMouPPT/slides/<pageId>/layout.json \
-     --data YuanMouPPT/slides/<pageId>/data.json --page <pageId> --require-lock --compare [--replica]
    ```
-   - 若某页在填词时暴露骨架确实选错或需调大框架，由 M3 显式修改 `layout.json` 并重跑 `lock-layout`（严禁私自绕锁）。
-5. **两步打包交接 M5 质检总监（按项目语言命名最终 `.pptx` / `.pdf`：中文 `output/<项目名>_提案方案.pptx` + `output/<项目名>_成稿对照.pdf`，英文 `output/<Project>_Deck.pptx` + `output/<Project>_Compare.pdf`）**：
-   - **Step 5.1 备审封包**（产出对照 PDF、`compare_sheet_*.png`、`YuanMouPPT/qa/audit_telemetry.json`、高清 `renderedPngPath` 与 64 位 `renderSha256`）：
-     ```bash
-     node <SKILL_DIR>/scripts/deck_cli.mjs pack --deck YuanMouPPT/deck.json --out output/<项目名>_提案方案.pptx --prepare-audit --pdf output/<项目名>_成稿对照.pdf [--ref-dir YuanMouPPT/refs]
-     ```
-   - **Step 5.2 凭 M5 签发 `YuanMouPPT/FIDELITY.md` 正式封包**（`>=6` 页整案 `pack` 默认 Fail-Closed 严审 `copy_validation.json` + 反作弊门禁 + `FIDELITY.md`；**`--pdf` 为左右对照版（`<项目名>_成稿对照.pdf` / `<Project>_Compare.pdf`），`--clean-pdf` 为纯净 16:9 演示版（`<项目名>_提案方案.pdf` / `<Project>_Deck.pdf`），两者严禁同路径**，引擎自动硬拦截 `PDF_OUTPUT_PATH_COLLISION`；**严禁自行裸调 `soffice --convert-to pdf`**；仅内部预览草稿才传 `--draft` 且输出路径须含 `draft` 或落在 `YuanMouPPT/` / `work/`）：
-     ```bash
-     node <SKILL_DIR>/scripts/deck_cli.mjs pack --deck YuanMouPPT/deck.json --out output/<项目名>_提案方案.pptx --strict-final --sanitize --pdf output/<项目名>_成稿对照.pdf --clean-pdf output/<项目名>_提案方案.pdf [--ref-dir YuanMouPPT/refs] --fidelity YuanMouPPT/FIDELITY.md
-     ```
+5. **两步封包交接 M5（中文 `output/<项目名>_提案方案.pptx` + `output/<项目名>_成稿对照.pdf`，英文 `output/<Project>_Deck.pptx` + `output/<Project>_Compare.pdf`；`--pdf` 与 `--clean-pdf` 禁同路径，禁裸调 `soffice --convert-to pdf`）**：
+   ```bash
+   # Step 5.1 备审封包
+   node <SKILL_DIR>/scripts/deck_cli.mjs pack --deck YuanMouPPT/deck.json --out output/<项目名>_提案方案.pptx --prepare-audit --pdf output/<项目名>_成稿对照.pdf [--ref-dir YuanMouPPT/refs]
+   # Step 5.2 凭 M5 签发 FIDELITY.md 正式封包（草稿须传 --draft 且落在 YuanMouPPT/ 或 work/ 或含 draft 文件名）
+   node <SKILL_DIR>/scripts/deck_cli.mjs pack --deck YuanMouPPT/deck.json --out output/<项目名>_提案方案.pptx --strict-final --sanitize --pdf output/<项目名>_成稿对照.pdf --clean-pdf output/<项目名>_提案方案.pdf [--ref-dir YuanMouPPT/refs] --fidelity YuanMouPPT/FIDELITY.md
+   ```
 
 ## 既有 `.pptx` 重做页协作边界（ADR-055）
-- **保版式原位改字/换图、全套换字体、删移页及 `mount / checkout / apply / insert / remove / move`** 全部由阿康 Nelson 按 `references/mounted-edit.md` 执行，**Luna 严禁触碰「要保留原版式」的页，更严禁手写脚本批量替换旧页**。
-- 仅当某页明确需要**换版型重做/新增**时，Luna 按标准路线 A 读 `YuanMouPPT/mounted/skin_deck.json` 复刻 Leo 新选版式并签发 `layout.lock.json`（若 `mountedSkin.transparentOverMaster: true` 设 `background: "transparent"` 透出原母版；若 `hasSharedBackdrop: true` 复用 `skin_backdrop.*`），待 M4 填词后 `build-slide --require-lock` 交付 `lockVerified: true` 的 `capsule.json` 交由 Nelson 串行 `insert --capsule --replace <pageId>`。
+- 保版式原位改字/换图、全局换字体、删移页及 `mount / checkout / apply / insert / remove / move` 由阿康按 `references/mounted-edit.md` 执行；Luna 仅处理需**换版型重做/新增**页（读 `YuanMouPPT/mounted/skin_deck.json`，透明母版设 `background: "transparent"` 或复用 `skin_backdrop.*`），交付 `lockVerified: true` 的 `capsule.json` 由 Nelson 串行 `insert --capsule --replace <pageId>`。

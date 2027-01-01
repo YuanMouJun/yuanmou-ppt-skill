@@ -6,8 +6,34 @@
 
 import { existsSync, mkdirSync, openSync, readFileSync, readSync, statSync, unlinkSync, closeSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
-import { detectRepeatingGroups, extractPptxSlideToLayoutIr, liftStaticGroupToRepeat } from '../../../pptx-core/index.mjs';
+import { detectRepeatingGroups, extractPptxSlideToLayoutIr, liftStaticGroupToRepeat, sha256Hex } from '../../../pptx-core/index.mjs';
 import { resolveDeckConfigPath } from '../shared/config-loader.mjs';
+import { LEGIT_FALLBACK_REASONS } from '../shared/governance-rules.mjs';
+import {
+  applyContentMasterToForeignSlide,
+  buildRawNodeManifest,
+  extractContentMasterProfile,
+} from '../shared/skeleton-integrity.mjs';
+
+export function writeFailureExtractReport(absOutLayout, payload = {}) {
+  if (!absOutLayout) return null;
+  const slideDir = path.dirname(path.resolve(absOutLayout));
+  mkdirSync(slideDir, { recursive: true });
+  const reportPath = path.join(slideDir, 'extract_report.json');
+  writeFileSync(reportPath, JSON.stringify({
+    ok: false,
+    reason: payload.reason || 'EXTRACT_FAILED',
+    ...(payload.subReason ? { subReason: payload.subReason } : {}),
+    ...(payload.ocrFallbackReason ? { ocrFallbackReason: payload.ocrFallbackReason } : {}),
+    sourceFormat: payload.sourceFormat || null,
+    pageId: payload.pageId || null,
+    templateId: payload.templateId || null,
+    message: payload.message || '',
+    ...(payload.backdropPath ? { backdropPath: payload.backdropPath } : {}),
+    recordedAt: new Date().toISOString(),
+  }, null, 2), 'utf8');
+  return reportPath;
+}
 
 /**
  * Fast ZIP End-of-Central-Directory signature (`0x50 0x4b 0x05 0x06`) integrity probe (ADR-042).
@@ -84,6 +110,7 @@ export async function runExtractPptxLayout({
   deckPath = null,
   pageId = null,
   pageType = 'content',
+  photoDependency = null,
   recolorAccent = false,
   refsSourceDir = 'YuanMouPPT/refs_source',
   concurrency = 4,
@@ -124,30 +151,54 @@ export async function runExtractPptxLayout({
   let effectivePage = Math.max(1, Number(page) || 1);
   let resolvedTemplateId = templateId ? String(templateId).trim() : null;
   let sourceMeta = null;
+  const absOutLayoutHint = outLayoutPath ? path.resolve(outLayoutPath) : null;
+  const hintPageId = pageId || (absOutLayoutHint ? path.basename(path.dirname(absOutLayoutHint)) : null);
 
   if (!effectivePptxPath && resolvedTemplateId) {
     const { resolveSlideSourceMeta, loadOptionalLocalSourceFetcher } = await import('../shared/strategy-deck-search.mjs');
     sourceMeta = await resolveSlideSourceMeta(dbPath || '', resolvedTemplateId, { forcePublicTrial });
     if (!sourceMeta) {
-      return {
+      const res = {
         ok: false,
         reason: 'TEMPLATE_NOT_FOUND',
+        pageId: hintPageId,
         templateId: resolvedTemplateId,
         message: `Template ID "${resolvedTemplateId}" not found in SQLite index.`,
       };
+      writeFailureExtractReport(absOutLayoutHint, res);
+      return res;
     }
     effectivePage = sourceMeta.physicalPage || effectivePage;
     const isPdfSource = sourceMeta.format === 'pdf' || /\.pdf$/i.test(String(sourceMeta.fileName || ''));
-    const verifySourceFile = (fp) => (isPdfSource ? hasValidPdfIntegrity(fp) : hasValidZipEocd(fp));
+    // ADR-080: Retire library `.pdf` source-file downloading & layer-guessing pipeline!
+    // Library PDF templates use pre-split `refs/<pageId>.png` (`CP_*.png`) + SQLite `photoDependency` / `refImageSlots`
+    // as the single visual truth for 1:1 native editable shape/table reconstruction (explicit `--pptx <local.pdf>` remains supported).
+    if (isPdfSource) {
+      const res = {
+        ok: false,
+        reason: 'SOURCE_IS_PDF',
+        sourceFormat: 'pdf',
+        pageId: hintPageId,
+        templateId: resolvedTemplateId,
+        fileName: sourceMeta.fileName,
+        message: 'Library PDF source extraction retired (ADR-080): reconstruct 1:1 native editable shapes/tables directly against refs/<pageId>.png (CP_*.png) using skeleton_brief.json photoDependency & refImageSlots.',
+      };
+      writeFailureExtractReport(absOutLayoutHint, res);
+      return res;
+    }
+    const verifySourceFile = (fp) => hasValidZipEocd(fp);
     if (!sourceMeta.sourceFileId) {
-      return {
+      const res = {
         ok: false,
         reason: 'NO_SOURCE_FILE_ID',
         sourceFormat: isPdfSource ? 'pdf' : 'pptx',
+        pageId: hintPageId,
         templateId: resolvedTemplateId,
         fileName: sourceMeta.fileName,
         message: 'Template source deck has no sourceFileId in SQLite index; pass --pptx <local.pptx|local.pdf> directly.',
       };
+      writeFailureExtractReport(absOutLayoutHint, res);
+      return res;
     }
     const absRefsDir = path.resolve(refsSourceDir || 'YuanMouPPT/refs_source');
     mkdirSync(absRefsDir, { recursive: true });
@@ -164,14 +215,17 @@ export async function runExtractPptxLayout({
     if (!effectivePptxPath) {
       const fetcher = await loadOptionalLocalSourceFetcher();
       if (!fetcher) {
-        return {
+        const res = {
           ok: false,
           reason: 'NO_LOCAL_SOURCE_FETCHER',
           sourceFormat: isPdfSource ? 'pdf' : 'pptx',
+          pageId: hintPageId,
           templateId: resolvedTemplateId,
           fileName: sourceMeta.fileName,
           message: 'No local source fetcher mounted; pass --pptx <local.pptx|local.pdf> directly or use visual reference inspection.',
         };
+        writeFailureExtractReport(absOutLayoutHint, res);
+        return res;
       }
       const fetchKey = String(sourceMeta.sourceFileId);
       const doFetch = async () => {
@@ -194,7 +248,12 @@ export async function runExtractPptxLayout({
       };
       if (_inFlightFetches instanceof Map) {
         if (!_inFlightFetches.has(fetchKey)) {
-          _inFlightFetches.set(fetchKey, doFetch());
+          // ADR-069: Evict rejected promises immediately so sibling slides can retry cleanly
+          const fetchPromise = doFetch().catch((err) => {
+            _inFlightFetches.delete(fetchKey);
+            throw err;
+          });
+          _inFlightFetches.set(fetchKey, fetchPromise);
         }
         effectivePptxPath = await _inFlightFetches.get(fetchKey);
       } else {
@@ -227,8 +286,34 @@ export async function runExtractPptxLayout({
     ? path.resolve(outLayoutPath)
     : path.resolve('YuanMouPPT', 'slides', effectivePageId, 'layout.json');
 
-  // ADR-060: Unified vector PDF 1:1 skeleton extraction (dynamically lazy-loaded to preserve G04 isolation)
-  if (path.extname(effectivePptxPath).toLowerCase() === '.pdf') {
+  // ADR-072: Direct bitmap screenshot (.png/.jpg/.jpeg/.webp) 1:1 OCR + pixel-geometry extraction
+  const srcExt = path.extname(effectivePptxPath).toLowerCase();
+  if (['.png', '.jpg', '.jpeg', '.webp'].includes(srcExt)) {
+    const { extractRasterImageToLayout } = await import('../pdf/raster-extractor.mjs');
+    const imgRes = extractRasterImageToLayout({
+      imagePath: effectivePptxPath,
+      outLayoutPath: absOutLayout,
+      pageId: effectivePageId,
+      pageType,
+      selectedTemplateId: resolvedTemplateId,
+      deckContract,
+      recolorAccent: Boolean(recolorAccent && deckContract?.palette?.accent1),
+      sourceFormat: 'image',
+      provenance: 'bitmap_ocr',
+      sourceRefPath: effectivePptxPath,
+      physicalPage: effectivePage,
+    });
+    if (!imgRes?.ok) {
+      writeFailureExtractReport(absOutLayout, { ...imgRes, pageId: effectivePageId, templateId: resolvedTemplateId, sourceFormat: 'image' });
+    }
+    return {
+      ...imgRes,
+      ...(sourceMeta ? { sourceFileName: sourceMeta.fileName, deckHash: sourceMeta.deckHash } : {}),
+    };
+  }
+
+  // ADR-060 + ADR-072: Unified vector PDF 1:1 skeleton extraction with automatic bitmap 1:1 fallback
+  if (srcExt === '.pdf') {
     if (!hasValidPdfIntegrity(effectivePptxPath)) {
       throw new Error(`Invalid/truncated PDF source file: ${effectivePptxPath}`);
     }
@@ -245,6 +330,36 @@ export async function runExtractPptxLayout({
       recolorAccent: Boolean(recolorAccent && deckContract?.palette?.accent1),
       liftRepeats: Boolean(liftRepeats),
     });
+    if (!pdfRes?.ok && pdfRes?.reason === 'PDF_RASTER_OR_OUTLINED' && pdfRes?.subReason !== 'OVERFRAGMENTED_VECTOR') {
+      const { extractRasterPdfPageToLayout } = await import('../pdf/raster-extractor.mjs');
+      const rasterRes = extractRasterPdfPageToLayout({
+        pdfPath: effectivePptxPath,
+        physicalPage: effectivePage,
+        outLayoutPath: absOutLayout,
+        pageId: effectivePageId,
+        pageType,
+        selectedTemplateId: resolvedTemplateId,
+        deckContract,
+        recolorAccent: Boolean(recolorAccent && deckContract?.palette?.accent1),
+        existingBackdropPath: pdfRes.backdropPath || null,
+      });
+      if (rasterRes?.ok) {
+        return {
+          ...rasterRes,
+          ...(sourceMeta ? { sourceFileName: sourceMeta.fileName, deckHash: sourceMeta.deckHash } : {}),
+        };
+      }
+      const failRes = {
+        ...pdfRes,
+        ocrFallbackReason: rasterRes?.reason || 'RASTER_OCR_FAILED',
+        ...(sourceMeta ? { sourceFileName: sourceMeta.fileName, deckHash: sourceMeta.deckHash } : {}),
+      };
+      writeFailureExtractReport(absOutLayout, failRes);
+      return failRes;
+    }
+    if (!pdfRes?.ok) {
+      writeFailureExtractReport(absOutLayout, pdfRes);
+    }
     return {
       ...pdfRes,
       ...(sourceMeta ? { sourceFileName: sourceMeta.fileName, deckHash: sourceMeta.deckHash } : {}),
@@ -270,6 +385,7 @@ export async function runExtractPptxLayout({
     mediaPrefix: relMediaPrefix,
     recolorAccent: Boolean(recolorAccent && deckContract?.palette?.accent1),
     targetPalette: deckContract?.palette || null,
+    photoDependency: photoDependency || null,
   });
 
   mkdirSync(slideDir, { recursive: true });
@@ -290,11 +406,18 @@ export async function runExtractPptxLayout({
     }
   }
 
-  writeFileSync(absOutLayout, JSON.stringify(finalLayout, null, 2), 'utf8');
+  const rawLayoutStr = JSON.stringify(finalLayout, null, 2);
+  writeFileSync(absOutLayout, rawLayoutStr, 'utf8');
+  const rawExtractedSha256 = sha256Hex(rawLayoutStr);
+  const rawNodeManifest = buildRawNodeManifest(finalLayout.nodes || []);
   const reportPath = path.join(slideDir, 'extract_report.json');
   writeFileSync(reportPath, JSON.stringify({
+    ok: true,
+    sourceFormat: 'pptx',
     ...extracted.report,
     ...(liftedInfo ? { liftedRepeat: liftedInfo } : {}),
+    rawExtractedSha256,
+    rawNodeManifest,
     sourcePptxPath: effectivePptxPath,
     layoutPath: absOutLayout,
     ...(sourceMeta ? { sourceFileName: sourceMeta.fileName, deckHash: sourceMeta.deckHash } : {}),
@@ -392,11 +515,73 @@ export async function runExtractPptxBatchFromWorkerPlan({
       templateId: String(p.selectedTemplateId),
       outLayoutPath: absLayout,
       pageType: p.pageType || 'content',
+      photoDependency: p.photoDependency || null,
+      sourceDeckHash: p.sourceDeckHash || null,
+      sameAsAnchorDeck: p.sameAsAnchorDeck,
     });
   }
 
+  // ADR-069 + ADR-080: Two-phase batch execution (downloads native `.pptx` sources only; library `.pdf` templates skip download & use `CP_*.png` replica)
   const maxConc = Math.max(1, Math.min(4, Number(concurrency) || 4));
   const inFlightFetches = new Map();
+  const absRefsDirBatch = path.resolve(effectiveRefsDir);
+  mkdirSync(absRefsDirBatch, { recursive: true });
+
+  const { resolveSlideSourceMeta, loadOptionalLocalSourceFetcher } = await import('../shared/strategy-deck-search.mjs');
+  const localFetcher = await loadOptionalLocalSourceFetcher();
+  if (localFetcher && tasks.length > 0) {
+    const uniqueSourceJobs = new Map();
+    for (const t of tasks) {
+      const meta = await resolveSlideSourceMeta(dbPath || '', t.templateId, { forcePublicTrial });
+      if (!meta?.sourceFileId) continue;
+      const isPdf = meta.format === 'pdf' || /\.pdf$/i.test(String(meta.fileName || ''));
+      if (isPdf) continue;
+      const key = String(meta.sourceFileId);
+      if (uniqueSourceJobs.has(key)) continue;
+      const safeName = path.basename(String(meta.fileName || `${meta.sourceFileId}.pptx`)).replace(/[\\/:*?"<>|]+/g, '_');
+      const localPath = path.join(absRefsDirBatch, safeName);
+      if (existsSync(localPath) && hasValidZipEocd(localPath)) continue;
+      uniqueSourceJobs.set(key, {
+        sourceFileId: meta.sourceFileId,
+        fileName: meta.fileName,
+        localPath,
+        isPdf: false,
+      });
+    }
+    const dlList = [...uniqueSourceJobs.values()];
+    if (dlList.length > 0) {
+      let dlCursor = 0;
+      const dlConc = Math.min(2, dlList.length);
+      const dlWorker = async () => {
+        while (dlCursor < dlList.length) {
+          const job = dlList[dlCursor++];
+          const tryOnce = async () => {
+            const dl = await localFetcher({
+              sourceFileId: job.sourceFileId,
+              fileName: job.fileName,
+              outDir: absRefsDirBatch,
+            });
+            const okIntegrity = dl?.filePath && (job.isPdf ? hasValidPdfIntegrity(dl.filePath) : hasValidZipEocd(dl.filePath));
+            if (!okIntegrity) {
+              if (dl?.filePath && existsSync(dl.filePath)) {
+                try { unlinkSync(dl.filePath); } catch { /* ignore */ }
+              }
+              throw new Error(`Integrity check failed for ${job.fileName}`);
+            }
+          };
+          try {
+            await tryOnce();
+          } catch {
+            // 1 retry after short backoff before letting Phase 2 surface the error cleanly
+            await new Promise((r) => setTimeout(r, 1500));
+            try { await tryOnce(); } catch { /* Phase 2 will record clean per-slide EXTRACT_FAILED */ }
+          }
+        }
+      };
+      await Promise.all(Array.from({ length: dlConc }, () => dlWorker()));
+    }
+  }
+
   const results = new Array(tasks.length);
   let cursor = 0;
 
@@ -412,6 +597,7 @@ export async function runExtractPptxBatchFromWorkerPlan({
           deckPath: effectiveDeckPath,
           pageId: t.pageId,
           pageType: t.pageType,
+          photoDependency: t.photoDependency || null,
           recolorAccent,
           liftRepeats,
           refsSourceDir: effectiveRefsDir,
@@ -419,26 +605,138 @@ export async function runExtractPptxBatchFromWorkerPlan({
           _inFlightFetches: inFlightFetches,
         });
       } catch (err) {
-        results[idx] = {
+        const failRes = {
           ok: false,
           pageId: t.pageId,
           templateId: t.templateId,
           reason: 'EXTRACT_FAILED',
           message: err instanceof Error ? err.message : String(err),
         };
+        writeFailureExtractReport(path.resolve(t.outLayoutPath), failRes);
+        results[idx] = failRes;
       }
     }
   };
 
   await Promise.all(Array.from({ length: Math.min(maxConc, tasks.length) }, () => workerFn()));
-  const extractedCount = results.filter((r) => r?.ok).length;
-  const extractedPptxCount = results.filter((r) => r?.ok && r?.sourceFormat !== 'pdf').length;
-  const extractedPdfCount = results.filter((r) => r?.ok && r?.sourceFormat === 'pdf').length;
-  const rasterPdfFallbackCount = results.filter((r) => r?.reason === 'PDF_RASTER_OR_OUTLINED' || r?.reason === 'SOURCE_IS_PDF').length;
-  const failedCount = results.filter((r) => !r?.ok && r?.reason !== 'PDF_RASTER_OR_OUTLINED' && r?.reason !== 'SOURCE_IS_PDF').length;
 
+  // ADR-077: Unified Content-Page Master alignment across multi-deck proposals.
+  // Strip foreign header chrome/backdrop on grafted/reselected foreign content slides and snap their title & base background
+  // onto the anchor reference deck's standard reading Content Master BEFORE lock-layout reads extract_report.json.
+  let unifiedForeignMasterCount = 0;
+  let deckContentObj = null;
+  if (effectiveDeckPath && existsSync(effectiveDeckPath)) {
+    try { deckContentObj = JSON.parse(readFileSync(effectiveDeckPath, 'utf8')); } catch { deckContentObj = null; }
+  }
+  const hasForeignContentTasks = Boolean(
+    wp.anchorDeckHash
+    && deckContentObj?.unifyContentMaster !== false
+    && tasks.some((t, i) => results[i]?.ok && t.sameAsAnchorDeck === false && String(t.pageType || 'content').toLowerCase() === 'content'),
+  );
+  if (hasForeignContentTasks) {
+    let masterProfile = null;
+    const preferredMasterSlideId = wp.contentMaster?.slideId || null;
+    const anchorCandidates = tasks
+      .map((t, i) => ({ t, r: results[i] }))
+      .filter((x) => x.r?.ok && x.t.sameAsAnchorDeck === true && String(x.t.pageType || 'content').toLowerCase() === 'content' && existsSync(x.t.outLayoutPath));
+    if (preferredMasterSlideId) {
+      anchorCandidates.sort((a, b) => (a.t.templateId === preferredMasterSlideId ? -1 : (b.t.templateId === preferredMasterSlideId ? 1 : 0)));
+    }
+    for (const cand of anchorCandidates) {
+      try {
+        const lay = JSON.parse(readFileSync(cand.t.outLayoutPath, 'utf8'));
+        const prof = extractContentMasterProfile(lay, {
+          canvasW: deckContentObj?.canvas?.widthPx ?? 1280,
+          canvasH: deckContentObj?.canvas?.heightPx ?? 720,
+        });
+        if (prof) {
+          masterProfile = { ...prof, sourcePageId: cand.t.pageId, sourceTemplateId: cand.t.templateId };
+          break;
+        }
+      } catch { /* ignore */ }
+    }
+    // If none of the body slides came from the anchor deck (e.g. shell-only anchor deck with a DB contentMaster slide), extract that 1 slide transiently
+    if (!masterProfile && preferredMasterSlideId) {
+      const tmpMasterLayout = path.join(wpDir, '_master_probe', 'layout.json');
+      try {
+        const mRes = await runExtractPptxLayout({
+          templateId: preferredMasterSlideId,
+          dbPath,
+          outLayoutPath: tmpMasterLayout,
+          deckPath: effectiveDeckPath,
+          pageId: '_master_probe',
+          pageType: 'content',
+          recolorAccent,
+          refsSourceDir: effectiveRefsDir,
+          forcePublicTrial,
+          _inFlightFetches: inFlightFetches,
+        });
+        if (mRes?.ok && existsSync(tmpMasterLayout)) {
+          const lay = JSON.parse(readFileSync(tmpMasterLayout, 'utf8'));
+          const prof = extractContentMasterProfile(lay, {
+            canvasW: deckContentObj?.canvas?.widthPx ?? 1280,
+            canvasH: deckContentObj?.canvas?.heightPx ?? 720,
+          });
+          if (prof) masterProfile = { ...prof, sourceTemplateId: preferredMasterSlideId };
+        }
+      } catch { /* non-fatal */ }
+    }
+    if (masterProfile) {
+      writeFileSync(path.join(wpDir, 'content_master.json'), JSON.stringify(masterProfile, null, 2), 'utf8');
+      for (let i = 0; i < tasks.length; i++) {
+        const t = tasks[i];
+        const r = results[i];
+        if (!r?.ok || t.sameAsAnchorDeck !== false || String(t.pageType || 'content').toLowerCase() !== 'content') continue;
+        if (!existsSync(t.outLayoutPath)) continue;
+        try {
+          const foreignLay = JSON.parse(readFileSync(t.outLayoutPath, 'utf8'));
+          const unified = applyContentMasterToForeignSlide(foreignLay, masterProfile, {
+            canvasW: deckContentObj?.canvas?.widthPx ?? 1280,
+            canvasH: deckContentObj?.canvas?.heightPx ?? 720,
+          });
+          if (!unified.applied) continue;
+          const nextStr = JSON.stringify(unified.layout, null, 2);
+          writeFileSync(t.outLayoutPath, nextStr, 'utf8');
+          const slideDir = path.dirname(t.outLayoutPath);
+          const repPath = path.join(slideDir, 'extract_report.json');
+          if (existsSync(repPath)) {
+            const rep = JSON.parse(readFileSync(repPath, 'utf8'));
+            const prevGlyphSet = new Set(
+              (rep.rawNodeManifest || []).filter((m) => m?.isGlyphCluster && m?.id).map((m) => m.id),
+            );
+            rep.rawExtractedSha256 = sha256Hex(nextStr);
+            rep.nodeCount = (unified.layout.nodes || []).length;
+            rep.rawNodeManifest = buildRawNodeManifest(unified.layout.nodes || [], { glyphClusterIds: prevGlyphSet });
+            rep.unifiedWithAnchorMaster = true;
+            writeFileSync(repPath, JSON.stringify(rep, null, 2), 'utf8');
+          }
+          const refSlotsFile = path.join(slideDir, 'reference_slots.json');
+          if (existsSync(refSlotsFile)) {
+            const rsDoc = JSON.parse(readFileSync(refSlotsFile, 'utf8'));
+            const tSlot = (rsDoc.slots || []).find((s) => s?.slot === 'title');
+            if (tSlot) {
+              tSlot.rect = { ...masterProfile.titleRect };
+              tSlot.align = masterProfile.titleAlign;
+              tSlot.fontSize = masterProfile.titleRunStyle.fontSize;
+            }
+            writeFileSync(refSlotsFile, JSON.stringify(rsDoc, null, 2), 'utf8');
+          }
+          unifiedForeignMasterCount++;
+        } catch { /* non-fatal */ }
+      }
+    }
+  }
+
+  const extractedCount = results.filter((r) => r?.ok).length;
+  const extractedPptxCount = results.filter((r) => r?.ok && r?.sourceFormat !== 'pdf' && r?.extractionMode !== 'raster_ocr_geometry').length;
+  const extractedPdfCount = results.filter((r) => r?.ok && r?.sourceFormat === 'pdf' && r?.extractionMode !== 'raster_ocr_geometry').length;
+  const extractedRasterCount = results.filter((r) => r?.ok && r?.extractionMode === 'raster_ocr_geometry').length;
+  const rasterPdfFallbackCount = results.filter((r) => !r?.ok && LEGIT_FALLBACK_REASONS.has(r?.reason)).length;
+  const failedCount = results.filter((r) => !r?.ok && !LEGIT_FALLBACK_REASONS.has(r?.reason)).length;
+
+  // ADR-069: Fail-closed — NEVER report ok: true when real extraction failures occurred!
   return {
-    ok: true,
+    ok: failedCount === 0,
     mode: 'batch-worker-plan',
     workerPlanPath: absWp,
     totalUniqueLayouts: tasks.length + skippedPreseeded.length,
@@ -446,8 +744,10 @@ export async function runExtractPptxBatchFromWorkerPlan({
     extractedCount,
     extractedPptxCount,
     extractedPdfCount,
+    extractedRasterCount,
     rasterPdfFallbackCount,
     pdfFallbackCount: rasterPdfFallbackCount,
+    ...(unifiedForeignMasterCount > 0 ? { unifiedForeignMasterCount } : {}),
     failedCount,
     skippedPreseeded,
     results,

@@ -346,6 +346,13 @@ export function bindDataToLayout(frozenLayout, slideData = null) {
           const boundVal = hasKey ? mergedBindings[slotKey] : undefined;
           if (!hasKey || boundVal === null || boundVal === undefined) {
             if (node.optional === true) {
+              // ADR-077: Replaceable backdrop with default extracted `src` stays intact when omitted from `data.json`
+              // (only explicit `null` prunes it; passing a file path replaces `src` cleanly).
+              if (!hasKey && node.type === 'image' && node.src && (node.isBackdrop === true || node.replaceableBackdrop === true)) {
+                delete node.slot;
+                kept.push(node);
+                continue;
+              }
               delete normalizedBindings[slotKey];
               collectSubtreeIds(node, prunedNodeIds);
               continue;

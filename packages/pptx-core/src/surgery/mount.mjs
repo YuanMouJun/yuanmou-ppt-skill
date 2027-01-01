@@ -1213,7 +1213,10 @@ export async function linkCapsulesWithMasterTemplate(capsules, masterPptxBytes, 
     }
   }
   const masterCfg = deckMeta.masterTemplate || {};
-  const resolveLayoutForPageType = (pageType) => {
+  const resolveLayoutForPageType = (pageType, sourceSlideLayoutIndex = null, sameAsMaster = true) => {
+    if (sameAsMaster !== false && Number.isInteger(sourceSlideLayoutIndex) && availableLayouts.has(sourceSlideLayoutIndex)) {
+      return `../slideLayouts/slideLayout${sourceSlideLayoutIndex}.xml`;
+    }
     const pt = String(pageType || 'content').toLowerCase();
     let idx = masterCfg.contentLayoutIndex;
     if (pt === 'cover') idx = masterCfg.coverLayoutIndex ?? idx;
@@ -1282,7 +1285,7 @@ export async function linkCapsulesWithMasterTemplate(capsules, masterPptxBytes, 
     const sldId = 256 + i;
     slideSldIds.push(sldId);
     const slidePart = `ppt/slides/slide${slideNum}.xml`;
-    const layoutTarget = resolveLayoutForPageType(cap.pageType);
+    const layoutTarget = resolveLayoutForPageType(cap.pageType, cap.sourceSlideLayoutIndex, cap.sameAsMaster);
 
     let slideXmlStr = cap.slideXml;
     const slideRels = [

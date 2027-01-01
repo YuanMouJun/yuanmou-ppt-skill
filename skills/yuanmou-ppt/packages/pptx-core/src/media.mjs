@@ -585,21 +585,39 @@ export async function generateWireframePlaceholderPng({
     rgba[off + 3] = 255;
   }
 
-  const margin = Math.max(6, Math.round(Math.min(w, h) * 0.06));
-  drawDashedRect(rgba, w, h, margin, margin, w - margin * 2 - 1, h - margin * 2 - 1, fg, 8, 6, 2);
+  const margin = Math.max(1, Math.round(Math.min(w, h) * 0.015));
+  const rx = margin;
+  const ry = margin;
+  const rw = Math.max(8, w - margin * 2 - 1);
+  const rh = Math.max(8, h - margin * 2 - 1);
+  const accentBar = accentTuple
+    ? (effectiveDark ? mixRgbTuple(accentTuple, [255, 255, 255], 0.25) : mixRgbTuple(accentTuple, bg, 0.35))
+    : fg;
+  const borderCol = effectiveDark ? mixRgbTuple(fg, bg, 0.42) : mixRgbTuple(fg, bg, 0.48);
+
+  // ADR-080: Cohesive VI Image Guidance Card — subtle 1px hairline border + 3px VI top accent bar (zero ugly thick dashed wireframes)
+  drawLine(rgba, w, h, rx, ry, rx + rw, ry, borderCol, 1);
+  drawLine(rgba, w, h, rx + rw, ry, rx + rw, ry + rh, borderCol, 1);
+  drawLine(rgba, w, h, rx + rw, ry + rh, rx, ry + rh, borderCol, 1);
+  drawLine(rgba, w, h, rx, ry + rh, rx, ry, borderCol, 1);
+  const topBarH = Math.min(3, Math.max(2, Math.round(h * 0.022)));
+  for (let by = ry; by < Math.min(h, ry + topBarH); by++) {
+    drawLine(rgba, w, h, rx, by, rx + rw, by, accentBar, 1);
+  }
 
   const ratioStr = formatAspectRatioLabel(reqW, reqH);
   const explicitAsciiLabel = label && /^[0-9A-Za-z:x·.\-/ ]+$/.test(label.trim()) ? label.trim() : '';
   const dimText = explicitAsciiLabel || (showDimensions ? `${ratioStr} · ${reqW}x${reqH}` : '');
 
-  const iconH = Math.max(20, Math.min(68, Math.round(Math.min(w, h) * 0.32)));
+  const iconH = Math.max(14, Math.min(30, Math.round(Math.min(w, h) * 0.16)));
   const textScale = Math.min(w, h) >= 200 ? 2 : 1;
-  const blockH = dimText ? (iconH + 10 + 7 * textScale) : iconH;
-  const blockW = Math.min(w - margin * 2, Math.max(iconH * 1.4, dimText ? 140 : iconH * 1.4));
+  const blockH = dimText ? (iconH + 8 + 7 * textScale) : iconH;
+  const blockW = Math.min(w - margin * 2, Math.max(iconH * 1.4, dimText ? 120 : iconH * 1.4));
   const blockX = (w - blockW) / 2;
 
+  const defaultCenterY = (!dimText && h >= 72) ? h * 0.37 : h * 0.5;
   const candidateCentersY = [
-    { name: 'center', cy: h * 0.5, tieOrder: 0 },
+    { name: 'center', cy: defaultCenterY, tieOrder: 0 },
     { name: 'top', cy: Math.max(margin + blockH / 2 + 6, h * 0.24), tieOrder: 1 },
     { name: 'bottom', cy: Math.min(h - margin - blockH / 2 - 6, h * 0.76), tieOrder: 2 },
   ];
@@ -625,33 +643,30 @@ export async function generateWireframePlaceholderPng({
 
   const cx = w / 2;
   const iconTop = Math.round(bestZone.cy - blockH / 2);
+  const emblemCol = effectiveDark ? mixRgbTuple(fg, bg, 0.25) : mixRgbTuple(fg, bg, 0.30);
   const isPortraitPhone = reqW / Math.max(1, reqH) < 0.72;
 
   if (isPortraitPhone) {
-    const phW = Math.max(18, Math.round(iconH * 0.56));
+    const phW = Math.max(12, Math.round(iconH * 0.58));
     const phH = iconH;
     const px = Math.round(cx - phW / 2);
     const py = iconTop;
-    drawLine(rgba, w, h, px, py, px + phW, py, fg, 2);
-    drawLine(rgba, w, h, px + phW, py, px + phW, py + phH, fg, 2);
-    drawLine(rgba, w, h, px + phW, py + phH, px, py + phH, fg, 2);
-    drawLine(rgba, w, h, px, py + phH, px, py, fg, 2);
-    drawLine(rgba, w, h, cx - phW * 0.18, py + 5, cx + phW * 0.18, py + 5, fg, 2);
-    drawLine(rgba, w, h, cx - phW * 0.22, py + phH - 5, cx + phW * 0.22, py + phH - 5, fg, 2);
+    drawLine(rgba, w, h, px, py, px + phW, py, emblemCol, 1);
+    drawLine(rgba, w, h, px + phW, py, px + phW, py + phH, emblemCol, 1);
+    drawLine(rgba, w, h, px + phW, py + phH, px, py + phH, emblemCol, 1);
+    drawLine(rgba, w, h, px, py + phH, px, py, emblemCol, 1);
+    drawCircleOutline(rgba, w, h, cx, py + Math.round(phH * 0.5), Math.max(2, Math.round(phW * 0.2)), emblemCol, 1);
   } else {
-    const frW = Math.round(iconH * 1.35);
-    const frH = iconH;
-    const fx = Math.round(cx - frW / 2);
-    const fy = iconTop;
-    drawLine(rgba, w, h, fx, fy, fx + frW, fy, fg, 2);
-    drawLine(rgba, w, h, fx + frW, fy, fx + frW, fy + frH, fg, 2);
-    drawLine(rgba, w, h, fx + frW, fy + frH, fx, fy + frH, fg, 2);
-    drawLine(rgba, w, h, fx, fy + frH, fx, fy, fg, 2);
-    drawCircleOutline(rgba, w, h, fx + frW * 0.28, fy + frH * 0.32, Math.max(3, Math.round(frH * 0.11)), fg, 2);
-    drawLine(rgba, w, h, fx + 4, fy + frH - 4, fx + frW * 0.42, fy + frH * 0.48, fg, 2);
-    drawLine(rgba, w, h, fx + frW * 0.42, fy + frH * 0.48, fx + frW * 0.64, fy + frH * 0.72, fg, 2);
-    drawLine(rgba, w, h, fx + frW * 0.56, fy + frH * 0.64, fx + frW * 0.76, fy + frH * 0.36, fg, 2);
-    drawLine(rgba, w, h, fx + frW * 0.76, fy + frH * 0.36, fx + frW - 4, fy + frH - 4, fg, 2);
+    // Minimal editorial camera/lens emblem (replaces cartoon mountain wireframe)
+    const camW = Math.max(18, Math.round(iconH * 1.28));
+    const camH = Math.max(12, Math.round(iconH * 0.86));
+    const fx = Math.round(cx - camW / 2);
+    const fy = iconTop + Math.round((iconH - camH) / 2);
+    drawLine(rgba, w, h, fx, fy, fx + camW, fy, emblemCol, 1);
+    drawLine(rgba, w, h, fx + camW, fy, fx + camW, fy + camH, emblemCol, 1);
+    drawLine(rgba, w, h, fx + camW, fy + camH, fx, fy + camH, emblemCol, 1);
+    drawLine(rgba, w, h, fx, fy + camH, fx, fy, emblemCol, 1);
+    drawCircleOutline(rgba, w, h, cx, fy + Math.round(camH * 0.52), Math.max(3, Math.round(camH * 0.24)), emblemCol, 1);
   }
 
   if (dimText) {

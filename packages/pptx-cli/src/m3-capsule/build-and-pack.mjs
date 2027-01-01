@@ -16,6 +16,7 @@ import {
   compileSlideCapsule,
   linkCapsulesToPptx,
   linkCapsulesWithMasterTemplate,
+  runOpcAndXmlIntegrityGates,
   runV21HealthChecks,
   sanitizePptxFilesAst,
   scanForbiddenTermsInPptxFiles,
@@ -29,14 +30,29 @@ import {
   utf8Encode,
 } from '../../../pptx-core/index.mjs';
 import { loadSystemFontRegistry } from '../font/system-fonts.mjs';
-import { exportPptxToCleanPdf } from '../render/pipeline.mjs';
-import { buildComparePdf, buildCompareSheetPng, buildQaOverviewSheets, compareSlidePngs } from '../vision/compare.mjs';
+import { checkEnvironment, exportPptxToCleanPdf } from '../render/pipeline.mjs';
+import { buildComparePdf, buildCompareSheetPng, buildOverlay3PanelPng, buildQaOverviewSheets, compareSlidePngs, evaluateStage3aVisualFidelity } from '../vision/compare.mjs';
 import { resolveDeckConfigPath } from '../shared/config-loader.mjs';
 import { detectUnslottedBusinessCopy, harvestTemplateIr } from '../shared/ir-cache.mjs';
 import { collectSlideMediaAssets, resolveRefPngForPage, writeBlobToPool, resolveBlobBytes } from '../shared/blobs.mjs';
 import { renderSingleCapsuleMicroPptx } from '../shared/schematic-render.mjs';
 import { runCrossSlideAudit } from '../shared/cross-slide-audit.mjs';
 import { validateDraftOutputPath, verifyCopyValidationReceipt } from '../shared/copy-receipt.mjs';
+import {
+  INTERNAL_GOVERNANCE_ECHO_RE,
+  LEGIT_FALLBACK_REASONS,
+  detectBorrowedDutyHijack,
+  isCacheableExtractedProvenance,
+  isSourceExtractedProvenance,
+} from '../shared/governance-rules.mjs';
+import {
+  buildMissingAssetsFulfillmentPlan,
+  computeDeckPlaceholderSummary,
+  countLayoutForegroundImageSlots,
+  countRenderedForegroundImages,
+  evaluateMechanicalAuditBlockers,
+  evaluateSkeletonIntegrity,
+} from '../shared/skeleton-integrity.mjs';
 import {
   auditCookieCutterLayouts,
   auditPlannedImagesDropped,
@@ -352,6 +368,10 @@ export function extractLayoutSlotMetadata(layout) {
             ...(typeof n.slotMeta.origCharCount === 'number' ? { origCharCount: n.slotMeta.origCharCount } : {}),
             ...(typeof n.slotMeta.origLineCount === 'number' ? { origLineCount: n.slotMeta.origLineCount } : {}),
             ...(n.slotMeta.spatialZone ? { spatialZone: String(n.slotMeta.spatialZone) } : {}),
+            ...(typeof n.slotMeta.origText === 'string' && n.slotMeta.origText.trim()
+              ? { origText: n.slotMeta.origText.trim(), ...(typeof n.slotMeta.origCharCount !== 'number' ? { origCharCount: n.slotMeta.origText.replace(/\s+/g, '').length } : {}) }
+              : {}),
+            ...(Array.isArray(n.slotMeta.origRows) ? { origRows: n.slotMeta.origRows } : {}),
           };
         }
         if (n.type === 'repeat') {
@@ -373,6 +393,9 @@ export function extractLayoutSlotMetadata(layout) {
                   ...(typeof it.slotMeta.origCharCount === 'number' ? { origCharCount: it.slotMeta.origCharCount } : {}),
                   ...(typeof it.slotMeta.origLineCount === 'number' ? { origLineCount: it.slotMeta.origLineCount } : {}),
                   ...(it.slotMeta.spatialZone ? { spatialZone: String(it.slotMeta.spatialZone) } : {}),
+                  ...(typeof it.slotMeta.origText === 'string' && it.slotMeta.origText.trim()
+                    ? { origText: it.slotMeta.origText.trim(), ...(typeof it.slotMeta.origCharCount !== 'number' ? { origCharCount: it.slotMeta.origText.replace(/\s+/g, '').length } : {}) }
+                    : {}),
                 };
               }
             }
@@ -439,14 +462,45 @@ export function extractLayoutSlotMetadata(layout) {
  * Synthesize ultra-clean, capacity-capped neutral wireframe preview bindings for Stage 3A `lock-layout --compare`
  * (ADR-033 + ADR-039 + ADR-042). Never stuffs fake Chinese prose or overflows 1-char badges; never alters `layoutSha256`.
  */
-function buildWireframePreviewBindings({ meta, slideBudgets = [] }) {
+/**
+ * Synthesize preview bindings for Stage 3A `lock-layout` (ADR-033 + ADR-080):
+ *   - Prefers real original slide text (`origText` / `origRows` from `slotMeta`, `layout.origSlotTexts`,
+ *     or `reference_slots.json`) so Stage 3A verifies 1:1 visual alignment with original text against `CP_*.png`!
+ *   - Falls back to clean capacity-capped neutral wireframe tokens only when no original text exists.
+ */
+function buildWireframePreviewBindings({ meta, slideBudgets = [], layout = null, refSlotsDoc = null, referenceSlotBindings = null }) {
   const bindings = {};
   const budgetBySlot = new Map();
   for (const b of slideBudgets || []) {
     const k = String(b.slot || '').replace(/^slot:/, '');
     if (k) budgetBySlot.set(k, b);
   }
+  const refBySlot = new Map();
+  for (const r of refSlotsDoc?.slots || []) {
+    if (r?.slot) refBySlot.set(String(r.slot).replace(/^slot:/, ''), r);
+  }
+  const origMap = layout?.origSlotTexts && typeof layout.origSlotTexts === 'object' ? layout.origSlotTexts : {};
+  const lookupOrigText = (slotKey) => {
+    const direct = origMap[slotKey] ?? origMap[`slot:${slotKey}`] ?? meta.slotMeta?.[slotKey]?.origText;
+    if (typeof direct === 'string' && direct.trim()) return direct.trim();
+    const bound = referenceSlotBindings?.[slotKey];
+    if (bound?.refSlot && refBySlot.has(String(bound.refSlot).replace(/^slot:/, ''))) {
+      const rec = refBySlot.get(String(bound.refSlot).replace(/^slot:/, ''));
+      if (typeof rec?.origText === 'string' && rec.origText.trim()) return rec.origText.trim();
+    }
+    if (typeof bound?.origTextPreview === 'string' && bound.origTextPreview.trim()) return bound.origTextPreview.trim();
+    const exactRec = refBySlot.get(slotKey);
+    if (typeof exactRec?.origText === 'string' && exactRec.origText.trim()) return exactRec.origText.trim();
+    return null;
+  };
+  let usedOriginalTextCount = 0;
+
   const makeWireText = (slotKey, fallbackLen = 10) => {
+    const orig = lookupOrigText(slotKey);
+    if (orig) {
+      usedOriginalTextCount++;
+      return orig;
+    }
     const sMeta = meta.slotMeta?.[slotKey];
     const b = budgetBySlot.get(slotKey);
     const hardCap = typeof b?.maxCjkChars === 'number' && b.maxCjkChars > 0 ? b.maxCjkChars : 48;
@@ -487,7 +541,7 @@ function buildWireframePreviewBindings({ meta, slideBudgets = [] }) {
       const obj = {};
       for (const sub of rep.subSlots || []) {
         const fullKey = `${k}.${sub}`;
-        if (repeatImageKeys.has(fullKey)) continue; // keep native placeholder frame
+        if (repeatImageKeys.has(fullKey)) continue;
         if (/^(?:num|no|idx|index|seq|step)$/i.test(sub)) {
           obj[sub] = String(i + 1).padStart(2, '0');
         } else {
@@ -501,6 +555,15 @@ function buildWireframePreviewBindings({ meta, slideBudgets = [] }) {
 
   for (const tbl of meta.tableSlots || []) {
     const k = String(tbl.slot || '').replace(/^slot:/, '');
+    const origRows = origMap[k]?.rows
+      || meta.slotMeta?.[k]?.origRows
+      || refBySlot.get(k)?.origRows
+      || null;
+    if (Array.isArray(origRows) && origRows.length >= 2) {
+      usedOriginalTextCount++;
+      bindings[k] = { headers: origRows[0], rows: origRows.slice(1) };
+      continue;
+    }
     const nCols = Math.max(2, Math.min(6, Number(tbl.colCount) || 4));
     const headers = Array.from({ length: nCols }, (_, i) => `Col ${i + 1}`);
     const rows = Array.from({ length: 3 }, (_, r) =>
@@ -509,7 +572,7 @@ function buildWireframePreviewBindings({ meta, slideBudgets = [] }) {
     bindings[k] = { headers, rows };
   }
 
-  return bindings;
+  return { bindings, usedOriginalText: usedOriginalTextCount > 0 };
 }
 
 /**
@@ -527,6 +590,7 @@ export async function runLockLayout({
   refDir = null,
   qaDir = null,
   renderPreview = false,
+  xray = false,
   dbPath = null,
 }) {
   const absLayoutPath = path.resolve(layoutPath);
@@ -636,45 +700,247 @@ export async function runLockLayout({
   let referenceSlotsPath = null;
   let refSlotsDoc = null;
   let referenceSlotBindings = {};
+  let pendingSynthRefSlotsDoc = null;
   const candidateRefSlotsPath = path.join(slideDirPath, 'reference_slots.json');
+  let loadedNativeRefSlots = false;
   if (existsSync(candidateRefSlotsPath)) {
     try {
-      refSlotsDoc = JSON.parse(readFileSync(candidateRefSlotsPath, 'utf8'));
-      referenceSlotsPath = candidateRefSlotsPath;
-      referenceSlotBindings = bindReferenceSlotsToLayout(layout, refSlotsDoc);
+      const existingRef = JSON.parse(readFileSync(candidateRefSlotsPath, 'utf8'));
+      if (existingRef && existingRef.sourceFormat !== 'cp_png_replica') {
+        refSlotsDoc = existingRef;
+        referenceSlotsPath = candidateRefSlotsPath;
+        referenceSlotBindings = bindReferenceSlotsToLayout(layout, refSlotsDoc);
+        loadedNativeRefSlots = true;
+      }
     } catch { /* ignore */ }
   }
+  if (!loadedNativeRefSlots) {
+    // ADR-080: When Stage 3A builds from `CP_*.png` and records `slotMeta.origText` or `layout.origSlotTexts`,
+    // synthesize `reference_slots.json` in memory first and persist ONLY after all Stage 3A gates pass!
+    const origTop = layout?.origSlotTexts && typeof layout.origSlotTexts === 'object' ? layout.origSlotTexts : {};
+    const synthSlots = [];
+    let refTotalChars = 0;
+    const budgetBySlot = new Map(slideBudgets.map((b) => [String(b.slot || '').replace(/^slot:/, ''), b]));
+    for (const rawSlot of meta.allowedSlots || []) {
+      const k = String(rawSlot).replace(/^slot:/, '');
+      const sm = meta.slotMeta?.[k] || {};
+      const topVal = origTop[k] ?? origTop[`slot:${k}`];
+      const origRows = Array.isArray(topVal?.rows) ? topVal.rows : (Array.isArray(sm.origRows) ? sm.origRows : null);
+      const origText = typeof topVal === 'string'
+        ? topVal.trim()
+        : (typeof sm.origText === 'string' ? sm.origText.trim() : (origRows ? origRows.map((r) => (Array.isArray(r) ? r.join(' | ') : '')).join('\n') : ''));
+      if (!origText && !origRows) continue;
+      const b = budgetBySlot.get(k);
+      const charCnt = origText.replace(/\s+/g, '').length;
+      refTotalChars += charCnt;
+      synthSlots.push({
+        slot: k,
+        ...(origRows ? { kind: 'table', origRows } : {}),
+        ...(b?.boxPx ? { rect: { x: b.boxPx.x, y: b.boxPx.y, w: b.boxPx.w, h: b.boxPx.h } } : {}),
+        ...(b?.fontSizePt ? { fontSize: b.fontSizePt, bold: Boolean(b.bold), align: b.align || 'left' } : {}),
+        origCharCount: charCnt,
+        origText,
+      });
+    }
+    if (synthSlots.length > 0) {
+      pendingSynthRefSlotsDoc = {
+        schemaVersion: '2.3',
+        pageId: effectivePageId,
+        sourceFormat: 'cp_png_replica',
+        refTotalChars,
+        slots: synthSlots,
+      };
+      refSlotsDoc = pendingSynthRefSlotsDoc;
+      referenceSlotsPath = candidateRefSlotsPath;
+      referenceSlotBindings = bindReferenceSlotsToLayout(layout, refSlotsDoc);
+    }
+  }
 
-  const refSlotImgMatch = String(skeletonBrief?.slot_v2 || '').match(/(?:image|img|photo|图)[^\d]{0,6}(\d+)/i);
+  // ADR-069 / ADR-074 / ADR-075: Single-source provenance & LEGIT_FALLBACK_REASONS check
+  const isSourceExtracted = isSourceExtractedProvenance(layout) || extractReport?.ok === true;
+
+  if (skeletonBrief) {
+    const extractFailedHard = extractReport && extractReport.ok === false && !LEGIT_FALLBACK_REASONS.has(extractReport.reason);
+    const hasLegitFallback = extractReport && extractReport.ok === false && LEGIT_FALLBACK_REASONS.has(extractReport.reason);
+    const expectsSourceExtraction = ['pptx', 'pdf'].includes(String(skeletonBrief.sourceFormat || '').toLowerCase());
+    if (extractFailedHard || (expectsSourceExtraction && !isSourceExtracted && !hasLegitFallback)) {
+      return {
+        ok: false,
+        stage: 'extraction-provenance-gate',
+        errorCode: 'EXTRACTION_BYPASSED',
+        pageId: effectivePageId,
+        selectedTemplateId,
+        sourceFormat: skeletonBrief.sourceFormat || null,
+        extractReportReason: extractReport?.reason || null,
+        error: `EXTRACTION_BYPASSED: ${effectivePageId} references ${skeletonBrief.sourceFormat || 'source'} template ${selectedTemplateId} without verified source extraction (_provenance=pptx_native|pdf_vector|pdf_raster_ocr|bitmap_ocr). Re-run extract-pptx-layout / extract-pptx-batch instead of hand-drawing a replacement layout.`,
+      };
+    }
+  }
+
+  // ADR-070 / ADR-071 / ADR-073 / ADR-076: Single-source 5-invariant skeleton integrity gate
+  // covering native PPTX, vector PDF, and HIGH-confidence raster OCR skeletons.
+  const effPageType = String(layout.pageType || skeletonBrief?.pageType || '').toLowerCase();
+  const integrityRes = evaluateSkeletonIntegrity(layout, extractReport, {
+    pageType: effPageType,
+    metaImageSlotsCount: meta.imageSlots.length,
+  });
+  if (!integrityRes.ok) {
+    return {
+      ok: false,
+      stage: 'skeleton-integrity-gate',
+      errorCode: 'EXTRACTED_SKELETON_MUTILATED',
+      pageId: effectivePageId,
+      origImageSlotCount: integrityRes.origImageSlotCount,
+      layoutImageSlotsCount: integrityRes.layoutImageSlotsCount,
+      origNodeCount: integrityRes.origNodeCount,
+      layoutNodeCount: integrityRes.layoutNodeCount,
+      layoutChartCount: integrityRes.layoutChartCount,
+      reasons: integrityRes.reasons,
+      error: `EXTRACTED_SKELETON_MUTILATED: ${effectivePageId} mutilated its 1:1 extracted skeleton (${integrityRes.reasons.join('; ')}). 1:1 replication is mandatory: keep extracted nodes, presets, visual paint, container geometry, and required image slots intact; if client assets are insufficient, re-select a 0-1 image template in M2 rather than stripping/hiding slots in M3.`,
+    };
+  }
+
+  const refSlotImgMatch = String(skeletonBrief?.slot_v2 || '').match(/(?:image_slots|image|img|photo|图)[^\d]{0,6}(\d+)/i);
   const refImageSlotHint = Number(skeletonBrief?.refImageSlots ?? (refSlotImgMatch ? Number(refSlotImgMatch[1]) : 0));
+  // ADR-080: Zero-photo guard — forbid inventing dashed image placeholder boxes on `photoDependency === 'zero_photo'` slides (e.g. 3 gradient circles)
+  if (
+    skeletonBrief
+    && !isSourceExtracted
+    && skeletonBrief.photoDependency === 'zero_photo'
+    && refImageSlotHint === 0
+    && meta.imageSlots.length > 0
+  ) {
+    return {
+      ok: false,
+      stage: 'zero-photo-fidelity-gate',
+      errorCode: 'IMAGE_SLOT_ON_ZERO_PHOTO_TEMPLATE',
+      pageId: effectivePageId,
+      declaredImageSlots: meta.imageSlots.map((s) => s.slot),
+      error: `IMAGE_SLOT_ON_ZERO_PHOTO_TEMPLATE: ${effectivePageId} reference template has photoDependency="zero_photo" (0 image slots), yet layout.json created image placeholder slot(s) (${meta.imageSlots.map((s) => s.slot).join(', ')}). Draw circles, spheres, and decorative cards as native editable vector shapes 1:1 against refs/${effectivePageId}.png!`,
+    };
+  }
+  const hasRealImageOrBackdrop = (Array.isArray(layout.nodes) ? layout.nodes : []).some(
+    (n) => n && n.type === 'image' && (n.isBackdrop || n.placeholder || n.slot || n.src),
+  );
+  const hasVectorClipartShape = (Array.isArray(layout.nodes) ? layout.nodes : []).some(
+    (n) => n && (n.type === 'shape' || n.type === 'svgPath'),
+  );
+  const hasSourceFormatExpectation = ['pptx', 'pdf'].includes(String(skeletonBrief?.sourceFormat || '').toLowerCase());
+  const isUniformWhiteCanvas = contract?.whiteCanvasRecolor === true
+    || String(contract?.canvasTonePolicy || '').trim().toLowerCase() === 'uniform_white';
+  const contractImageSlotPolicy = String(contract?.imageSlotPolicy || '').trim().toLowerCase();
+  if (
+    skeletonBrief
+    && !isSourceExtracted
+    && skeletonBrief.photoDependency !== 'baked_diagram_or_table'
+    && skeletonBrief.photoDependency !== 'zero_photo'
+    && refImageSlotHint >= 2
+    && !hasRealImageOrBackdrop
+    && (hasSourceFormatExpectation || hasVectorClipartShape || Boolean(resolvedRefPng))
+  ) {
+    return {
+      ok: false,
+      stage: 'clipart-photo-gate',
+      errorCode: 'CLIPART_ON_PHOTO_TEMPLATE',
+      pageId: effectivePageId,
+      refImageSlotHint,
+      error: `CLIPART_ON_PHOTO_TEMPLATE: ${effectivePageId} targets a photo-bearing template (~${refImageSlotHint} image slots) with zero extracted/declared image or backdrop nodes. Keep the photo slot geometry as replaceable image node(s) or generate a clean-plate backdrop instead of drawing vector clipart.`,
+    };
+  }
+  // ADR-082: Cheat-proof 1:1 Foreground Image-Slot Conservation — blocks replacing 3+ foreground screenshots/note-cards/product photos
+  // with a single `optional: true` decoy or a full-bleed `isBackdrop: true` texture!
+  const fgImgStats = countLayoutForegroundImageSlots(layout);
+  if (
+    skeletonBrief
+    && !isSourceExtracted
+    && skeletonBrief.photoDependency !== 'baked_diagram_or_table'
+    && skeletonBrief.photoDependency !== 'zero_photo'
+    && contractImageSlotPolicy !== 'strict'
+    && !['cover', 'section', 'ending'].includes(effPageType)
+    && refImageSlotHint >= 3
+  ) {
+    const minFgSlots = Math.max(2, Math.ceil(refImageSlotHint * 0.5));
+    if (fgImgStats.total < minFgSlots || fgImgStats.required === 0) {
+      return {
+        ok: false,
+        stage: 'image-slot-conservation-gate',
+        errorCode: 'IMAGE_SLOTS_CASTRATED',
+        pageId: effectivePageId,
+        refImageSlotHint,
+        foregroundImageSlots: fgImgStats.total,
+        requiredForegroundImageSlots: fgImgStats.required,
+        minRequiredForegroundSlots: minFgSlots,
+        error: `IMAGE_SLOTS_CASTRATED: ${effectivePageId} reference slide carries ~${refImageSlotHint} foreground image/screenshot/note-card slots, yet layout.json preserved only ${fgImgStats.total} foreground image slot(s) (${fgImgStats.required} non-optional; isBackdrop does NOT count as foreground evidence slots). Preserve reference foreground image slots 1:1 with placeholder: true + slotMeta.mediaHint instead of deleting them or marking all slots optional: true!`,
+      };
+    }
+  }
   if (refImageSlotHint >= 2 && meta.imageSlots.length === 0) {
     warnings.push(`TEMPLATE_IMAGE_DROPPED: reference template declares ~${refImageSlotHint} image slots, but layout.json defines 0 image nodes. Verify this is intentional rather than converting a photo template into text cards.`);
   }
+  if (!isSourceExtracted) {
+    const rawLayoutTextProbe = JSON.stringify(layout.nodes || []);
+    if (/[◀▶◁▷◄►]/.test(rawLayoutTextProbe)) {
+      warnings.push(`VECTOR_ARROW_DEGENERATED_TO_GLYPH: ${effectivePageId} uses Unicode triangle glyphs (◀/▶) inside text/shapes — draw authentic curved/dotted arcs, arrowheads, and connectors via native svgPath or connector nodes 1:1 against refs/${effectivePageId}.png.`);
+    }
+  }
+
+  // ADR-080: Always populate preview bindings (preferring real original slide text `origText`) & run `H02_EXPLICIT_CONTRAST` BEFORE locking!
+  const { bindings: previewBindings, usedOriginalText } = buildWireframePreviewBindings({
+    meta,
+    slideBudgets,
+    layout,
+    refSlotsDoc,
+    referenceSlotBindings,
+  });
+  const previewDeck = resolveDeckToSceneGraph({
+    contract: { ...contract, schemaVersion: '2.3' },
+    slides: [{
+      ...layout,
+      pageId: effectivePageId,
+      slideIndex: layout.slideIndex ?? 1,
+      phase: 'phase1',
+      autoFix: false,
+      slotBindings: previewBindings,
+    }],
+    fontRegistry,
+    mediaAssets,
+  });
+  const resolvedPreviewSlide = previewDeck.slides[0];
+  const previewHealth = await runV21HealthChecks({
+    resolvedDeck: previewDeck,
+    dirtySlideIndices: [resolvedPreviewSlide.slideIndex],
+    authorizedGaps: [],
+  });
+  const h01Check3a = (previewHealth.checks || []).find((c) => c.check === 'H01_SPATIAL_FIT');
+  const g09Issues3a = (h01Check3a?.issues || []).filter((iss) => iss.includes('G09_CAPSULE_SINGLE_SP'));
+  if (g09Issues3a.length > 0) {
+    return {
+      ok: false,
+      stage: 'stage3a-single-shape-gate',
+      errorCode: 'G09_CAPSULE_SINGLE_SP',
+      pageId: effectivePageId,
+      issues: g09Issues3a,
+      error: `${g09Issues3a[0]} (single-shape rich-text rule: never stack a floating textbox on top of a single filled shape!).`,
+    };
+  }
+  const h02Check = (previewHealth.checks || []).find((c) => c.check === 'H02_EXPLICIT_CONTRAST');
+  if (h02Check && h02Check.status === 'fail' && Array.isArray(h02Check.issues) && h02Check.issues.length > 0) {
+    return {
+      ok: false,
+      stage: 'stage3a-contrast-gate',
+      errorCode: 'STAGE3A_CONTRAST_FAILURE',
+      pageId: effectivePageId,
+      issues: h02Check.issues,
+      error: `STAGE3A_CONTRAST_FAILURE: ${effectivePageId} failed H02_EXPLICIT_CONTRAST before locking (${h02Check.issues.slice(0, 3).join('; ')}). Fix text/fill contrast (>=2.8:1 WCAG) before locking layout.lock.json!`,
+    };
+  }
 
   let skeletonCompare = null;
-  if (renderPreview) {
-    // ADR-033: Render memory-only neutral wireframe preview so repeat/table/text geometry & H01 overlaps are visible in Stage 3A
-    const wireframeBindings = buildWireframePreviewBindings({ meta, slideBudgets, skeletonBrief });
-    const previewDeck = resolveDeckToSceneGraph({
-      contract: { ...contract, schemaVersion: '2.3' },
-      slides: [{
-        ...layout,
-        pageId: effectivePageId,
-        slideIndex: layout.slideIndex ?? 1,
-        phase: 'phase1',
-        autoFix: false,
-        slotBindings: wireframeBindings,
-      }],
-      fontRegistry,
-      mediaAssets,
-    });
-    const resolvedSlide = previewDeck.slides[0];
-    const previewHealth = await runV21HealthChecks({
-      resolvedDeck: previewDeck,
-      dirtySlideIndices: [resolvedSlide.slideIndex],
-      authorizedGaps: [],
-    });
-    const capsule = await compileSlideCapsule(resolvedSlide, {
+  let stage3aFidelity = null;
+  const shouldRenderPreview = renderPreview === true
+    || (renderPreview === 'auto' && Boolean(resolvedRefPng) && !isSourceExtracted && checkEnvironment().tier1Available);
+  if (shouldRenderPreview) {
+    const capsule = await compileSlideCapsule(resolvedPreviewSlide, {
       mediaAssets,
       pageId: effectivePageId,
       useContentLayout: false,
@@ -682,14 +948,14 @@ export async function runLockLayout({
     const slideWorkDir = path.dirname(absLayoutPath);
     const rendered = await renderSingleCapsuleMicroPptx(capsule, {
       slideWorkDir,
-      slideIndex: resolvedSlide.slideIndex,
+      slideIndex: resolvedPreviewSlide.slideIndex,
       palette: contract.palette || {},
       theme: contract.theme || {},
       fonts: contract.fonts || null,
       brandLabel: contract.brandLabel || '',
       widthPx: contract.canvas?.widthPx ?? 1280,
       heightPx: contract.canvas?.heightPx ?? 720,
-      resolvedSlide,
+      resolvedSlide: resolvedPreviewSlide,
       mediaAssets,
       force: true,
     });
@@ -702,6 +968,13 @@ export async function runLockLayout({
       renderedPngPath: rendered.pngPath,
       outPath: sheetOut,
     });
+    const overlay3Out = path.join(effectiveQaDir, `overlay_3panel_${effectivePageId}.png`);
+    const makeReworkXray = () => (
+      (leftPng && existsSync(leftPng))
+        ? buildOverlay3PanelPng({ refPngPath: leftPng, renderedPngPath: rendered.pngPath, outPath: overlay3Out })
+        : null
+    );
+    let overlay3 = xray ? makeReworkXray() : null;
     let pixelCompare = null;
     if (leftPng && existsSync(leftPng)) {
       try {
@@ -709,24 +982,109 @@ export async function runLockLayout({
       } catch (err) {
         pixelCompare = { error: err instanceof Error ? err.message : String(err) };
       }
+      try {
+        stage3aFidelity = evaluateStage3aVisualFidelity(leftPng, rendered.pngPath);
+      } catch (err) {
+        stage3aFidelity = { error: err instanceof Error ? err.message : String(err) };
+      }
+    }
+    if (skeletonBrief && stage3aFidelity && !stage3aFidelity.error) {
+      const exemptDarkToUniformWhite = Boolean(isUniformWhiteCanvas && stage3aFidelity.outMeanLuma >= 0.62);
+      if (stage3aFidelity.polarityInverted && !exemptDarkToUniformWhite) {
+        overlay3 = overlay3 || makeReworkXray();
+        return {
+          ok: false,
+          stage: 'stage3a-fidelity-gate',
+          errorCode: 'POLARITY_INVERSION',
+          pageId: effectivePageId,
+          stage3aFidelity,
+          comparePngPath: sheet.outPath,
+          ...(overlay3 ? { overlay3PanelPngPath: overlay3.outPath } : {}),
+          error: `POLARITY_INVERSION: ${effectivePageId} flipped light/dark polarity (refMeanLuma=${stage3aFidelity.refMeanLuma} vs outMeanLuma=${stage3aFidelity.outMeanLuma}). Preserve the reference slide's light/dark polarity and backdrop tone (or set "canvasTonePolicy": "uniform_white" in deck.json when uniform white-background recoloring is explicitly requested).`,
+        };
+      }
+      if (!isSourceExtracted && stage3aFidelity.backdropWhitewashed && !exemptDarkToUniformWhite) {
+        overlay3 = overlay3 || makeReworkXray();
+        return {
+          ok: false,
+          stage: 'stage3a-fidelity-gate',
+          errorCode: 'BACKDROP_WHITEWASHED',
+          pageId: effectivePageId,
+          stage3aFidelity,
+          comparePngPath: sheet.outPath,
+          ...(overlay3 ? { overlay3PanelPngPath: overlay3.outPath } : {}),
+          error: `BACKDROP_WHITEWASHED: ${effectivePageId} reference slide carries non-white background/tint/aura (refMeanLuma=${stage3aFidelity.refMeanLuma}, refChromaRatio=${stage3aFidelity.refChromaRatio}), yet layout.json collapsed into a plain stark-white canvas (outMeanLuma=${stage3aFidelity.outMeanLuma}, outChromaRatio=${stage3aFidelity.outChromaRatio}). Sample exact fills via inspect-ref (or set "canvasTonePolicy": "uniform_white" in deck.json if client explicitly requested uniform white backgrounds) and check ${overlay3?.outPath || sheet.outPath}!`,
+        };
+      }
+      if (!isSourceExtracted && stage3aFidelity.monochromeChromaFlood) {
+        overlay3 = overlay3 || makeReworkXray();
+        return {
+          ok: false,
+          stage: 'stage3a-fidelity-gate',
+          errorCode: 'NEUTRAL_GRAY_DYED_TO_THEME',
+          pageId: effectivePageId,
+          stage3aFidelity,
+          comparePngPath: sheet.outPath,
+          ...(overlay3 ? { overlay3PanelPngPath: overlay3.outPath } : {}),
+          error: `NEUTRAL_GRAY_DYED_TO_THEME: ${effectivePageId} reference slide is predominantly neutral black/white/gray (refStrongChromaRatio=${stage3aFidelity.refStrongChromaRatio}), yet layout.json dyed neutral gray/black/white shapes into saturated theme blocks (outStrongChromaRatio=${stage3aFidelity.outStrongChromaRatio}). Keep black/charcoal text, gray spheres/pyramids/cards, and light-gray surfaces neutral — ONLY recolor chromatic (non-B/W/Gray) accent elements!`,
+        };
+      }
+      if (!isSourceExtracted && !exemptDarkToUniformWhite && stage3aFidelity.refPhotoComplexity >= 0.42 && !hasRealImageOrBackdrop) {
+        overlay3 = overlay3 || makeReworkXray();
+        return {
+          ok: false,
+          stage: 'clipart-photo-gate',
+          errorCode: 'CLIPART_ON_PHOTO_TEMPLATE',
+          pageId: effectivePageId,
+          stage3aFidelity,
+          comparePngPath: sheet.outPath,
+          ...(overlay3 ? { overlay3PanelPngPath: overlay3.outPath } : {}),
+          error: `CLIPART_ON_PHOTO_TEMPLATE: ${effectivePageId} rendered flat vector geometry on a photographic/rich-gradient reference (refPhotoComplexity=${stage3aFidelity.refPhotoComplexity}) with 0 backdrop/image nodes.`,
+        };
+      }
+      if (stage3aFidelity.structuralCorr < 0.12) {
+        overlay3 = overlay3 || makeReworkXray();
+        return {
+          ok: false,
+          stage: 'stage3a-fidelity-gate',
+          errorCode: 'STRUCTURAL_LAYOUT_DIVERGENCE',
+          pageId: effectivePageId,
+          stage3aFidelity,
+          comparePngPath: sheet.outPath,
+          ...(overlay3 ? { overlay3PanelPngPath: overlay3.outPath } : {}),
+          error: `STRUCTURAL_LAYOUT_DIVERGENCE: ${effectivePageId} structural correlation too low (${stage3aFidelity.structuralCorr} < 0.12, lumaShift=${stage3aFidelity.lumaShift}). Keep the reference layout geometry instead of redesigning it.`,
+        };
+      }
+      if (stage3aFidelity.structuralCorr < 0.25 && stage3aFidelity.lumaShift >= 0.18) {
+        warnings.push(`STRUCTURAL_LAYOUT_DIVERGENCE: low structural correlation (${stage3aFidelity.structuralCorr}) with lumaShift=${stage3aFidelity.lumaShift} — verify 1:1 visual alignment against ${leftPng}.`);
+      }
     }
     skeletonCompare = {
       renderedPngPath: rendered.pngPath,
       leftRefPath: leftPng,
       comparePngPath: sheet.outPath,
+      ...(overlay3 ? { overlay3PanelPngPath: overlay3.outPath, fullMae: overlay3.fullMae, fullSimilarityPct: overlay3.fullSimilarityPct } : {}),
       wireframePopulated: true,
+      usedOriginalText,
       previewHealth: {
         ok: previewHealth.ok,
         failedChecks: previewHealth.failedChecks,
       },
       ...(pixelCompare ? { pixelCompare } : {}),
+      ...(stage3aFidelity && !stage3aFidelity.error ? { stage3aFidelity } : {}),
     };
   }
 
+  if (pendingSynthRefSlotsDoc) {
+    mkdirSync(path.dirname(candidateRefSlotsPath), { recursive: true });
+    writeFileSync(candidateRefSlotsPath, JSON.stringify(pendingSynthRefSlotsDoc, null, 2), 'utf8');
+  }
   const lockPayload = {
     schemaVersion: '2.3',
     pageId: effectivePageId,
     selectedTemplateId,
+    isSourceExtracted,
+    ...(layout._provenance ? { _provenance: layout._provenance } : {}),
     ...(resolvedRefPng ? { refPngPath: resolvedRefPng } : {}),
     layoutPath: absLayoutPath,
     layoutSha256,
@@ -760,8 +1118,17 @@ export async function runLockLayout({
   writeFileSync(lockFilePath, JSON.stringify(lockPayload, null, 2), 'utf8');
 
   let harvestResult = null;
-  if (selectedTemplateId) {
-    harvestResult = await harvestTemplateIr({ templateId: selectedTemplateId, layoutObj: layout, dbPath });
+  const rawHashMatchesLock = !extractReport?.rawExtractedSha256
+    || (layoutSha256 === extractReport.rawExtractedSha256 && Boolean(referenceSlotsPath));
+  // ADR-074 / ADR-075: Never harvest raster OCR layouts into cross-project `ir-cache`; enforce format provenance
+  if (selectedTemplateId && isCacheableExtractedProvenance(layout) && rawHashMatchesLock) {
+    harvestResult = await harvestTemplateIr({
+      templateId: selectedTemplateId,
+      layoutObj: layout,
+      dbPath,
+      expectedSourceFormat: extractReport?.sourceFormat || null,
+      rawExtractedSha256: extractReport?.rawExtractedSha256 || null,
+    });
   }
 
   return {
@@ -1062,7 +1429,28 @@ export async function runBuildSlide({
 
   let harvestResult = null;
   if (harvest && health.ok && selectedTemplateId) {
-    harvestResult = await harvestTemplateIr({ templateId: selectedTemplateId, layoutObj: layout, dbPath });
+    const isRasterOcr = layout?._provenance === 'pdf_raster_ocr' || layout?._provenance === 'bitmap_ocr';
+    let buildExtractReportCacheable = false;
+    let buildExtractSourceFormat = null;
+    let buildExtractRawSha = null;
+    const siblingReport = path.join(path.dirname(path.resolve(layoutPath)), 'extract_report.json');
+    if (existsSync(siblingReport)) {
+      try {
+        const rep = JSON.parse(readFileSync(siblingReport, 'utf8'));
+        buildExtractReportCacheable = rep?.ok === true && rep?.extractionMode !== 'raster_ocr_geometry';
+        buildExtractSourceFormat = rep?.sourceFormat || null;
+        buildExtractRawSha = rep?.rawExtractedSha256 || null;
+      } catch { /* ignore */ }
+    }
+    if (!isRasterOcr && (isCacheableExtractedProvenance(layout) || buildExtractReportCacheable)) {
+      harvestResult = await harvestTemplateIr({
+        templateId: selectedTemplateId,
+        layoutObj: layout,
+        dbPath,
+        expectedSourceFormat: buildExtractSourceFormat,
+        rawExtractedSha256: buildExtractRawSha,
+      });
+    }
   }
 
   let compareArtifacts = null;
@@ -1302,6 +1690,9 @@ export async function runPackCapsules({
     crossAuditSlides.push({
       pageId: rawCap.pageId || pageId,
       pageType,
+      section: rawCap.section || pagePlanMeta.section || null,
+      subsection: pagePlanMeta.subsection || null,
+      sectionLevel: pagePlanMeta.sectionLevel || null,
       isAppendix: appendixFlag,
       title: actualTitle.slice(0, 80),
       text: combinedSlideTxt,
@@ -1508,6 +1899,18 @@ export async function runPackCapsules({
     }
   }
 
+  // ADR-081: Reconnect package-level OPC + XML + ECMA-376 child-order verification (`G01–G03`) on packed `.pptx` bytes!
+  const opcXmlAudit = await runOpcAndXmlIntegrityGates(pptxBytes);
+  if (!opcXmlAudit.ok) {
+    return {
+      ok: false,
+      stage: 'opc-xml-integrity-gate',
+      errorCode: 'OPC_OR_ECMA376_XML_INVALID',
+      opcXmlAudit,
+      error: `OPC_OR_ECMA376_XML_INVALID: packed .pptx failed binary/XML schema verification (${opcXmlAudit.issues.slice(0, 3).join('; ')})`,
+    };
+  }
+
   if (effectiveStrictFinal && forbiddenTermLeaks.length > 0) {
     return {
       ok: false,
@@ -1629,9 +2032,191 @@ export async function runPackCapsules({
     };
   }
 
+  // ADR-071 / ADR-074 / ADR-076 / ADR-082: Compute single-source mechanical fidelity audit ONCE for BOTH
+  // `prepare-audit` (pre-M5 blocker), `pack --strict-final` (hard final gate), and `pack --draft` (honest receipt).
+  const extractedMutatedSlides = [];
+  const imageSlotCastratedSlides = [];
+  const chromaFloodSlides = [];
+  const dutyDriftSlides = [];
+  const vectorDegeneratedSlides = [];
+  const governanceEchoSlides = [];
+  const placeholderAuditSlides = [];
+  const pagePlanByPid = new Map();
+  for (const pp of pagesDoc?.pages || []) {
+    if (pp?.pageId) pagePlanByPid.set(String(pp.pageId), pp);
+  }
+  const effectiveImageSlotPolicy = String(pagesDoc?.imageSlotPolicy || mergedConfig?.imageSlotPolicy || '').trim().toLowerCase();
+  let rasterFallbackCount = 0;
+  let rasterOcrExtractedCount = 0;
+  for (let i = 0; i < rawCapsulesMeta.length; i++) {
+    const meta = rawCapsulesMeta[i];
+    const cap = capsules[i];
+    const capDir = capsuleDirs[i];
+    const pid = meta.pageId || `slide_${meta.slideIndex}`;
+    const pagePlan = pagePlanByPid.get(pid) || null;
+    let curLay = null;
+    let dataObj = null;
+    let skelBriefObj = null;
+    const lp = meta.layoutPath && existsSync(meta.layoutPath) ? meta.layoutPath : path.join(capDir, 'layout.json');
+    if (lp && existsSync(lp)) {
+      const sDir = path.dirname(lp);
+      try { curLay = JSON.parse(readFileSync(lp, 'utf8')); } catch { /* ignore */ }
+      const sbPath = existsSync(path.join(sDir, 'skeleton_brief.json'))
+        ? path.join(sDir, 'skeleton_brief.json')
+        : path.join(capDir, 'skeleton_brief.json');
+      if (existsSync(sbPath)) {
+        try { skelBriefObj = JSON.parse(readFileSync(sbPath, 'utf8')); } catch { /* ignore */ }
+      }
+      const repPath = existsSync(path.join(sDir, 'extract_report.json'))
+        ? path.join(sDir, 'extract_report.json')
+        : path.join(capDir, 'extract_report.json');
+      if (existsSync(repPath)) {
+        try {
+          const rep = JSON.parse(readFileSync(repPath, 'utf8'));
+          if (rep?.reason === 'PDF_RASTER_OR_OUTLINED') rasterFallbackCount++;
+          if (rep?.ok === true && rep?.extractionMode === 'raster_ocr_geometry') rasterOcrExtractedCount++;
+          if (curLay) {
+            const skelRes = evaluateSkeletonIntegrity(curLay, rep, { pageType: cap?.pageType || curLay?.pageType });
+            const curSha = rep?.rawExtractedSha256 ? sha256Hex(readFileSync(lp, 'utf8')) : null;
+            const curCount = Array.isArray(curLay?.nodes) ? curLay.nodes.length : 0;
+            const origCount = Number(rep?.nodeCount || 0);
+            const hasManifest = Array.isArray(rep?.rawNodeManifest) && rep.rawNodeManifest.length > 0;
+            const legacyNodeDeltaHit = Boolean(
+              !hasManifest
+              && rep?.rawExtractedSha256
+              && curSha !== rep.rawExtractedSha256
+              && origCount >= 4
+              && Math.abs(curCount - origCount) >= Math.max(4, Math.ceil(origCount * 0.25))
+              && !(rep?.extractionMode === 'raster_ocr_geometry' && rep?.extractionConfidence && rep.extractionConfidence !== 'high'),
+            );
+            if (!skelRes.ok || legacyNodeDeltaHit) {
+              extractedMutatedSlides.push({
+                pageId: pid,
+                origNodes: origCount,
+                curNodes: curCount,
+                ...(skelRes.reasons?.length ? { reasons: skelRes.reasons } : {}),
+              });
+            }
+          }
+        } catch { /* ignore */ }
+      }
+      const dataPath = existsSync(path.join(capDir, 'data.json'))
+        ? path.join(capDir, 'data.json')
+        : path.join(sDir, 'data.json');
+      if (existsSync(dataPath)) {
+        try {
+          dataObj = JSON.parse(readFileSync(dataPath, 'utf8'));
+          const copyOnly = { ...(dataObj.slots || {}), ...(dataObj.slotBindings || {}) };
+          const copyStr = JSON.stringify(copyOnly, (k, v) => (k === 'placeholderLabel' ? '' : v));
+          const echoHit = copyStr.match(INTERNAL_GOVERNANCE_ECHO_RE);
+          if (echoHit) governanceEchoSlides.push({ pageId: pid, hit: echoHit[0] });
+        } catch { /* ignore */ }
+      }
+    }
+
+    // ADR-082: Bitmap/PDF replica mechanical fidelity telemetry (closes `extractedMutatedSlides: []` blind spot!)
+    const effSlideType = String(cap?.pageType || curLay?.pageType || pagePlan?.pageType || 'content').toLowerCase();
+    const slideRefPng = compareSheets[i]?.refPngPath
+      || resolveRefPngForPage({ refDir: effectiveRefDir, pageId: pid, slideIndex: i + 1 });
+    const hasRealRefPng = Boolean(slideRefPng && existsSync(slideRefPng));
+    if (curLay && !isSourceExtractedProvenance(curLay)) {
+      const refImgSlots = Number(skelBriefObj?.refImageSlots ?? pagePlan?.borrowedFrom?.sourceImageSlots ?? 0);
+      const photoDep = String(skelBriefObj?.photoDependency || '');
+      if (
+        refImgSlots >= 2
+        && photoDep !== 'zero_photo'
+        && photoDep !== 'baked_diagram_or_table'
+        && !['cover', 'section', 'ending'].includes(effSlideType)
+      ) {
+        const renderedImgs = countRenderedForegroundImages(curLay, dataObj);
+        if (renderedImgs < Math.ceil(refImgSlots * 0.5)) {
+          imageSlotCastratedSlides.push({
+            pageId: pid,
+            refImageSlots: refImgSlots,
+            renderedImageSlots: renderedImgs,
+            blocking: Boolean(hasRealRefPng && refImgSlots >= 3 && renderedImgs === 0 && effectiveImageSlotPolicy !== 'strict'),
+          });
+        }
+      }
+
+      if (hasRealRefPng && compareSheets[i]?.renderedPngPath && existsSync(compareSheets[i].renderedPngPath)) {
+        try {
+          const fid = evaluateStage3aVisualFidelity(slideRefPng, compareSheets[i].renderedPngPath);
+          if (fid?.monochromeChromaFlood) {
+            chromaFloodSlides.push({
+              pageId: pid,
+              refStrongChromaRatio: fid.refStrongChromaRatio,
+              outStrongChromaRatio: fid.outStrongChromaRatio,
+              blocking: false,
+            });
+          }
+        } catch { /* ignore */ }
+      }
+
+      const nodesList = Array.isArray(curLay.nodes) ? curLay.nodes : [];
+      const vectorCraftCount = nodesList.filter((n) => {
+        if (!n) return false;
+        if (n.svgPath || n.type === 'svgPath' || n.shape === 'custom' || n.type === 'connector' || n.type === 'macro') return true;
+        const pr = String(n.preset || n.shape || '').toLowerCase();
+        return /(?:arrow|chevron|homeplate|funnel|trapezoid|pentagon|hexagon|arc|brace|bracket)/.test(pr);
+      }).length;
+      const slideTextStr = String(crossAuditSlides[i]?.text || '');
+      const hasGlyphArrowHack = /[◀▶◁▷◄►]/.test(slideTextStr);
+      const archLow = String(pagePlan?.archetype || '').toLowerCase();
+      const diagFam = String(pagePlan?.diagramFamily || '').toLowerCase();
+      if (hasGlyphArrowHack || (hasRealRefPng && vectorCraftCount === 0 && (archLow.includes('flow') || diagFam === 'funnel' || diagFam === 'cycle'))) {
+        vectorDegeneratedSlides.push({
+          pageId: pid,
+          archetype: pagePlan?.archetype || null,
+          vectorCraftCount,
+          hasGlyphArrowHack,
+        });
+      }
+    }
+
+    if (pagePlan?.borrowedFrom) {
+      const dutyRes = detectBorrowedDutyHijack(pagePlan.borrowedFrom, {
+        ...pagePlan,
+        title: crossAuditSlides[i]?.title || pagePlan.title,
+        onSlideNodes: [crossAuditSlides[i]?.text || '', ...(Array.isArray(pagePlan.onSlideNodes) ? pagePlan.onSlideNodes : [])],
+      });
+      if (dutyRes.hijacked) {
+        dutyDriftSlides.push({
+          pageId: pid,
+          sourceTitle: dutyRes.sourceTitle,
+          expectedDuty: dutyRes.expectedDuty,
+          actualTitle: crossAuditSlides[i]?.title || pagePlan.title || '',
+        });
+      }
+    }
+
+    placeholderAuditSlides.push({ pageId: pid, layoutObj: curLay, dataObj });
+  }
+  const footerCfg = mergedConfig.chrome?.footer || {};
+  const unrequestedFooterText = Boolean(String(footerCfg.text || '').trim()) && footerCfg.clientRequested !== true;
+  const placeholderSummary = computeDeckPlaceholderSummary(placeholderAuditSlides, {
+    pagesDoc,
+    canvasW: mergedConfig.canvas?.widthPx ?? 1280,
+    canvasH: mergedConfig.canvas?.heightPx ?? 720,
+  });
+  const missingAssetsPlan = buildMissingAssetsFulfillmentPlan(placeholderAuditSlides, { pagesDoc });
+  const mechanicalFidelityAudit = {
+    extractedMutatedSlides,
+    imageSlotCastratedSlides,
+    chromaFloodSlides,
+    dutyDriftSlides,
+    vectorDegeneratedSlides,
+    governanceEchoSlides,
+    unrequestedFooterText,
+    placeholderSummary,
+    rasterFallbackCount,
+    rasterOcrExtractedCount,
+    rasterFallbackRatio: capsules.length > 0 ? Math.round((rasterFallbackCount / capsules.length) * 1000) / 1000 : 0,
+  };
+  const mechanicalBlockers = evaluateMechanicalAuditBlockers(mechanicalFidelityAudit);
+
   // Clean M3->M5 handoff mode: emits compare.pdf, compareSheets, audit_telemetry.json, and Render-SHA256.
-  // ADR-035 + ADR-062: Surface hard upstream blockers BEFORE spending M5 blind-audit tokens AND emit
-  // machine-readable `YuanMouPPT/qa/audit_telemetry.json` so cold-start M5 sees exact density, chrome & asset provenance.
+  // ADR-035 + ADR-062 + ADR-076: Surface hard upstream blockers (including mechanicalFidelityAudit) BEFORE spending M5 blind-audit tokens.
   if (prepareAudit) {
     const effectiveQaDir = qaDir ? path.resolve(qaDir) : path.resolve(baseDir, 'qa');
     mkdirSync(effectiveQaDir, { recursive: true });
@@ -1694,22 +2279,43 @@ export async function runPackCapsules({
       };
     });
 
+    const telemetryBorrowedDeckNames = Array.isArray(pagesDoc?.borrowedDecks)
+      ? [...new Set(
+          pagesDoc.borrowedDecks
+            .map((d) => String(d?.fileName || '').replace(/\.(pptx|pdf)$/i, '').trim())
+            .filter(Boolean),
+        )]
+      : [];
+    const telemetryMetricsLedger = metricsLedger && typeof metricsLedger === 'object' && !Array.isArray(metricsLedger) && Object.keys(metricsLedger).length > 0
+      ? metricsLedger
+      : null;
+
     const telemetryPayload = {
       schemaVersion: '2.3',
       generatedAt: new Date().toISOString(),
       renderSha256,
       totalSlides: capsules.length,
       paletteHueSpreadDeg: computePaletteHueSpreadDeg(mergedConfig.palette),
+      ...(telemetryMetricsLedger ? { metricsLedger: telemetryMetricsLedger } : {}),
+      ...(telemetryBorrowedDeckNames.length > 0 ? { borrowedDeckNames: telemetryBorrowedDeckNames } : {}),
+      mechanicalFidelityAudit,
       summary: {
         textWallSlides: telemetrySlides.filter((s) => s.pageType === 'content' && s.charCount > 280).map((s) => ({ pageId: s.pageId, charCount: s.charCount })),
         slidesMissingAssetSceneNote: telemetrySlides.filter((s) => s.missingSceneNoteCount > 0).map((s) => s.pageId),
         slidesWithUnmanifestedAsset: telemetrySlides.filter((s) => s.unmanifestedAssetCount > 0).map((s) => s.pageId),
         slidesWithUnwarrantedChrome: telemetrySlides.filter((s) => s.unwarrantedChromeSeverity !== 'ok').map((s) => ({ pageId: s.pageId, severity: s.unwarrantedChromeSeverity })),
+        imageSlotCastratedSlides,
+        chromaFloodSlides,
+        dutyDriftSlides,
+        vectorDegeneratedSlides,
+        missingAssetsChannelCounts: missingAssetsPlan.channelCounts,
       },
       slides: telemetrySlides,
     };
     const telemetryPath = path.join(effectiveQaDir, 'audit_telemetry.json');
     writeFileSync(telemetryPath, JSON.stringify(telemetryPayload, null, 2), 'utf8');
+    const missingAssetsPlanPath = path.join(effectiveQaDir, 'missing_assets_plan.json');
+    writeFileSync(missingAssetsPlanPath, JSON.stringify(missingAssetsPlan, null, 2), 'utf8');
 
     const preAuditBlockers = [];
     if (healthFailures.length > 0) preAuditBlockers.push(`${healthFailures.length} slide(s) failed H01/H02/H03 health checks`);
@@ -1729,15 +2335,21 @@ export async function runPackCapsules({
     if (unmanifestedPackViolations.length > 0) {
       preAuditBlockers.push(`UNMANIFESTED_ASSET_FORBIDDEN: ${unmanifestedPackViolations.length} image(s) not registered in asset_manifest.json (${unmanifestedPackViolations.map((v) => `${v.pageId}:${path.basename(v.path)}`).join(', ')})`);
     }
+    if (mechanicalBlockers.length > 0) {
+      preAuditBlockers.push(...mechanicalBlockers);
+    }
     return {
       ok: preAuditBlockers.length === 0,
       stage: preAuditBlockers.length === 0 ? 'audit-prepared' : 'audit-prepare-blocked',
       ...(preAuditBlockers.length > 0 ? { preAuditBlockers } : {}),
+      mechanicalFidelityAudit,
       schemaVersion: '2.3',
       outPath: absOut,
       slideCount: capsules.length,
       pdfPath,
       telemetryPath,
+      missingAssetsPlanPath,
+      missingAssetsChannelCounts: missingAssetsPlan.channelCounts,
       renderSha256,
       cacheHits,
       compareSheets,
@@ -1751,6 +2363,27 @@ export async function runPackCapsules({
       forbiddenTermLeaks,
       pendingGapsChecklist,
       imagePlaceholdersGuide: allPlaceholdersGuide,
+    };
+  }
+
+  // ADR-076: Enforce the exact same single-source mechanical blockers on `pack --strict-final`
+  // so a manual/stale FIDELITY.md (e.g. 90/100) can NEVER bypass skeleton mutation or placeholder bloat gates.
+  if (effectiveStrictFinal && mechanicalBlockers.length > 0) {
+    mkdirSync(historyDir, { recursive: true });
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+    writeFileSync(
+      path.join(historyDir, `pack.${stamp}.failed.receipt.json`),
+      JSON.stringify({ stage: 'mechanical-audit-gate', renderSha256, mechanicalBlockers, mechanicalFidelityAudit }, null, 2),
+      'utf8',
+    );
+    return {
+      ok: false,
+      stage: 'mechanical-audit-gate',
+      errorCode: 'MECHANICAL_AUDIT_BLOCKER',
+      renderSha256,
+      mechanicalBlockers,
+      mechanicalFidelityAudit,
+      error: `MECHANICAL_AUDIT_BLOCKER: strict-final pack blocked (${mechanicalBlockers.join(' | ')})`,
     };
   }
 
@@ -1840,10 +2473,37 @@ export async function runPackCapsules({
       if (meta.layoutPath && existsSync(meta.layoutPath)) {
         try {
           const layoutObj = JSON.parse(readFileSync(meta.layoutPath, 'utf8'));
-          const h = await harvestTemplateIr({ templateId: meta.selectedTemplateId, layoutObj, dbPath });
-          if (h.harvested) {
-            harvestedTemplates.push(h);
-            seenTpl.add(meta.selectedTemplateId);
+          const packExtractReportPath = path.join(path.dirname(meta.layoutPath), 'extract_report.json');
+          let packExtractOk = false;
+          let packRawHashMatches = true;
+          let packSourceFormat = null;
+          let packRawSha = null;
+          if (existsSync(packExtractReportPath)) {
+            try {
+              const repObj = JSON.parse(readFileSync(packExtractReportPath, 'utf8'));
+              packExtractOk = repObj?.ok === true && repObj?.extractionMode !== 'raster_ocr_geometry';
+              packSourceFormat = repObj?.sourceFormat || null;
+              packRawSha = repObj?.rawExtractedSha256 || null;
+              if (repObj?.rawExtractedSha256) {
+                const curSha = sha256Hex(readFileSync(meta.layoutPath, 'utf8'));
+                packRawHashMatches = curSha === repObj.rawExtractedSha256 && existsSync(path.join(path.dirname(meta.layoutPath), 'reference_slots.json'));
+              }
+            } catch { /* ignore */ }
+          }
+          const isPackRasterOcr = layoutObj?._provenance === 'pdf_raster_ocr' || layoutObj?._provenance === 'bitmap_ocr';
+          const packSourceExtracted = !isPackRasterOcr && (isCacheableExtractedProvenance(layoutObj) || packExtractOk);
+          if (packSourceExtracted && packRawHashMatches) {
+            const h = await harvestTemplateIr({
+              templateId: meta.selectedTemplateId,
+              layoutObj,
+              dbPath,
+              expectedSourceFormat: packSourceFormat,
+              rawExtractedSha256: packRawSha,
+            });
+            if (h.harvested) {
+              harvestedTemplates.push(h);
+              seenTpl.add(meta.selectedTemplateId);
+            }
           }
         } catch {
           // ignore unparseable layout
@@ -1852,6 +2512,12 @@ export async function runPackCapsules({
     }
   }
 
+  const unresolvedDraftBlockers = allowDraft
+    ? [
+        ...mechanicalBlockers,
+        ...(pendingGapsChecklist.length > 0 ? [`${pendingGapsChecklist.length} pending gap(s) unresolved`] : []),
+      ]
+    : [];
   const receipt = {
     ok: true,
     schemaVersion: '2.3',
@@ -1861,7 +2527,8 @@ export async function runPackCapsules({
     sha256: sha256Hex(pptxBytes),
     slideCount: capsules.length,
     strictFinal: effectiveStrictFinal,
-    ...(allowDraft ? { allowDraft: true } : {}),
+    ...(allowDraft ? { allowDraft: true, deliverable: false, unresolvedBlockers: unresolvedDraftBlockers } : { deliverable: true }),
+    mechanicalFidelityAudit,
     ...(copyValidation ? { copyValidation } : {}),
     pdfPath,
     ...(cleanPdfPath ? { cleanPdfPath, cleanPdfExport } : {}),

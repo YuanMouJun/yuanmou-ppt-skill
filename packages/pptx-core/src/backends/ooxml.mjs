@@ -78,6 +78,25 @@ export function fillEl(fill) {
 }
 
 const CAP_MAP = { round: 'rnd', square: 'sq', flat: 'flat', rnd: 'rnd', sq: 'sq' };
+const VALID_PRST_DASH = new Set(['solid', 'dot', 'dash', 'lgDash', 'dashDot', 'lgDashDot', 'lgDashDotDot', 'sysDash', 'sysDot', 'sysDashDot', 'sysDashDotDot']);
+
+function normalizePrstDash(raw) {
+  if (!raw || raw === 'none' || raw === 'solid') return 'solid';
+  const s = String(raw).trim();
+  if (VALID_PRST_DASH.has(s)) return s;
+  // Map SVG/CSS numeric dasharrays (e.g. "6 5", "2,2", "10 4") to valid ECMA-376 presets
+  const nums = s.split(/[\s,]+/).map(Number).filter((n) => Number.isFinite(n) && n > 0);
+  if (nums.length >= 2) {
+    if (nums[0] <= 2.5) return 'dot';
+    if (nums[0] >= 9) return 'lgDash';
+    if (nums.length >= 4) return 'dashDot';
+    return 'dash';
+  }
+  if (/dot/i.test(s) && /dash/i.test(s)) return 'dashDot';
+  if (/dot/i.test(s)) return 'dot';
+  if (/dash/i.test(s)) return 'dash';
+  return 'solid';
+}
 
 /** Build `<a:ln>` from `ResolvedStroke` (supports `lineCap`, `lineJoin`, arrows, `schemeClr`, ECMA-376 order). */
 export function strokeEl(stroke, headEnd, tailEnd) {
@@ -86,7 +105,7 @@ export function strokeEl(stroke, headEnd, tailEnd) {
   }
   const children = [
     stroke ? el('a:solidFill', {}, [clrEl(stroke.color, stroke.schemeClr)]) : el('a:noFill'),
-    el('a:prstDash', { val: stroke?.dash || 'solid' }),
+    el('a:prstDash', { val: normalizePrstDash(stroke?.dash) }),
   ];
   if (stroke?.lineJoin === 'round') children.push(el('a:round'));
   else if (stroke?.lineJoin === 'bevel') children.push(el('a:bevel'));
@@ -420,7 +439,7 @@ export async function buildEmbeddedChartXlsx(chartNode) {
  * `bar | horizontalBar | stackedBar | percentStackedBar | line | area | pie | doughnut | combo | radar`.
  * Supports `valueFormat` (`<c:numFmt>`) and light-gray `<c:majorGridlines>`.
  */
-export function buildChartXml(chartNode, xlsxRelId) {
+export function buildChartXml(chartNode, xlsxRelId, eaFontFamily = null) {
   const {
     chartType,
     categories,
@@ -440,6 +459,7 @@ export function buildChartXml(chartNode, xlsxRelId) {
   } = chartNode;
   const isPieLike = chartType === 'pie' || chartType === 'doughnut';
   const lastRow = categories.length + 1;
+  const chartTypeface = chartNode.fontFamilyEA || chartNode.fontFamily || eaFontFamily || 'PingFang SC';
 
   const makeChartTxPr = (fontPt = 9, hex = '334155', bold = false) => {
     const sz = String(Math.round(Math.max(6, Math.min(20, Number(fontPt) || 9)) * 100));
@@ -450,8 +470,8 @@ export function buildChartXml(chartNode, xlsxRelId) {
         el('a:pPr', {}, [
           el('a:defRPr', { sz, b: bold ? '1' : '0' }, [
             el('a:solidFill', {}, [el('a:srgbClr', { val: hex })]),
-            el('a:latin', { typeface: 'PingFang SC' }),
-            el('a:ea', { typeface: 'PingFang SC' }),
+            el('a:latin', { typeface: chartTypeface }),
+            el('a:ea', { typeface: chartTypeface }),
           ]),
         ]),
         el('a:endParaRPr', { lang: 'zh-CN' }),
@@ -1437,12 +1457,29 @@ export async function compileSlideCapsule(resolvedSlide, opts = {}) {
     return partPath;
   };
 
+  let slideEaFont = opts.fonts?.ea?.[0] || null;
+  let slideLatinFont = opts.fonts?.latin?.[0] || null;
+  if (!slideEaFont || !slideLatinFont) {
+    for (const nd of resolvedSlide.nodes || []) {
+      const paras = nd?.text?.paragraphs || nd?.text?.lines || [];
+      for (const p of paras) {
+        for (const r of p?.runs || []) {
+          if (!slideEaFont && r?.fontFamilyEA) slideEaFont = r.fontFamilyEA;
+          if (!slideLatinFont && r?.fontFamily) slideLatinFont = r.fontFamily;
+        }
+      }
+      if (slideEaFont && slideLatinFont) break;
+    }
+  }
+  slideEaFont = slideEaFont || 'PingFang SC';
+  slideLatinFont = slideLatinFont || 'Inter';
+
   const charts = [];
   const allocChartPart = async (chartNode) => {
     const idx = charts.length + 1;
     const localName = `chart_local_${idx}.xml`;
     const xlsxBytes = await buildEmbeddedChartXlsx(chartNode);
-    const chartXml = buildChartXml(chartNode, 'rId1');
+    const chartXml = buildChartXml(chartNode, 'rId1', slideEaFont);
     charts.push({ localName, chartXml, xlsxBytes });
     return `../charts/${localName}`;
   };
@@ -1469,6 +1506,83 @@ export async function compileSlideCapsule(resolvedSlide, opts = {}) {
     allocChartPart,
   });
 
+  // ADR-080: Render native editable Chinese/English VI guidance captions on Image Guidance Cards (`isPlaceholder`)
+  // while stripping any draft/leak prefixes (`待补`) so `PLACEHOLDER_LEAK_RE` is never tripped and 1-click picture swap stays intact.
+  const guidanceCaptionEls = [];
+  const bgCol = resolvedSlide.background?.kind === 'solid'
+    ? resolvedSlide.background.color
+    : resolvedSlide.background?.stops?.[0]?.color || resolvedSlide.background?.fallbackColor || { r: 255, g: 255, b: 255 };
+  const slideDark = ((0.2126 * (bgCol.r ?? 255) + 0.7152 * (bgCol.g ?? 255) + 0.0722 * (bgCol.b ?? 255)) / 255) < 0.45;
+  const captionHex = slideDark ? 'CBD5E1' : '475569';
+  for (const n of resolvedSlide.nodes || []) {
+    if (!n || n.kind !== 'image' || !n.isPlaceholder || n.isBackdrop) continue;
+    const bx = Number(n.box?.xPx ?? 0);
+    const by = Number(n.box?.yPx ?? 0);
+    const bw = Number(n.box?.wPx ?? 0);
+    const bh = Number(n.box?.hPx ?? 0);
+    if (bw < 96 || bh < 64) continue;
+    const capX = bx + 8;
+    const capW = Math.max(64, bw - 16);
+    const capH = Math.min(44, Math.max(24, Math.round(bh * 0.36)));
+    const capY = by + bh - capH - Math.max(6, Math.round(bh * 0.08));
+    const hasForegroundOverlap = (resolvedSlide.nodes || []).some((other) => {
+      if (!other || other.id === n.id || (other.zIndex ?? 0) <= (n.zIndex ?? 0)) return false;
+      if (!other.text?.lines?.length && other.kind !== 'table') return false;
+      const ox = Number(other.box?.xPx ?? 0);
+      const oy = Number(other.box?.yPx ?? 0);
+      const ow = Number(other.box?.wPx ?? 0);
+      const oh = Number(other.box?.hPx ?? 0);
+      return Math.min(capX + capW, ox + ow) > Math.max(capX, ox) + 4
+        && Math.min(capY + capH, oy + oh) > Math.max(capY, oy) + 4;
+    });
+    if (hasForegroundOverlap) continue;
+    let cleanDesc = String(n.placeholderLabel || '')
+      .replace(/^(?:slot:)/i, '')
+      .replace(/^(?:\[?待补(?:充)?\]?|【?待补(?:充)?】?|实拍待补|待填入|待填|TBD|TODO)[:：\s·\-]*/gi, '')
+      .replace(/\[(?:待补|待补充|待填|待填入|待确认|TBD|TODO)[^\]]*\]/gi, '')
+      .replace(/【(?:待补|待补充|待填|待填入|待确认|TBD|TODO)[^】]*】/gi, '')
+      .trim();
+    if (!cleanDesc || /^(?:img|image|photo|pic|slot|media|asset|node)[_-]?\d*$/i.test(cleanDesc)) {
+      cleanDesc = '品牌产品或场景画面';
+    }
+    const displayCaption = /^(?:配图建议|建议配图|画面建议)[:：]/.test(cleanDesc)
+      ? cleanDesc.slice(0, 34)
+      : `配图建议：${cleanDesc.slice(0, 28)}`;
+    const szHundredths = bw >= 180 ? '950' : '850';
+    guidanceCaptionEls.push(
+      el('p:sp', {}, [
+        el('p:nvSpPr', {}, [
+          el('p:cNvPr', { id: String(shapeIdCounter.value++), name: `ImageGuidance_${n.id}` }),
+          el('p:cNvSpPr', { txBox: '1' }),
+          el('p:nvPr'),
+        ]),
+        el('p:spPr', {}, [
+          el('a:xfrm', {}, [
+            el('a:off', { x: pxToEmu(capX), y: pxToEmu(capY) }),
+            el('a:ext', { cx: pxToEmu(capW), cy: pxToEmu(capH) }),
+          ]),
+          el('a:prstGeom', { prst: 'rect' }, [el('a:avLst')]),
+          el('a:noFill'),
+        ]),
+        el('p:txBody', {}, [
+          el('a:bodyPr', { wrap: 'square', lIns: '38100', tIns: '19050', rIns: '38100', bIns: '19050', anchor: 'ctr' }, [el('a:noAutofit')]),
+          el('a:lstStyle'),
+          el('a:p', {}, [
+            el('a:pPr', { algn: 'ctr' }),
+            el('a:r', {}, [
+              el('a:rPr', { lang: 'zh-CN', sz: szHundredths, dirty: '0' }, [
+                el('a:solidFill', {}, [el('a:srgbClr', { val: captionHex })]),
+                el('a:latin', { typeface: slideLatinFont }),
+                el('a:ea', { typeface: slideEaFont }),
+              ]),
+              el('a:t', {}, [displayCaption]),
+            ]),
+          ]),
+        ]),
+      ]),
+    );
+  }
+
   const spTreeChildren = [
     el('p:nvGrpSpPr', {}, [el('p:cNvPr', { id: '1', name: '' }), el('p:cNvGrpSpPr'), el('p:nvPr')]),
     el('p:grpSpPr', {}, [
@@ -1476,10 +1590,11 @@ export async function compileSlideCapsule(resolvedSlide, opts = {}) {
         el('a:off', { x: '0', y: '0' }),
         el('a:ext', { cx: '0', cy: '0' }),
         el('a:chOff', { x: '0', y: '0' }),
-        el('a:chExt', { cx: '0', cy: '0' }),
+        el('a:chExt', { cx: '0', y: '0' }),
       ]),
     ]),
     ...compiledNodes,
+    ...guidanceCaptionEls,
   ];
 
   let notesXml = null;
@@ -1530,7 +1645,9 @@ export async function compileSlideCapsule(resolvedSlide, opts = {}) {
   enforceChildOrder(sldRoot);
 
   return {
-    pageId: opts.pageId || resolvedSlide.id || 'slide',
+    pageId: opts.pageId || resolvedSlide.pageId || resolvedSlide.id || 'slide',
+    pageType: resolvedSlide.pageType || null,
+    ...(Number.isInteger(resolvedSlide.sourceSlideLayoutIndex) ? { sourceSlideLayoutIndex: resolvedSlide.sourceSlideLayoutIndex } : {}),
     section: opts.section || resolvedSlide.section || null,
     layoutTarget,
     slideXml: docXml(sldRoot),

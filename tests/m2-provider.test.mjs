@@ -73,7 +73,7 @@ test('M2 Provider: real production pages schema without page_role falls back to 
         page_status TEXT
       );
       INSERT INTO pages VALUES
-        ('CP_valid_1', 'deck_a', '正文页', '策略规划', '增长', 'funnel_flow', 'funnel', 5, 'universal', 'compact', 'light:frameless', 0, 4, '三层漏斗', '有预览图（云端已上传）', '可核（wuyan原图复核）'),
+        ('CP_valid_1', 'deck_a', '正文页', '策略规划', '增长', 'funnel_flow', 'funnel', 5, 'universal', 'compact', 'light:frameless', 0, 4, '三层漏斗', '有预览图（云端已上传）', '可核（人工原图复核）'),
         ('CP_missing_png', 'deck_b', '正文页', '策略规划', '增长', 'funnel_flow', 'funnel', 5, 'universal', 'compact', 'light:frameless', 0, 4, '三层漏斗', '交接归档定位保留，本机稳定整页PNG待补', '可核（交接原图复核）'),
         ('CP_blocked', 'deck_c', '正文页', '策略规划', '增长', 'funnel_flow', 'funnel', 5, 'universal', 'compact', 'light:frameless', 0, 4, '三层漏斗', '有预览图（云端已上传）', '受阻（保留描述和旧观测）');
     `);

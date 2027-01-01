@@ -1,7 +1,7 @@
 {
   "name": "@yuanmou/pptx-kit",
-  "version": "1.0.11",
-  "latestHighlights": "Unified 1:1 .pptx & pure-Node vector .pdf replication, WPS chart <c:ser><c:dLbls> fix, --lift-repeats parallel scaling, borderless-first chrome gates, M1 7-col outline + 16KB strategy digest, reference_slots.json & QA telemetry | 统一 .pptx 与纯 Node 矢量 .pdf 1:1 复刻内核（SoftMask/段落合并/多色相重染色/Z-Order 保序）、根治 WPS 图表标签炸裂与堆叠柱图顺序、新增 --lift-repeats 平行模块原地升格与无框优先门禁（UNWARRANTED_BOX_CHROME）、升级 M2 意图召回与防重选版池、M0 --merge 增量入库与未登记资产硬拦、M1 7 列结构大纲与 16KB 策略摘要、reference_slots.json 闭环与 M5 遥测表",
+  "version": "1.0.12",
+  "latestHighlights": "Neutral B/W/Gray chroma preservation (fix theme gray recoloring & NEUTRAL_GRAY_DYED_TO_THEME gate), M1 borrowed-slide content-duty conservation & dual-channel Brief split, cheat-proof 1:1 foreground image-slot conservation + 3-channel missing_assets_plan.json, restored L2/L3 on-demand 2x inspect-ref & 3-panel 50% X-ray overlay, G01-G03/G09 single-shape rich-text locks, and M5 bitmap replica hard telemetry | 中性黑白灰原色保留（修复主题灰槽误染与满屏同色门禁）、M1 借用页职责守恒与双通道 Brief 拆解、防钻空子 1:1 前景图槽守恒与自动化三路补图工单、恢复 L2/L3 按需 2x 取色与三联 50% X 光校准、接回 G01-G03/G09 单图形富文本硬锁及 M5 位图复刻四项硬遥测",
   "description": "Agency-grade Editable PPTX Compiler, 1:1 Screenshot/PDF Layout Replica & Cross-Lingual ZH↔EN Deck Engine — 100% browser-isomorphic core, zero npm deps, zero Python",
   "keywords": [
     "ppt-generator",

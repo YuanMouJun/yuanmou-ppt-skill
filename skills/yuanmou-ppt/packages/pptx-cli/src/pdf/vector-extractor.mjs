@@ -36,10 +36,16 @@ import {
   resolveDeckToSceneGraph,
   rgbToHex6,
   rgbToHsl,
+  sha256Hex,
 } from '../../../pptx-core/index.mjs';
 import { checkEnvironment } from '../render/pipeline.mjs';
 import { loadSystemFontRegistry } from '../font/system-fonts.mjs';
-import { decodePng, encodePng, loadImageForInspect } from '../vision/compare.mjs';
+import { decodePng, encodePng, hueShiftImageFilePreservingLightness, loadImageForInspect } from '../vision/compare.mjs';
+import {
+  buildRawNodeManifest,
+  expandTextboxesBreathingRoom,
+  findTightestHostContainer,
+} from '../shared/skeleton-integrity.mjs';
 import { parsePdfBboxLayoutXml, parsePdfToHtmlXml } from './poppler.mjs';
 
 const TARGET_W = 1280;
@@ -584,7 +590,65 @@ export function parseCairoSvgToSlideIr(svgXml, opts = {}) {
         if (transformed?.bbox && transformed.bbox.w > 2 && transformed.bbox.h > 2) {
           const classified = classifyVectorPrimitive(transformed, '#000000', null, `clip_${id}`);
           const radius = classified?.preset === 'roundRect' ? Number(classified.radius || 0) : 0;
-          defClips.set(id, { bbox: transformed.bbox, radius });
+          // ADR-076 (Bug E2): Detect hollow border frames & complex glyph outlines inside `<clipPath>`
+          const subpaths = [];
+          let curSub = [];
+          let hasCurves = false;
+          for (const c of transformed.commands || []) {
+            if (c.moveTo) {
+              if (curSub.length > 0) subpaths.push(curSub);
+              curSub = [c];
+            } else {
+              if (c.quadBezTo || c.cubicBezTo) hasCurves = true;
+              curSub.push(c);
+            }
+          }
+          if (curSub.length > 0) subpaths.push(curSub);
+          let isHollowFrame = false;
+          let frameStrokeWidth = 1.5;
+          if (subpaths.length >= 2) {
+            const subEntries = subpaths.map((sp) => {
+              let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+              const trackPt = (px, py) => {
+                if (!Number.isFinite(px) || !Number.isFinite(py)) return;
+                if (px < x0) x0 = px;
+                if (px > x1) x1 = px;
+                if (py < y0) y0 = py;
+                if (py > y1) y1 = py;
+              };
+              for (const c of sp) {
+                if (c.moveTo) trackPt(c.moveTo.x, c.moveTo.y);
+                else if (c.lineTo) trackPt(c.lineTo.x, c.lineTo.y);
+                else if (c.quadBezTo) {
+                  trackPt(c.quadBezTo.x1, c.quadBezTo.y1);
+                  trackPt(c.quadBezTo.x, c.quadBezTo.y);
+                } else if (c.cubicBezTo) {
+                  trackPt(c.cubicBezTo.x1, c.cubicBezTo.y1);
+                  trackPt(c.cubicBezTo.x2, c.cubicBezTo.y2);
+                  trackPt(c.cubicBezTo.x, c.cubicBezTo.y);
+                }
+              }
+              return { cmdCount: sp.length, bbox: { x: x0, y: y0, w: Math.max(0, x1 - x0), h: Math.max(0, y1 - y0) } };
+            }).filter((e) => Number.isFinite(e.bbox.x) && e.bbox.w > 4 && e.bbox.h > 4);
+            subEntries.sort((a, b) => (b.bbox.w * b.bbox.h) - (a.bbox.w * a.bbox.h));
+            if (subEntries.length === 2 && subEntries[0].cmdCount <= 20 && subEntries[1].cmdCount <= 20) {
+              const outer = subEntries[0].bbox;
+              const inner = subEntries[1].bbox;
+              const dl = inner.x - outer.x;
+              const dt = inner.y - outer.y;
+              const dr = (outer.x + outer.w) - (inner.x + inner.w);
+              const db = (outer.y + outer.h) - (inner.y + inner.h);
+              const maxInset = Math.max(dl, dt, dr, db);
+              const minInset = Math.min(dl, dt, dr, db);
+              if (minInset >= 0.4 && maxInset <= 24 && outer.w >= 60 && outer.h >= 60 && Math.max(outer.w, outer.h) >= 120) {
+                isHollowFrame = true;
+                frameStrokeWidth = round2((dl + dt + dr + db) / 4);
+              }
+            }
+          }
+          const isSimpleRect = classified?.type === 'shape' && (classified.preset === 'rect' || classified.preset === 'roundRect');
+          const isComplexOutline = !isHollowFrame && !isSimpleRect && (hasCurves || (transformed.commands?.length || 0) >= 8);
+          defClips.set(id, { bbox: transformed.bbox, radius, isHollowFrame, frameStrokeWidth, isComplexOutline });
         }
       } catch {
         // Ignore unparseable clip path
@@ -788,7 +852,63 @@ export function parseCairoSvgToSlideIr(svgXml, opts = {}) {
               }
 
               vecSeq++;
-              const node = classifyVectorPrimitive(transformed, fill, stroke, `${pageId}_vec_${vecSeq}`);
+              // ADR-076 (Bug E2): Respect active `<clipPath>` on `<path>`/`<rect>` (fixes Cairo hollow gradient frames & clipped outlined glyphs)
+              const extractPrimaryFillHex = (f) => {
+                if (typeof f === 'string') return f;
+                if (f && typeof f === 'object') {
+                  if (typeof f.color === 'string') return f.color;
+                  if (Array.isArray(f.stops) && f.stops.length > 0) {
+                    let best = f.stops[Math.floor(f.stops.length / 2)]?.color || f.stops[0]?.color;
+                    let bestSat = -1;
+                    for (const st of f.stops) {
+                      const rgb = parseHexColor(st?.color);
+                      if (!rgb) continue;
+                      const sat = (Math.max(rgb.r, rgb.g, rgb.b) - Math.min(rgb.r, rgb.g, rgb.b)) / 255;
+                      if (sat > bestSat) { bestSat = sat; best = st.color; }
+                    }
+                    return best || '#4A7BC8';
+                  }
+                }
+                return '#4A7BC8';
+              };
+
+              if (localClip?.isHollowFrame && fill && !stroke) {
+                const frameNode = {
+                  id: `${pageId}_vec_${vecSeq}`,
+                  type: 'shape',
+                  preset: localClip.radius > 0 ? 'roundRect' : 'rect',
+                  ...(localClip.radius > 0 ? { radius: round2(localClip.radius) } : {}),
+                  rect: { ...localClip.bbox },
+                  fill: 'none',
+                  stroke: {
+                    color: extractPrimaryFillHex(fill),
+                    width: round2(clamp(localClip.frameStrokeWidth || 1.5, 1, 5)),
+                  },
+                };
+                frameNode._drawOrder = ++drawSeq;
+                vectorNodes.push(frameNode);
+                return;
+              }
+
+              let node = classifyVectorPrimitive(transformed, fill, stroke, `${pageId}_vec_${vecSeq}`);
+              if (node && localClip?.bbox) {
+                if (localClip.isComplexOutline && localClip.bbox.w <= 120 && localClip.bbox.h <= 120) {
+                  const clipped = applyClipToBox(node.rect || bbox, localClip);
+                  node.rect = clipped.box;
+                  node._isClippedGlyph = true;
+                } else if (
+                  node.type === 'shape'
+                  && node.rect
+                  && (node.rect.w * node.rect.h) > (localClip.bbox.w * localClip.bbox.h) * 1.35
+                ) {
+                  const clipped = applyClipToBox(node.rect, localClip);
+                  node.rect = clipped.box;
+                  if (clipped.radius > 0 && node.preset === 'rect') {
+                    node.preset = 'roundRect';
+                    node.radius = round2(clipped.radius);
+                  }
+                }
+              }
               if (node) {
                 // Merge Cairo fill-only + stroke-only twin paths sharing identical geometry/bbox
                 const prev = vectorNodes[vectorNodes.length - 1];
@@ -833,6 +953,7 @@ export function parseCairoSvgToSlideIr(svgXml, opts = {}) {
     vbH,
     glyphColorSamples,
     pageId,
+    containerShapes: vectorNodes,
   });
 
   // Preserve exact SVG paint Z-order between vectors and images (so foreground overlays/badges stay above photos)
@@ -968,15 +1089,94 @@ function isSentenceStartBullet(str) {
   return /^(?:[•·●▪■▸►▶➤◆◇★☆✓✔\-–—]|\d+[.、)）]|[（(]\d+[)）]|[①②③④⑤⑥⑦⑧⑨⑩])/.test(String(str || '').trim());
 }
 
+function spliceInteriorRunsIntoLine(ln, sp) {
+  const totalTxt = ln.runs.map((r) => r.text).join('');
+  if (!totalTxt) {
+    ln.runs.push(...sp.runs.map((r) => ({ ...r })));
+    ln.plainText = ln.runs.map((r) => r.text).join('');
+    return;
+  }
+  const lnW = Math.max(1, ln.xMax - ln.xMin);
+  const spCenterRatio = clamp(((sp.xMin + sp.xMax) / 2 - ln.xMin) / lnW, 0, 1);
+  let targetIdx = Math.round(spCenterRatio * totalTxt.length);
+  // Snap to explicit dug-out whitespace hole if present near targetIdx
+  let bestSpaceStart = -1;
+  let bestSpaceEnd = -1;
+  let bestDist = Infinity;
+  const wsRe = /\s+/g;
+  let wm;
+  while ((wm = wsRe.exec(totalTxt)) !== null) {
+    const mid = wm.index + wm[0].length / 2;
+    const d = Math.abs(mid - targetIdx);
+    if (d <= Math.max(4, totalTxt.length * 0.35) && d < bestDist) {
+      bestDist = d;
+      bestSpaceStart = wm.index;
+      bestSpaceEnd = wm.index + wm[0].length;
+    }
+  }
+  const cutStart = bestSpaceStart >= 0 ? bestSpaceStart : targetIdx;
+  const cutEnd = bestSpaceEnd >= 0 ? bestSpaceEnd : targetIdx;
+
+  const nextRuns = [];
+  let pos = 0;
+  let inserted = false;
+  for (const r of ln.runs) {
+    const rLen = r.text.length;
+    const rStart = pos;
+    const rEnd = pos + rLen;
+    pos = rEnd;
+    if (!inserted && cutStart <= rEnd) {
+      const leftLen = Math.max(0, cutStart - rStart);
+      if (leftLen > 0) {
+        nextRuns.push({ ...r, text: r.text.slice(0, leftLen) });
+      }
+      for (const sr of sp.runs) {
+        nextRuns.push({ ...sr });
+      }
+      inserted = true;
+      const rightStart = Math.max(leftLen, cutEnd - rStart);
+      if (rightStart < rLen) {
+        nextRuns.push({ ...r, text: r.text.slice(rightStart) });
+      }
+      continue;
+    }
+    if (inserted && rStart < cutEnd) {
+      const skip = Math.min(rLen, cutEnd - rStart);
+      if (skip < rLen) nextRuns.push({ ...r, text: r.text.slice(skip) });
+      continue;
+    }
+    nextRuns.push({ ...r });
+  }
+  if (!inserted) {
+    for (const sr of sp.runs) nextRuns.push({ ...sr });
+  }
+  ln.runs = nextRuns.filter((r) => r.text.length > 0);
+  ln.xMin = Math.min(ln.xMin, sp.xMin);
+  ln.yMin = Math.min(ln.yMin, sp.yMin);
+  ln.xMax = Math.max(ln.xMax, sp.xMax);
+  ln.yMax = Math.max(ln.yMax, sp.yMax);
+  ln.maxH = Math.max(ln.maxH, sp.h);
+  ln.fontSize = Math.max(ln.fontSize, sp.fontSize);
+  ln.plainText = ln.runs.map((r) => r.text).join('');
+}
+
 /**
  * Merge styled horizontal text lines into coherent multi-line paragraph textboxes,
  * preventing WPS/PPT-exported PDFs from shattering one paragraph into 3–5 single-line boxes.
  */
-export function mergeTextLinesToParagraphBlocks(lines, pageId = 'p01') {
+export function mergeTextLinesToParagraphBlocks(lines, pageId = 'p01', containerShapes = []) {
   if (!Array.isArray(lines) || lines.length === 0) return [];
-  const sorted = [...lines].sort((a, b) => (Math.abs(a.yMin - b.yMin) <= 3 ? a.xMin - b.xMin : a.yMin - b.yMin));
+  const withHost = lines.map((ln) => {
+    if (ln.hostId !== undefined) return ln;
+    const host = findTightestHostContainer(
+      { x: ln.xMin, y: ln.yMin, w: Math.max(4, ln.xMax - ln.xMin), h: Math.max(8, ln.yMax - ln.yMin) },
+      containerShapes,
+    );
+    return { ...ln, hostId: host?.id || null };
+  });
+  const sorted = [...withHost].sort((a, b) => (Math.abs(a.yMin - b.yMin) <= 3 ? a.xMin - b.xMin : a.yMin - b.yMin));
 
-  /** @type {Array<{ xMin: number, yMin: number, xMax: number, yMax: number, lines: any[], avgFs: number, align: string }>} */
+  /** @type {Array<{ xMin: number, yMin: number, xMax: number, yMax: number, lines: any[], avgFs: number, align: string, hostId: string | null }>} */
   const groups = [];
 
   for (const ln of sorted) {
@@ -984,6 +1184,9 @@ export function mergeTextLinesToParagraphBlocks(lines, pageId = 'p01') {
     let bestScore = Infinity;
 
     for (const g of groups) {
+      // ADR-077: Never merge text across distinct background shapes / colored pill badges
+      if ((g.hostId || null) !== (ln.hostId || null)) continue;
+
       const prev = g.lines[g.lines.length - 1];
       const prevH = Math.max(8, prev.yMax - prev.yMin);
       const curH = Math.max(8, ln.yMax - ln.yMin);
@@ -1004,17 +1207,29 @@ export function mergeTextLinesToParagraphBlocks(lines, pageId = 'p01') {
       const curCx = (ln.xMin + ln.xMax) / 2;
       const centerDiff = Math.abs(curCx - prevCx);
       const rightDiff = Math.abs(ln.xMax - g.xMax);
+      const hasLeadColon = /^[^：:\n]{1,10}[：:]/.test(String(g.lines[0]?.plainText || '').trim());
+      const hangingIndentOk = hasLeadColon && ln.xMin >= g.xMin - 4 && (ln.xMin - g.xMin) <= prev.fontSize * 7.5;
 
-      // Allow small indent on wrapped lines (<= 22px) or clear center/right alignment
-      const aligned = leftDiff <= 22 || centerDiff <= 18 || rightDiff <= 18;
+      // Allow small indent on wrapped lines (<= 22px), lead-colon hanging indent, or clear center/right alignment
+      const aligned = leftDiff <= 22 || hangingIndentOk || centerDiff <= 18 || rightDiff <= 18;
       if (!aligned) continue;
+
+      // ADR-071 (B6) + ADR-077: Do not fuse distinct text colors unless line 1 had an accent lead phrase and its tail run matches line 2
+      const prevFirstColor = String(prev.color || prev.runs?.[0]?.color || '').toUpperCase();
+      const prevTailColor = String(prev.runs?.[prev.runs.length - 1]?.color || prevFirstColor).toUpperCase();
+      const curColor = String(ln.color || ln.runs?.[0]?.color || '').toUpperCase();
+      if (curColor && prevFirstColor && curColor !== prevFirstColor && curColor !== prevTailColor) continue;
+      if (gapY > Math.max(prevH, curH) * 0.65 && String(prev.plainText || '').trim().length <= 6 && g.lines.length === 1) {
+        continue;
+      }
 
       // Do not merge into a single-line heading if current line starts a brand new bullet item at large gap
       if (gapY > Math.max(prevH, curH) * 0.72 && isSentenceStartBullet(ln.plainText) && !isSentenceStartBullet(prev.plainText) && g.lines.length === 1) {
         continue;
       }
 
-      const score = gapY + Math.min(leftDiff, centerDiff, rightDiff) * 0.5;
+      const alignPenalty = hangingIndentOk ? Math.min(leftDiff, 16) : Math.min(leftDiff, centerDiff, rightDiff);
+      const score = gapY + alignPenalty * 0.5;
       if (score < bestScore) {
         bestScore = score;
         bestGroup = g;
@@ -1036,6 +1251,7 @@ export function mergeTextLinesToParagraphBlocks(lines, pageId = 'p01') {
         lines: [ln],
         avgFs: ln.fontSize,
         align: 'left',
+        hostId: ln.hostId || null,
       });
     }
   }
@@ -1056,6 +1272,7 @@ export function mergeTextLinesToParagraphBlocks(lines, pageId = 'p01') {
     }
 
     // Join wrapped lines that belong to the same continuous sentence vs explicit bullet/newline breaks
+    const hasGroupLeadColon = /^[^：:\n]{1,10}[：:]/.test(String(g.lines[0]?.plainText || '').trim());
     const paragraphs = [];
     for (let li = 0; li < g.lines.length; li++) {
       const ln = g.lines[li];
@@ -1063,7 +1280,7 @@ export function mergeTextLinesToParagraphBlocks(lines, pageId = 'p01') {
       const shouldJoinPrev = prevLn
         && !isSentenceStartBullet(ln.plainText)
         && !/[。！？!?.：:]$/.test(prevLn.plainText.trim())
-        && (prevLn.xMax - prevLn.xMin) >= (g.xMax - g.xMin) * 0.72
+        && ((prevLn.xMax - prevLn.xMin) >= (g.xMax - g.xMin) * 0.58 || hasGroupLeadColon)
         && Math.abs(ln.fontSize - prevLn.fontSize) <= 1.5;
 
       if (shouldJoinPrev && paragraphs.length > 0) {
@@ -1109,7 +1326,7 @@ export function mergeTextLinesToParagraphBlocks(lines, pageId = 'p01') {
   });
 }
 
-function buildMergedTextNodes({ htmlPage, textPage, vbW, vbH, glyphColorSamples, pageId }) {
+function buildMergedTextNodes({ htmlPage, textPage, vbW, vbH, glyphColorSamples, pageId, containerShapes = [] }) {
   // Preferred: `pdftohtml -xml` with exact fontSize, bold, italic, and inline span colors
   if (htmlPage && Array.isArray(htmlPage.spans) && htmlPage.spans.length > 0 && htmlPage.width > 0 && htmlPage.height > 0) {
     const hsx = TARGET_W / htmlPage.width;
@@ -1133,37 +1350,61 @@ function buildMergedTextNodes({ htmlPage, textPage, vbW, vbH, glyphColorSamples,
           }))
           .filter((r) => r.text.length > 0);
         if (runs.length === 0) return null;
+        const h = Math.max(6, yMax - yMin);
+        const host = findTightestHostContainer({ x: xMin, y: yMin, w: Math.max(4, xMax - xMin), h }, containerShapes);
         return {
           xMin,
           yMin,
           xMax,
           yMax,
           midY: (yMin + yMax) / 2,
-          h: Math.max(6, yMax - yMin),
+          h,
           fontSize,
           runs,
+          hostId: host?.id || null,
         };
       })
       .filter(Boolean)
-      .sort((a, b) => (Math.abs(a.midY - b.midY) < 4 ? a.xMin - b.xMin : a.midY - b.midY));
+      .sort((a, b) => {
+        if (Math.abs(a.midY - b.midY) >= 4) return a.midY - b.midY;
+        // When an interior dug-out span sits inside a wider span on the same line, process the wide outer span first
+        const aContainsB = a.xMin <= b.xMin + 2 && a.xMax >= b.xMax - 2 && (a.xMax - a.xMin) > (b.xMax - b.xMin) + 12;
+        const bContainsA = b.xMin <= a.xMin + 2 && b.xMax >= a.xMax - 2 && (b.xMax - b.xMin) > (a.xMax - a.xMin) + 12;
+        if (aContainsB) return -1;
+        if (bContainsA) return 1;
+        return a.xMin - b.xMin;
+      });
 
-    // Group horizontal spans sharing the same baseline into inline multi-run lines
+    // Group horizontal spans sharing the same baseline & same host container into inline multi-run lines
     const hLines = [];
     for (const sp of scaledSpans) {
       let bestLine = null;
       let bestGap = Infinity;
+      let isInteriorSplice = false;
+      const spLeadTxt = String(sp.runs[0]?.text || '').trim();
       for (const ln of hLines) {
-        const tolY = Math.max(ln.maxH, sp.h) * 0.48;
-        if (Math.abs(sp.midY - ln.midY) <= tolY) {
-          const gap = sp.xMin - ln.xMax;
-          const maxInlineGap = Math.max(22, Math.max(ln.fontSize, sp.fontSize) * 1.4);
-          if (gap >= -6 && gap <= maxInlineGap && gap < bestGap) {
-            bestGap = gap;
-            bestLine = ln;
-          }
+        if ((ln.hostId || null) !== (sp.hostId || null)) continue;
+        const tolY = Math.max(ln.maxH, sp.h) * 0.52;
+        if (Math.abs(sp.midY - ln.midY) > tolY) continue;
+        // ADR-077: Interior dug-out span (e.g. "9" embedded inside "引领  号电动车消费新风尚")
+        if (sp.xMin >= ln.xMin - 4 && sp.xMax <= ln.xMax + 6 && (ln.xMax - ln.xMin) > (sp.xMax - sp.xMin) + 8) {
+          bestLine = ln;
+          isInteriorSplice = true;
+          break;
+        }
+        const gap = sp.xMin - ln.xMax;
+        const hasEnumPunct = /[、，,：:+/｜|·•(（]$/.test(String(ln.plainText || '').trim()) || /^[、，,：:+/｜|·•)）]/.test(spLeadTxt);
+        const maxInlineGap = hasEnumPunct
+          ? Math.max(28, Math.max(ln.fontSize, sp.fontSize) * 2.4)
+          : Math.max(22, Math.max(ln.fontSize, sp.fontSize) * 1.45);
+        if (gap >= -8 && gap <= maxInlineGap && gap < bestGap) {
+          bestGap = gap;
+          bestLine = ln;
         }
       }
-      if (bestLine) {
+      if (bestLine && isInteriorSplice) {
+        spliceInteriorRunsIntoLine(bestLine, sp);
+      } else if (bestLine) {
         const prevRun = bestLine.runs[bestLine.runs.length - 1];
         const firstNew = sp.runs[0];
         if (bestGap > 4 && prevRun && firstNew && /[A-Za-z0-9]$/.test(prevRun.text) && /^[A-Za-z0-9]/.test(firstNew.text)) {
@@ -1199,13 +1440,14 @@ function buildMergedTextNodes({ htmlPage, textPage, vbW, vbH, glyphColorSamples,
           midY: sp.midY,
           maxH: sp.h,
           fontSize: sp.fontSize,
+          hostId: sp.hostId || null,
           runs: sp.runs.map((r) => ({ ...r })),
           plainText: sp.runs.map((r) => r.text).join(''),
         });
       }
     }
 
-    return mergeTextLinesToParagraphBlocks(hLines, pageId);
+    return mergeTextLinesToParagraphBlocks(hLines, pageId, containerShapes);
   }
 
   // Fallback: `pdftotext -bbox-layout` + Cairo glyph colors + cross-line paragraph merging
@@ -1246,7 +1488,7 @@ function buildMergedTextNodes({ htmlPage, textPage, vbW, vbH, glyphColorSamples,
       });
     }
   }
-  return mergeTextLinesToParagraphBlocks(flatLines, pageId);
+  return mergeTextLinesToParagraphBlocks(flatLines, pageId, containerShapes);
 }
 
 /**
@@ -1341,26 +1583,29 @@ export function buildMultiHueRecolorMapper(targetPalette, sourceHexSamples = [])
   }
   if (targetHues.length === 0) targetHues.push(baseHsl);
 
-  // Cluster source chromatic colors into hue buckets (±25°) sorted by frequency
+  // Cluster source chromatic colors into hue buckets (±25°) sorted by frequency (strictly excluding neutral B/W/Gray)
   const clusters = [];
   for (const hex of sourceHexSamples || []) {
     if (typeof hex !== 'string' || !/^#[0-9a-fA-F]{6}$/.test(hex)) continue;
-    if (computeRgbChroma(hex) < 0.16) continue;
+    if (computeRgbChroma(hex) < 0.20) continue;
     const rgb = parseHexColor(hex);
     if (!rgb) continue;
-    const h = rgbToHsl(rgb.r, rgb.g, rgb.b).h;
-    const match = clusters.find((c) => circularHueDist(c.centerH, h) <= 25);
+    const hsl = rgbToHsl(rgb.r, rgb.g, rgb.b);
+    if (hsl.l <= 0.10 || hsl.l >= 0.93 || hsl.s < 0.20) continue;
+    const match = clusters.find((c) => circularHueDist(c.centerH, hsl.h) <= 25);
     if (match) match.count++;
-    else clusters.push({ centerH: h, count: 1 });
+    else clusters.push({ centerH: hsl.h, count: 1 });
   }
   clusters.sort((a, b) => b.count - a.count);
 
   return (hex) => {
     if (typeof hex !== 'string' || !/^#[0-9a-fA-F]{6}$/.test(hex)) return hex;
-    if (computeRgbChroma(hex) < 0.16) return hex;
+    if (computeRgbChroma(hex) < 0.20) return hex;
     const srcRgb = parseHexColor(hex);
     if (!srcRgb) return hex;
     const sHsl = rgbToHsl(srcRgb.r, srcRgb.g, srcRgb.b);
+    // ADR-082: Preserve neutral dark charcoal, light gray surfaces, and cool slate grays untouched
+    if (sHsl.l <= 0.10 || sHsl.l >= 0.93 || sHsl.s < 0.20) return hex;
     let clusterIdx = clusters.findIndex((c) => circularHueDist(c.centerH, sHsl.h) <= 25);
     if (clusterIdx < 0) clusterIdx = 0;
     const dstHsl = targetHues[clusterIdx % targetHues.length];
@@ -1602,7 +1847,27 @@ function remapHexToTargetAccent(hex, targetAccentHex) {
   return rgbToHex6(remapped.r, remapped.g, remapped.b);
 }
 
-function remapFillSpecWithMapper(fill, mapHex) {
+function remapHexKeepLightnessLowChroma(hex, targetAccentHex, minChroma = 0.04) {
+  if (typeof hex !== 'string' || !/^#[0-9a-fA-F]{6}$/.test(hex)) return hex;
+  if (!targetAccentHex || typeof targetAccentHex !== 'string') return hex;
+  const c = computeRgbChroma(hex);
+  if (c < minChroma) return hex;
+  const srcRgb = parseHexColor(hex);
+  const dstRgb = parseHexColor(targetAccentHex);
+  if (!srcRgb || !dstRgb) return hex;
+  const sHsl = rgbToHsl(srcRgb.r, srcRgb.g, srcRgb.b);
+  const dHsl = rgbToHsl(dstRgb.r, dstRgb.g, dstRgb.b);
+  const newS = clamp(sHsl.s * 0.7 + dHsl.s * 0.3, 0.06, 0.90);
+  const remapped = hslToRgb(dHsl.h, newS, clamp(sHsl.l, 0.14, 0.96));
+  return rgbToHex6(remapped.r, remapped.g, remapped.b);
+}
+
+/**
+ * ADR-070: Coherent fill recoloring — for linear/radial gradients, if any stop changes hue,
+ * propagate that target hue to all remaining non-neutral stops (chroma >= 0.04) while preserving
+ * each stop's lightness so banners never render half-yellow / half-blue.
+ */
+export function remapFillSpecWithMapper(fill, mapHex, fallbackTargetHex = null) {
   if (!fill || typeof mapHex !== 'function') return fill;
   if (typeof fill === 'string') return mapHex(fill);
   if (typeof fill === 'object') {
@@ -1610,9 +1875,23 @@ function remapFillSpecWithMapper(fill, mapHex) {
       return { ...fill, color: mapHex(fill.color) };
     }
     if ((fill.type === 'linear' || fill.type === 'radial') && Array.isArray(fill.stops)) {
+      const mappedStops = fill.stops.map((st) => {
+        if (!st?.color) return st;
+        const nextColor = mapHex(st.color);
+        return { st, nextColor, changed: nextColor.toUpperCase() !== String(st.color).toUpperCase() };
+      });
+      const firstChanged = mappedStops.find((x) => x?.changed);
+      const anyChanged = Boolean(firstChanged);
+      const coherentTarget = firstChanged?.nextColor || fallbackTargetHex;
       return {
         ...fill,
-        stops: fill.stops.map((st) => (st?.color ? { ...st, color: mapHex(st.color) } : st)),
+        stops: mappedStops.map((entry) => {
+          if (!entry?.st?.color) return entry?.st || entry;
+          if (!entry.changed && anyChanged && coherentTarget && computeRgbChroma(entry.st.color) >= 0.04) {
+            return { ...entry.st, color: remapHexKeepLightnessLowChroma(entry.st.color, coherentTarget, 0.04) };
+          }
+          return { ...entry.st, color: entry.nextColor };
+        }),
       };
     }
   }
@@ -1642,10 +1921,74 @@ function collectChromaticHexSamples(vectorNodes, textItems, bg) {
   return samples;
 }
 
-function isTrivialPageNumberOrMark(text) {
+export function detectOutlinedGlyphClusterIds(nodes) {
+  const candidates = (nodes || []).filter((n) => {
+    if (!n || !n.id || !n.rect || !(n.svgPath || n.type === 'svgPath' || n._isClippedGlyph === true)) return false;
+    const { w, h } = n.rect;
+    const maxDim = n._isClippedGlyph === true ? 120 : 72;
+    if (h < 6 || h > maxDim || w < 3 || w > maxDim) return false;
+    const aspect = w / Math.max(1, h);
+    return aspect >= 0.15 && aspect <= 3.5;
+  });
+  const fillKey = (n) => {
+    if (typeof n.fill === 'string') return n.fill.toLowerCase();
+    if (n.fill && typeof n.fill.color === 'string') return n.fill.color.toLowerCase();
+    if (n.fill && Array.isArray(n.fill.stops) && n.fill.stops.length > 0) return 'grad';
+    return '';
+  };
+  const visited = new Uint8Array(candidates.length);
+  const clustered = new Set();
+  for (let i = 0; i < candidates.length; i++) {
+    if (visited[i]) continue;
+    const stack = [i];
+    visited[i] = 1;
+    const group = [];
+    while (stack.length > 0) {
+      const ci = stack.pop();
+      const a = candidates[ci];
+      group.push(a);
+      const amid = a.rect.y + a.rect.h / 2;
+      const af = fillKey(a);
+      for (let j = 0; j < candidates.length; j++) {
+        if (visited[j]) continue;
+        const b = candidates[j];
+        if (fillKey(b) !== af) continue;
+        const maxH = Math.max(a.rect.h, b.rect.h);
+        const bmid = b.rect.y + b.rect.h / 2;
+        if (Math.abs(amid - bmid) > maxH * 0.45) continue;
+        const hGap = Math.max(b.rect.x - (a.rect.x + a.rect.w), a.rect.x - (b.rect.x + b.rect.w));
+        if (hGap <= maxH * 0.9) {
+          visited[j] = 1;
+          stack.push(j);
+        }
+      }
+    }
+    const allClippedGlyphs = group.length >= 2 && group.every((n) => n._isClippedGlyph === true);
+    if (group.length >= 4 || allClippedGlyphs) {
+      for (const n of group) clustered.add(n.id);
+    }
+  }
+  return clustered;
+}
+
+export function isTrivialPageNumberOrMark(text, rect = null, wPx = TARGET_W, hPx = TARGET_H) {
   const s = String(text || '').trim();
   if (!s) return true;
-  if (/^(?:p\.?\s*)?\d{1,3}(?:\s*\/\s*\d{1,3})?$/i.test(s)) return true;
+  // ADR-073 + ADR-077: Strip third-party document-aggregator & WeChat/Planet promo watermarks during 3A skeleton extraction
+  if (/(?:userid\s*[:：]\s*\d+|docid\s*[:：]\s*\d+|sgpjbg\.com|fxbaogao\.com|wk\.baidu\.com|doc88\.com|book118\.com|更多(?:方案|干货|报告|资料)[^。\n]{0,18}(?:关注|微信|公众号|星球)|关注(?:微信)?公众号\s*[:：]\s*\S+|微信公众号\s*[:：]\s*\S+|知识星球\s*[:：]\s*\S+)/i.test(s)) {
+    return true;
+  }
+  if (/^(?:p\.?\s*)?\d{1,3}(?:\s*\/\s*\d{1,3})?$/i.test(s)) {
+    // ADR-071 (B2): Only drop standalone 1-3 digit numbers when positioned in margin/corner chrome.
+    // Preserves mid-canvas section/step badges like "01" / "02"!
+    if (!rect) return true;
+    const inCornerOrMargin =
+      rect.y > hPx * 0.86
+      || rect.y < hPx * 0.06
+      || rect.x > wPx - 110
+      || rect.x < 70;
+    return inCornerOrMargin;
+  }
   // Ignore pure punctuation/symbols/digits without semantic words
   const meaningful = s.replace(/[\s\d\p{P}\p{S}]+/gu, '');
   return meaningful.length === 0;
@@ -1714,11 +2057,34 @@ export function normalizePdfSlideIrToSkeleton(converted, {
       .flatMap((p) => (p.runs || []).map((r) => String(r.text || '')))
       .join(' ')
       .trim();
-    if (isTrivialPageNumberOrMark(joined)) continue;
+    if (isTrivialPageNumberOrMark(joined, tn.rect, targetWidthPx, targetHeightPx)) continue;
     const nonWsLen = joined.replace(/\s+/g, '').length;
     totalNonWsChars += nonWsLen;
     validTextItems.push({ node: tn, joined, nonWsLen });
   }
+
+  // ADR-075 / ADR-076: Drop glyph-sized svgPaths & clipped gradient glyph boxes heavily overlapping live textboxes
+  let droppedOverlappingGlyphPaths = 0;
+  const filteredVectorNodes = rawVectorNodes.filter((vn) => {
+    if ((vn.type !== 'svgPath' && vn._isClippedGlyph !== true) || !vn.rect) return true;
+    const vr = vn.rect;
+    if (vr.w > 64 || vr.h > 64) return true;
+    const vArea = Math.max(1, vr.w * vr.h);
+    const overlapsLiveText = validTextItems.some((ti) => {
+      const tr = ti.node?.rect;
+      if (!tr || vr.h > tr.h * 1.25) return false;
+      const ix = Math.max(0, Math.min(vr.x + vr.w, tr.x + tr.w) - Math.max(vr.x, tr.x));
+      const iy = Math.max(0, Math.min(vr.y + vr.h, tr.y + tr.h) - Math.max(vr.y, tr.y));
+      return (ix * iy) / vArea >= 0.75;
+    });
+    if (overlapsLiveText) {
+      droppedOverlappingGlyphPaths++;
+      return false;
+    }
+    return true;
+  });
+  rawVectorNodes.length = 0;
+  rawVectorNodes.push(...filteredVectorNodes);
 
   const bigSvgPaths = rawVectorNodes.filter((n) => n.type === 'svgPath' && Math.max(n.rect.w, n.rect.h) >= 16).length;
   const shapesAndBigPaths = rawVectorNodes.filter(
@@ -1735,6 +2101,7 @@ export function normalizePdfSlideIrToSkeleton(converted, {
     return {
       ok: false,
       reason: 'PDF_RASTER_OR_OUTLINED',
+      subReason: bigSvgPaths > 400 ? 'OVERFRAGMENTED_VECTOR' : 'SCANNED_RASTER',
       stats: {
         validTextboxes: validTextItems.length,
         totalNonWsChars,
@@ -1780,31 +2147,275 @@ export function normalizePdfSlideIrToSkeleton(converted, {
       ...vn,
       id: `vec_${String(nodeSeq).padStart(2, '0')}`,
       role: 'decor',
-      ...(vn.fill !== undefined ? { fill: remapFillSpecWithMapper(vn.fill, mapAccentHex) } : {}),
+      ...(vn.fill !== undefined ? { fill: remapFillSpecWithMapper(vn.fill, mapAccentHex, effectivePalette?.accent1 || null) } : {}),
       ...(vn.stroke?.color ? { stroke: { ...vn.stroke, color: mapAccentHex(vn.stroke.color) } } : {}),
     };
     orderedGraphicEntries.push({ z: rawNodeOrder.get(vn) ?? nodeSeq, node: cloned });
   }
 
-  // 4. Guardrail B: Image grading + overlapping shadow/image deduplication (ADR-062 P0-2)
+  // 4. Guardrail B: Image grading + overlapping shadow/image deduplication (ADR-062 P0-2 / ADR-076 Bug E1 & E3)
   const rawMidImages = [];
   const tinyImages = [];
-  let keptBackdropNode = null;
+  const droppedShadowRasterSlots = [];
+  const fullBleedLayers = [];
+
+  const rectIoU = (a, b) => {
+    if (!a || !b) return 0;
+    const ix = Math.max(0, Math.min(a.x + a.w, b.x + b.w) - Math.max(a.x, b.x));
+    const iy = Math.max(0, Math.min(a.y + a.h, b.y + b.h) - Math.max(a.y, b.y));
+    const inter = ix * iy;
+    if (inter <= 0) return 0;
+    const u = a.w * a.h + b.w * b.h - inter;
+    return u > 0 ? inter / u : 0;
+  };
+
+  // ADR-070 / ADR-076 (Bug E1): Pixel-verified SMask drop-shadow / glow / extreme banner filter.
+  // NEVER drop wide data line charts (aspect 4.5-6.5) or thin colored lines on crisp white chart backgrounds!
+  const isLikelyShadowOrGlowRaster = (im) => {
+    const minDim = Math.min(im.rect.w, im.rect.h);
+    const aspect = Math.max(im.rect.w / Math.max(1, im.rect.h), im.rect.h / Math.max(1, im.rect.w));
+    if (aspect > 6.5 || (aspect > 4.5 && minDim < 56)) return { drop: true, reason: `banner-aspect:${aspect.toFixed(2)}` };
+    const overlapsVector = rawVectorNodes.some(
+      (vn) => vn.type === 'shape' && vn.rect && rectIoU(im.rect, vn.rect) >= 0.45,
+    );
+    const assetMeta = rawAssetsBySrc.get(im.src);
+    if (!assetMeta?.absPath || !existsSync(assetMeta.absPath)) return { drop: false };
+    const tmpInspect = path.join(path.dirname(assetMeta.absPath), `_shadow_chk_${process.pid}_${Math.random().toString(36).slice(2, 6)}`);
+    try {
+      const { img } = loadImageForInspect(assetMeta.absPath, tmpInspect);
+      const { width, height, rgba } = img;
+      const step = Math.max(1, Math.floor(Math.sqrt((width * height) / 1600)));
+      let sumL = 0, sumL2 = 0, sumChroma = 0, count = 0;
+      let transparentCount = 0;
+      let sharpEdgeCount = 0;
+      let colorfulCount = 0;
+      for (let y = 0; y < height; y += step) {
+        for (let x = 0; x < width; x += step) {
+          const i = (y * width + x) * 4;
+          const r = rgba[i], g = rgba[i + 1], b = rgba[i + 2], a = rgba[i + 3];
+          count++;
+          if (a < 230) transparentCount++;
+          const lum = (0.299 * r + 0.587 * g + 0.114 * b) / 255;
+          const ch = (Math.max(r, g, b) - Math.min(r, g, b)) / 255;
+          sumL += lum;
+          sumL2 += lum * lum;
+          sumChroma += ch;
+          if (ch > 0.15) colorfulCount++;
+          if (x + step < width) {
+            const j = (y * width + (x + step)) * 4;
+            const lumR = (0.299 * rgba[j] + 0.587 * rgba[j + 1] + 0.114 * rgba[j + 2]) / 255;
+            if (Math.abs(lum - lumR) > 0.12) sharpEdgeCount++;
+          }
+          if (y + step < height) {
+            const k = ((y + step) * width + x) * 4;
+            const lumD = (0.299 * rgba[k] + 0.587 * rgba[k + 1] + 0.114 * rgba[k + 2]) / 255;
+            if (Math.abs(lum - lumD) > 0.12) sharpEdgeCount++;
+          }
+        }
+      }
+      if (count === 0) return { drop: false };
+      const meanL = sumL / count;
+      const variance = Math.max(0, sumL2 / count - meanL * meanL);
+      const stdL = Math.sqrt(variance);
+      const meanChroma = sumChroma / count;
+      const transparentRatio = transparentCount / count;
+      const sharpEdgeRatio = sharpEdgeCount / Math.max(1, count * 2);
+      const colorfulRatio = colorfulCount / count;
+      // Low-variance monochrome or soft-alpha glow/shadow raster ONLY
+      if (im.hasSoftMask && meanChroma < 0.08 && stdL < 0.16 && (overlapsVector || transparentRatio > 0.15)) {
+        return { drop: true, reason: `smask-monochrome-shadow(std=${stdL.toFixed(2)},c=${meanChroma.toFixed(2)})` };
+      }
+      if (overlapsVector && meanChroma < 0.06 && stdL < 0.12 && (im.hasSoftMask || (stdL < 0.045 && sharpEdgeRatio < 0.008 && colorfulRatio < 0.005))) {
+        return { drop: true, reason: `low-var-mono-overlap(std=${stdL.toFixed(2)},c=${meanChroma.toFixed(2)})` };
+      }
+    } catch {
+      return { drop: false };
+    } finally {
+      if (existsSync(tmpInspect)) {
+        try { rmSync(tmpInspect, { recursive: true, force: true }); } catch { /* ignore */ }
+      }
+    }
+    return { drop: false };
+  };
 
   for (const im of rawImageNodes) {
     const areaRatio = (im.rect.w * im.rect.h) / canvasArea;
     const minDim = Math.min(im.rect.w, im.rect.h);
+    const maxDim = Math.max(im.rect.w, im.rect.h);
     const aspect = Math.max(im.rect.w / Math.max(1, im.rect.h), im.rect.h / Math.max(1, im.rect.w));
     if (areaRatio >= 0.75) {
-      // Keep at most 1 full-bleed backdrop (largest area wins)
-      if (!keptBackdropNode || (im.rect.w * im.rect.h) > (keptBackdropNode.rect.w * keptBackdropNode.rect.h)) {
-        keptBackdropNode = im;
+      fullBleedLayers.push(im);
+    } else if (
+      (areaRatio >= 0.04 && minDim >= 48 && aspect <= 6.5)
+      || (areaRatio >= 0.015 && minDim >= 48 && maxDim >= 120 && aspect <= 6.5)
+    ) {
+      const shadowCheck = isLikelyShadowOrGlowRaster(im);
+      if (shadowCheck.drop) {
+        droppedShadowRasterSlots.push({ rect: im.rect, reason: shadowCheck.reason });
+      } else {
+        rawMidImages.push(im);
       }
-    } else if (areaRatio >= 0.04 && minDim >= 48 && aspect <= 5) {
-      rawMidImages.push(im);
     } else if (minDim >= 16 && im.rect.w >= 16 && im.rect.h >= 16) {
       tinyImages.push(im);
     }
+  }
+
+  // ADR-077: Detect real photographic raster images (products, people, scenery) vs flat/gradient graphics.
+  // Real photos must NEVER be purple/blue hue-shifted, and when paired with a translucent overlay layer above them,
+  // are split into replaceable `slot: "bg_img"` (bottom photo) + locked translucent overlay (`decor`) on top!
+  const isPhotographicRgba = (img) => {
+    if (!img?.rgba || img.width < 160 || img.height < 120) return false;
+    const { width, height, rgba } = img;
+    const cols = 18;
+    const rows = 12;
+    const buckets = new Set();
+    let texturedCount = 0;
+    let opaqueSamples = 0;
+    for (let gy = 1; gy < rows - 1; gy++) {
+      const y = Math.min(height - 3, Math.floor((gy * height) / rows));
+      for (let gx = 1; gx < cols - 1; gx++) {
+        const x = Math.min(width - 3, Math.floor((gx * width) / cols));
+        const i = (y * width + x) * 4;
+        if (rgba[i + 3] < 200) continue;
+        opaqueSamples++;
+        const r = rgba[i], g = rgba[i + 1], b = rgba[i + 2];
+        buckets.add(((r >> 5) << 6) | ((g >> 5) << 3) | (b >> 5));
+        const iR = (y * width + (x + 2)) * 4;
+        const iD = ((y + 2) * width + x) * 4;
+        const lum = (0.299 * r + 0.587 * g + 0.114 * b) / 255;
+        const lumR = (0.299 * rgba[iR] + 0.587 * rgba[iR + 1] + 0.114 * rgba[iR + 2]) / 255;
+        const lumD = (0.299 * rgba[iD] + 0.587 * rgba[iD + 1] + 0.114 * rgba[iD + 2]) / 255;
+        if (Math.abs(lum - lumR) + Math.abs(lum - lumD) > 0.065) texturedCount++;
+      }
+    }
+    if (opaqueSamples < 40) return false;
+    return buckets.size >= 16 && (texturedCount / opaqueSamples) >= 0.16;
+  };
+
+  const compositeDecodedRgbaLayers = (decodedLayers) => {
+    let W = 0;
+    let H = 0;
+    for (const d of decodedLayers) {
+      if (d.img.width * d.img.height > W * H) {
+        W = d.img.width;
+        H = d.img.height;
+      }
+    }
+    W = Math.min(1920, Math.max(1, W));
+    H = Math.min(1080, Math.max(1, H));
+    const outRgba = new Uint8Array(W * H * 4);
+    for (let li = 0; li < decodedLayers.length; li++) {
+      const over = decodedLayers[li].img;
+      const ow = over.width, oh = over.height, oRgba = over.rgba;
+      for (let y = 0; y < H; y++) {
+        const sy = oh === H ? y : Math.min(oh - 1, Math.floor((y * oh) / H));
+        for (let x = 0; x < W; x++) {
+          const sx = ow === W ? x : Math.min(ow - 1, Math.floor((x * ow) / W));
+          const oi = (sy * ow + sx) * 4;
+          const oa = oRgba[oi + 3] / 255;
+          if (oa <= 0) continue;
+          const di = (y * W + x) * 4;
+          if (li === 0 && oa >= 0.999) {
+            outRgba[di] = oRgba[oi];
+            outRgba[di + 1] = oRgba[oi + 1];
+            outRgba[di + 2] = oRgba[oi + 2];
+            outRgba[di + 3] = oRgba[oi + 3];
+          } else if (outRgba[di + 3] === 0) {
+            outRgba[di] = oRgba[oi];
+            outRgba[di + 1] = oRgba[oi + 1];
+            outRgba[di + 2] = oRgba[oi + 2];
+            outRgba[di + 3] = Math.round(oa * 255);
+          } else if (oa >= 0.999) {
+            outRgba[di] = oRgba[oi];
+            outRgba[di + 1] = oRgba[oi + 1];
+            outRgba[di + 2] = oRgba[oi + 2];
+            outRgba[di + 3] = 255;
+          } else {
+            const dstA = outRgba[di + 3] / 255;
+            const outA = oa + dstA * (1 - oa);
+            if (outA > 0) {
+              outRgba[di] = Math.round((oRgba[oi] * oa + outRgba[di] * dstA * (1 - oa)) / outA);
+              outRgba[di + 1] = Math.round((oRgba[oi + 1] * oa + outRgba[di + 1] * dstA * (1 - oa)) / outA);
+              outRgba[di + 2] = Math.round((oRgba[oi + 2] * oa + outRgba[di + 2] * dstA * (1 - oa)) / outA);
+              outRgba[di + 3] = Math.min(255, Math.round(outA * 255));
+            }
+          }
+        }
+      }
+    }
+    return { W, H, outRgba };
+  };
+
+  // ADR-076 (Bug E3) + ADR-077: Preserve multi-layer full-bleed backdrops; split photographic base + translucent overlay!
+  fullBleedLayers.sort((a, b) => (a._drawOrder ?? 0) - (b._drawOrder ?? 0));
+  let keptBackdropNode = null;
+  let compositedBackdropAbsPath = null;
+  let splitOverlayAbsPath = null;
+  let splitOverlayRect = null;
+  let isPhotographicBackdrop = false;
+
+  if (fullBleedLayers.length === 1) {
+    keptBackdropNode = fullBleedLayers[0];
+    const singleMeta = rawAssetsBySrc.get(keptBackdropNode.src);
+    if (singleMeta?.absPath && existsSync(singleMeta.absPath)) {
+      const tmpPhotoChk = path.join(path.dirname(singleMeta.absPath), `_ph_chk_${process.pid}_${Math.random().toString(36).slice(2, 6)}`);
+      try {
+        const loaded = loadImageForInspect(singleMeta.absPath, tmpPhotoChk);
+        if (loaded?.img && isPhotographicRgba(loaded.img)) isPhotographicBackdrop = true;
+      } catch { /* ignore */ } finally {
+        if (existsSync(tmpPhotoChk)) {
+          try { rmSync(tmpPhotoChk, { recursive: true, force: true }); } catch { /* ignore */ }
+        }
+      }
+    }
+  } else if (fullBleedLayers.length >= 2) {
+    const opaqueLayers = fullBleedLayers.filter((im) => !im.hasSoftMask);
+    const baseLayer = opaqueLayers.length > 0
+      ? opaqueLayers.reduce((best, cur) => ((cur.rect.w * cur.rect.h) > (best.rect.w * best.rect.h) ? cur : best))
+      : fullBleedLayers[0];
+    keptBackdropNode = baseLayer;
+    const baseMeta = rawAssetsBySrc.get(baseLayer.src);
+    if (baseMeta?.absPath && existsSync(baseMeta.absPath)) {
+      const tmpCompDir = path.join(path.dirname(baseMeta.absPath), `_comp_bg_${process.pid}_${Math.random().toString(36).slice(2, 6)}`);
+      try {
+        const decodedLayers = [];
+        for (const layer of fullBleedLayers) {
+          const meta = rawAssetsBySrc.get(layer.src);
+          if (!meta?.absPath || !existsSync(meta.absPath)) continue;
+          const loaded = loadImageForInspect(meta.absPath, tmpCompDir);
+          if (loaded?.img?.rgba && loaded.img.width > 0 && loaded.img.height > 0) {
+            decodedLayers.push({ layer, img: loaded.img });
+          }
+        }
+        const baseDecoded = decodedLayers.find((d) => d.layer === baseLayer) || decodedLayers[0];
+        const overDecoded = decodedLayers.filter((d) => d !== baseDecoded);
+        if (baseDecoded && isPhotographicRgba(baseDecoded.img) && overDecoded.length >= 1) {
+          // ADR-077: Photographic base + translucent mask -> keep photo separate (unshifted, replaceable `bg_img`) + separate top overlay PNG!
+          isPhotographicBackdrop = true;
+          const { W, H, outRgba } = compositeDecodedRgbaLayers(overDecoded);
+          const ovPath = path.join(path.dirname(baseMeta.absPath), 'backdrop_overlay_01_raw.png');
+          writeFileSync(ovPath, encodePng(W, H, outRgba));
+          splitOverlayAbsPath = ovPath;
+          splitOverlayRect = overDecoded[overDecoded.length - 1].layer.rect || baseLayer.rect;
+        } else if (decodedLayers.length >= 2) {
+          if (baseDecoded && isPhotographicRgba(baseDecoded.img)) isPhotographicBackdrop = true;
+          const { W, H, outRgba } = compositeDecodedRgbaLayers(decodedLayers);
+          const compPath = path.join(path.dirname(baseMeta.absPath), 'backdrop_01_composited.png');
+          writeFileSync(compPath, encodePng(W, H, outRgba));
+          compositedBackdropAbsPath = compPath;
+        }
+      } catch {
+        // Fallback to opaque baseLayer automatically
+      } finally {
+        if (existsSync(tmpCompDir)) {
+          try { rmSync(tmpCompDir, { recursive: true, force: true }); } catch { /* ignore */ }
+        }
+      }
+    }
+  }
+
+  if (droppedShadowRasterSlots.length > 0) {
+    warnings.push(`DROPPED_SHADOW_RASTER_SLOTS: filtered ${droppedShadowRasterSlots.length} SMask/shadow/glow/banner raster(s) from placeholder photo slots (${droppedShadowRasterSlots.map((d) => d.reason).slice(0, 4).join(', ')})`);
   }
 
   const midImages = dedupeOverlappingImages(rawMidImages, 0.78);
@@ -1814,26 +2425,82 @@ export function normalizePdfSlideIrToSkeleton(converted, {
   }
 
   let backdropOutNode = null;
+  let splitOverlayOutNode = null;
+  let backdropHueShifted = false;
+  const hasLargeTranslucentVectorOverlay = orderedGraphicEntries.some((e) => {
+    const vn = e?.node;
+    if (!vn || vn.type !== 'shape' || !vn.rect || !vn.fill || typeof vn.fill !== 'object') return false;
+    if ((vn.rect.w * vn.rect.h) / canvasArea < 0.40) return false;
+    if (typeof vn.fill.alpha === 'number' && vn.fill.alpha > 0.04 && vn.fill.alpha < 0.96) return true;
+    return Array.isArray(vn.fill.stops) && vn.fill.stops.some((st) => typeof st?.alpha === 'number' && st.alpha < 0.96);
+  });
   if (keptBackdropNode) {
     const assetMeta = rawAssetsBySrc.get(keptBackdropNode.src);
-    if (assetMeta?.absPath && existsSync(assetMeta.absPath)) {
+    const effectiveBackdropSrc = compositedBackdropAbsPath && existsSync(compositedBackdropAbsPath)
+      ? compositedBackdropAbsPath
+      : assetMeta?.absPath;
+    if (effectiveBackdropSrc && existsSync(effectiveBackdropSrc)) {
       nodeSeq++;
-      const ext = path.extname(assetMeta.fileName) || '.png';
-      const destFileName = `backdrop_01${ext}`;
+      const ext = compositedBackdropAbsPath ? '.png' : (path.extname(assetMeta.fileName) || '.png');
+      let srcAbsToPersist = effectiveBackdropSrc;
+      let destFileName = `backdrop_01${ext}`;
+      // ADR-069 + ADR-077: Hue-shift abstract/gradient backdrops toward target VI accent1,
+      // NEVER hue-shifting real photographic rasters (prevents purple/blue skin & product distortion)!
+      if (effectivePalette?.accent1 && !isPhotographicBackdrop) {
+        const shiftedPath = path.join(path.dirname(effectiveBackdropSrc), 'backdrop_01_hueshifted.png');
+        const shiftRes = hueShiftImageFilePreservingLightness(effectiveBackdropSrc, shiftedPath, effectivePalette.accent1);
+        if (shiftRes?.ok && existsSync(shiftedPath)) {
+          srcAbsToPersist = shiftedPath;
+          destFileName = 'backdrop_01.png';
+          backdropHueShifted = true;
+        }
+      }
       const relSrc = path.posix.join(relMediaPrefix, destFileName);
       const nid = `decor_bg_${String(nodeSeq).padStart(2, '0')}`;
-      mediaToPersist.push({ sourceAbsPath: assetMeta.absPath, destFileName, relSrc });
+      const isReplaceablePhotoBase = Boolean(isPhotographicBackdrop && (splitOverlayAbsPath || hasLargeTranslucentVectorOverlay));
+      mediaToPersist.push({ sourceAbsPath: srcAbsToPersist, destFileName, relSrc });
       backdropOutNode = {
         id: nid,
         type: 'image',
         role: 'decor',
         isBackdrop: true,
         allowFullBleed: true,
+        ...(isReplaceablePhotoBase ? { slot: 'bg_img', optional: true, replaceableBackdrop: true } : {}),
         fit: 'cover',
         src: relSrc,
         rect: keptBackdropNode.rect,
       };
-      extractedBackdrops.push({ nodeId: nid, src: relSrc, source: 'pdf:fullBleed', rect: keptBackdropNode.rect });
+      extractedBackdrops.push({
+        nodeId: nid,
+        src: relSrc,
+        source: 'pdf:fullBleed',
+        hueShifted: backdropHueShifted,
+        isPhotographic: isPhotographicBackdrop,
+        ...(isReplaceablePhotoBase ? { replaceableSlot: 'bg_img' } : {}),
+        rect: keptBackdropNode.rect,
+      });
+
+      if (splitOverlayAbsPath && existsSync(splitOverlayAbsPath)) {
+        nodeSeq++;
+        let ovSrcToPersist = splitOverlayAbsPath;
+        if (effectivePalette?.accent1) {
+          const shiftedOv = path.join(path.dirname(splitOverlayAbsPath), 'backdrop_overlay_01_shifted.png');
+          const ovShiftRes = hueShiftImageFilePreservingLightness(splitOverlayAbsPath, shiftedOv, effectivePalette.accent1);
+          if (ovShiftRes?.ok && existsSync(shiftedOv)) ovSrcToPersist = shiftedOv;
+        }
+        const ovDestFile = 'backdrop_overlay_01.png';
+        const ovRelSrc = path.posix.join(relMediaPrefix, ovDestFile);
+        mediaToPersist.push({ sourceAbsPath: ovSrcToPersist, destFileName: ovDestFile, relSrc: ovRelSrc });
+        splitOverlayOutNode = {
+          id: `decor_overlay_${String(nodeSeq).padStart(2, '0')}`,
+          type: 'image',
+          role: 'decor',
+          allowFullBleed: true,
+          fit: 'cover',
+          src: ovRelSrc,
+          rect: splitOverlayRect || keptBackdropNode.rect,
+        };
+      }
     }
   }
 
@@ -1871,23 +2538,28 @@ export function normalizePdfSlideIrToSkeleton(converted, {
   }
 
   let droppedLegacyDecorCount = 0;
-  if (tinyImages.length > 12) {
+  if (tinyImages.length > 28) {
     warnings.push(`SKIPPED_EXCESS_TINY_RASTERS: dropped ${tinyImages.length} tiny PDF raster fragments (<4% canvas area)`);
     droppedLegacyDecorCount = tinyImages.length;
-  } else if (effectivePalette && tinyImages.length > 0) {
-    // ADR-062 (P0-2): In Mode 2 re-skinning (`--recolor-accent`), drop tiny source-brand raster ornaments
-    // (<4% canvas area, e.g., legacy green leaves/ribbons) instead of leaking off-brand decorations into extracted_media.
-    droppedLegacyDecorCount = tinyImages.length;
-    warnings.push(`STRIPPED_LEGACY_BRAND_DECOR: dropped ${tinyImages.length} tiny source-brand raster ornament(s) during --recolor-accent re-skinning`);
   } else {
-    let tinySeq = 0;
+    // ADR-071 (B5): During --recolor-accent, keep crisp small UI icons (16-96px, capped at 12)
+    // instead of wiping out pill icons & trend markers wholesale.
+    let keptIconSeq = 0;
+    let skippedLegacy = 0;
     for (const im of tinyImages) {
       const assetMeta = rawAssetsBySrc.get(im.src);
       if (!assetMeta?.absPath || !existsSync(assetMeta.absPath)) continue;
+      const maxDim = Math.max(im.rect.w, im.rect.h);
+      const minDim = Math.min(im.rect.w, im.rect.h);
+      const keepDuringRecolor = !effectivePalette || (minDim >= 16 && maxDim <= 96 && keptIconSeq < 12);
+      if (!keepDuringRecolor) {
+        skippedLegacy++;
+        continue;
+      }
       nodeSeq++;
-      tinySeq++;
+      keptIconSeq++;
       const ext = path.extname(assetMeta.fileName) || '.png';
-      const destFileName = `decor_${String(tinySeq).padStart(2, '0')}${ext}`;
+      const destFileName = `decor_${String(keptIconSeq).padStart(2, '0')}${ext}`;
       const relSrc = path.posix.join(relMediaPrefix, destFileName);
       mediaToPersist.push({ sourceAbsPath: assetMeta.absPath, destFileName, relSrc });
       orderedGraphicEntries.push({
@@ -1902,9 +2574,14 @@ export function normalizePdfSlideIrToSkeleton(converted, {
         },
       });
     }
+    if (skippedLegacy > 0) {
+      droppedLegacyDecorCount = skippedLegacy;
+      warnings.push(`STRIPPED_LEGACY_BRAND_DECOR: dropped ${skippedLegacy} tiny source-brand raster ornament(s) during --recolor-accent re-skinning`);
+    }
   }
 
   if (backdropOutNode) outNodes.push(backdropOutNode);
+  if (splitOverlayOutNode) outNodes.push(splitOverlayOutNode);
   orderedGraphicEntries.sort((a, b) => a.z - b.z);
   for (const entry of orderedGraphicEntries) outNodes.push(entry.node);
 
@@ -1940,9 +2617,23 @@ export function normalizePdfSlideIrToSkeleton(converted, {
 
     nodeSeq++;
     const nid = `txt_${String(nodeSeq).padStart(2, '0')}`;
+    const allRuns = (tn.paragraphs || []).flatMap((p) => p.runs || []);
     const firstPara = tn.paragraphs?.[0] || { align: 'left', runs: [{ fontSize: maxFontPt, color: '#0F172A' }] };
-    const firstRun = firstPara.runs?.[0] || { fontSize: maxFontPt, color: '#0F172A' };
-    const runColor = mapAccentHex(firstRun.color || '#0F172A');
+    // Pick dominant text color by character count; expose distinct inline highlight color as `inlineStyles.hl`!
+    const colorWeights = new Map();
+    for (const r of allRuns) {
+      const c = String(r.color || '#0F172A').toUpperCase();
+      colorWeights.set(c, (colorWeights.get(c) || 0) + Math.max(1, String(r.text || '').length));
+    }
+    const sortedColors = [...colorWeights.entries()].sort((a, b) => b[1] - a[1]);
+    const domOrigColor = sortedColors[0]?.[0] || firstPara.runs?.[0]?.color || '#0F172A';
+    const secOrigColor = sortedColors.find(([c]) => c !== domOrigColor && computeRgbChroma(c) >= 0.16)?.[0] || null;
+    const firstRun = firstPara.runs?.[0] || { fontSize: maxFontPt, color: domOrigColor };
+    const runColor = mapAccentHex(domOrigColor);
+    const hlColor = secOrigColor ? mapAccentHex(secOrigColor) : null;
+    const hasLeadColon = allRuns.length >= 2 && /^[^：:\n]{1,12}[：:]/.test(
+      (tn.paragraphs?.[0]?.runs || []).map((r) => String(r.text || '')).join('').trim(),
+    ) && String(tn.paragraphs?.[0]?.runs?.[0]?.color || '').toUpperCase() !== domOrigColor;
     const isBold = Boolean(firstRun.bold || firstRun.fontWeight >= 600 || slotName === 'title' || maxFontPt >= 20);
     const zone = computeSpatialZone(tn.rect, targetWidthPx, targetHeightPx);
     const fullOrigText = (tn.paragraphs || [])
@@ -1955,8 +2646,10 @@ export function normalizePdfSlideIrToSkeleton(converted, {
       id: nid,
       type: 'textbox',
       slot: slotName,
-      rect: tn.rect,
+      rect: { ...tn.rect },
       padding: tn.padding || [0, 2, 0, 2],
+      ...(hlColor && hlColor !== runColor ? { inlineStyles: { hl: { color: hlColor, bold: true } } } : {}),
+      ...(hasLeadColon ? { slotGuide: { expectsLeadColon: true } } : {}),
       slotMeta: {
         origCharCount: item.nonWsLen,
         lineCount: Math.max(1, (tn.paragraphs || []).length),
@@ -1998,9 +2691,91 @@ export function normalizePdfSlideIrToSkeleton(converted, {
     });
   }
 
+  // ADR-077: Expand ink-tight PDF textboxes into unobstructed whitespace before locking rawNodeManifest
+  expandTextboxesBreathingRoom(outNodes, {
+    canvasW: targetWidthPx,
+    canvasH: targetHeightPx,
+    referenceSlots,
+  });
+  for (const rs of reportSlots) {
+    if (rs.kind !== 'text' || !rs.nodeId) continue;
+    const hit = outNodes.find((n) => n.id === rs.nodeId);
+    if (hit?.rect) rs.rect = { ...hit.rect };
+  }
+
   let bg = converted?.slideIr?.background || '#FFFFFF';
   if (effectivePalette && typeof bg === 'string') {
     bg = mapAccentHex(bg);
+  }
+
+  // ADR-080: Auto-flip overlaid textboxes whose contrast dropped below 3.0:1 after --recolor-accent
+  if (effectivePalette) {
+    const parseHex6 = (h) => {
+      const m = String(h || '').trim().match(/^#([0-9A-Fa-f]{6})$/);
+      if (!m) return null;
+      const n = parseInt(m[1], 16);
+      return { r: (n >> 16) & 255, g: (n >> 8) & 255, b: n & 255 };
+    };
+    const srgbLin = (v) => {
+      const c = (v ?? 0) / 255;
+      return c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
+    };
+    const hexLum = (h) => {
+      const rgb = parseHex6(h);
+      if (!rgb) return null;
+      return 0.2126 * srgbLin(rgb.r) + 0.7152 * srgbLin(rgb.g) + 0.0722 * srgbLin(rgb.b);
+    };
+    const extractFillHex = (f) => {
+      if (typeof f === 'string' && /^#[0-9A-Fa-f]{6}$/.test(f)) return f;
+      if (f && typeof f === 'object') {
+        if (typeof f.alpha === 'number' && f.alpha < 0.7) return null;
+        if (typeof f.color === 'string' && /^#[0-9A-Fa-f]{6}$/.test(f.color)) return f.color;
+        if (Array.isArray(f.stops) && f.stops.length > 0 && typeof f.stops[0]?.color === 'string') return f.stops[0].color;
+      }
+      return null;
+    };
+    for (let ti = 0; ti < outNodes.length; ti++) {
+      const tn = outNodes[ti];
+      if (!tn?.rect || !Array.isArray(tn.paragraphs)) continue;
+      const cx = tn.rect.x + tn.rect.w / 2;
+      const cy = tn.rect.y + tn.rect.h / 2;
+      let underHex = extractFillHex(tn.fill);
+      let blockedByRaster = false;
+      if (!underHex) {
+        for (let si = ti - 1; si >= 0; si--) {
+          const sn = outNodes[si];
+          if (!sn?.rect) continue;
+          if (cx < sn.rect.x || cx > sn.rect.x + sn.rect.w || cy < sn.rect.y || cy > sn.rect.y + sn.rect.h) continue;
+          if (sn.type === 'image') {
+            blockedByRaster = true;
+            break;
+          }
+          const shHex = extractFillHex(sn.fill);
+          if (shHex) {
+            underHex = shHex;
+            break;
+          }
+        }
+      }
+      if (!underHex && !blockedByRaster && typeof bg === 'string' && /^#[0-9A-Fa-f]{6}$/.test(bg)) {
+        underHex = bg;
+      }
+      const bgLum = underHex ? hexLum(underHex) : null;
+      if (bgLum === null) continue;
+      const ratioWith = (fgHex) => {
+        const fl = hexLum(fgHex);
+        if (fl === null) return 21;
+        return (Math.max(bgLum, fl) + 0.05) / (Math.min(bgLum, fl) + 0.05);
+      };
+      const bestFlip = ratioWith('#FFFFFF') >= ratioWith('#0F172A') ? '#FFFFFF' : '#0F172A';
+      for (const para of tn.paragraphs) {
+        for (const run of para?.runs || []) {
+          if (run && typeof run.color === 'string' && /^#[0-9A-Fa-f]{6}$/.test(run.color)) {
+            if (ratioWith(run.color) < 3.0) run.color = bestFlip;
+          }
+        }
+      }
+    }
   }
 
   const containerDna = {
@@ -2018,6 +2793,7 @@ export function normalizePdfSlideIrToSkeleton(converted, {
     pageId,
     pageType,
     ...(selectedTemplateId ? { selectedTemplateId } : {}),
+    _provenance: 'pdf_vector',
     background: bg,
     nodes: outNodes,
   };
@@ -2040,6 +2816,8 @@ export function normalizePdfSlideIrToSkeleton(converted, {
       extractedMediaCount: mediaToPersist.length,
       softMasksComposited: converted?.stats?.softMasksComposited || 0,
       overlappingImagesMerged,
+      droppedShadowRasterSlots: droppedShadowRasterSlots.length,
+      backdropHueShifted,
       droppedLegacyDecorCount,
       containerDna,
       detectedRepeatGroups,
@@ -2147,6 +2925,7 @@ export async function extractPdfPageToSkeletonLayout({
       return {
         ok: false,
         reason: normalized.reason,
+        ...(normalized.subReason ? { subReason: normalized.subReason } : {}),
         sourceFormat: 'pdf',
         pageId: effectivePageId,
         templateId: selectedTemplateId,
@@ -2176,11 +2955,30 @@ export async function extractPdfPageToSkeletonLayout({
       }
     }
 
-    writeFileSync(absOutLayout, JSON.stringify(finalLayout, null, 2), 'utf8');
+    const glyphClusterIds = detectOutlinedGlyphClusterIds(finalLayout.nodes || []);
+    // Strip internal private markers before persisting layout.json (glyph clusters captured in rawNodeManifest.isGlyphCluster)
+    for (const n of finalLayout.nodes || []) {
+      if (n && '_isClippedGlyph' in n) delete n._isClippedGlyph;
+      if (n && '_drawOrder' in n) delete n._drawOrder;
+    }
+    const rawLayoutStr = JSON.stringify(finalLayout, null, 2);
+    writeFileSync(absOutLayout, rawLayoutStr, 'utf8');
+    const rawExtractedSha256 = sha256Hex(rawLayoutStr);
+    const rawNodeManifest = buildRawNodeManifest(finalLayout.nodes || [], { glyphClusterIds });
+    const reportWarnings = Array.isArray(normalized.report?.warnings) ? [...normalized.report.warnings] : [];
+    if (glyphClusterIds.size > 0) {
+      reportWarnings.push(`OUTLINED_GLYPH_CLUSTERS_DETECTED: ${glyphClusterIds.size} horizontal outlined-text svgPath node(s) tagged isGlyphCluster=true (may be cleaned safely without tripping EXTRACTED_SKELETON_MUTILATED).`);
+    }
     const reportPath = path.join(slideDir, 'extract_report.json');
     writeFileSync(reportPath, JSON.stringify({
+      ok: true,
+      sourceFormat: 'pdf',
       ...normalized.report,
+      warnings: reportWarnings,
+      ...(glyphClusterIds.size > 0 ? { outlinedGlyphClusterCount: glyphClusterIds.size } : {}),
       ...(liftedInfo ? { liftedRepeat: liftedInfo } : {}),
+      rawExtractedSha256,
+      rawNodeManifest,
       sourcePdfPath: absPdf,
       physicalPage: pNum,
       layoutPath: absOutLayout,

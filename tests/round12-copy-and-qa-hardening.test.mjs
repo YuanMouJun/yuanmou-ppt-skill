@@ -76,8 +76,7 @@ test('Round 12 (ADR-046): plan-copy-batches forwards briefPath + deckOutline + r
           type: 'group',
           rect: { x: 0, y: 0, w: 1180, h: 80 },
           children: [
-            { id: 'it_bg', type: 'shape', preset: 'roundRect', rect: { x: 0, y: 0, w: 1180, h: 80 }, fill: '#F8FAFC' },
-            { id: 'it_lbl', type: 'textbox', subSlot: 'label', slotMeta: { origCharCount: 28, origLineCount: 1 }, rect: { x: 16, y: 16, w: 900, h: 44 }, paragraphs: [{ runs: [{ text: '章节名称', fontSize: 18 }] }] },
+            { id: 'it_lbl', type: 'shape', preset: 'roundRect', rect: { x: 0, y: 0, w: 1180, h: 80 }, fill: '#F8FAFC', subSlot: 'label', slotMeta: { origCharCount: 28, origLineCount: 1 }, padding: { left: 16, right: 16, top: 16, bottom: 16 }, paragraphs: [{ runs: [{ text: '章节名称', fontSize: 18 }] }] },
           ],
         },
         items: [{ label: '01 序章' }],

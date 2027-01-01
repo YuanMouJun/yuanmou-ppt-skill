@@ -26,19 +26,54 @@ import { wcagContrastRatio, sampleFillAtPoint, compositeRgbaOver } from '../colo
 import { computeLibreOfficeEffectiveOverflowPx } from '../font/metrics.mjs';
 import { evaluateParallelTopology } from '../ir/validator.mjs';
 
-export const PLACEHOLDER_LEAK_RE = /\[(?:待补充|待填|待确认|TBD|TODO)[^\]]*\]|【(?:待补充|待填|待确认|TBD|TODO)[^】]*】|待补数据|待客户确认|待确认数据|待补充|\[Insert\b|Lorem ipsum|\bTODO\b|\bXXX\b| {6,}/i;
+export const PLACEHOLDER_LEAK_RE = /\[(?:待补|待补充|待填|待填入|待确认|TBD|TODO)[^\]]*\]|【(?:待补|待补充|待填|待填入|待确认|TBD|TODO)[^】]*】|待填入|待补数据|实拍待补|待客户确认|待确认数据|待补充|\[Insert\b|Lorem ipsum|\bTODO\b|\bXXX\b| {6,}/i;
+
+/**
+ * Shared single-source authorized-gap exemption matcher (ADR-063).
+ * Used identically by `pptx-core` G11 hard gate and `m4-copy` Stage 3B `validate-copy`.
+ */
+export function isAuthorizedGapText(text, authorizedGaps = [], { pageId = null, slideIndex = null, slot = null } = {}) {
+  const gapList = Array.isArray(authorizedGaps) ? authorizedGaps : [];
+  if (gapList.length === 0) return false;
+  const sText = String(text || '');
+  const slidePageId = pageId != null ? String(pageId) : null;
+  const slideIdxStr = slideIndex != null ? String(slideIndex) : null;
+  const normSlot = slot ? (String(slot).startsWith('slot:') ? String(slot) : `slot:${slot}`) : null;
+  for (const g of gapList) {
+    if (typeof g === 'string') {
+      const s = g.trim();
+      if (!s) continue;
+      if (sText.includes(s)) return true;
+      if (normSlot && (s === normSlot || `slot:${s}` === normSlot)) return true;
+    } else if (g && typeof g === 'object') {
+      const targetSlide = g.pageId ?? g.slideId;
+      if (targetSlide != null && String(targetSlide) !== slidePageId && String(targetSlide) !== slideIdxStr) {
+        continue;
+      }
+      if (g.slot && normSlot) {
+        const gs = String(g.slot).trim();
+        if (gs === normSlot || `slot:${gs}` === normSlot) return true;
+      }
+      const tok = g.token || g.marker || g.field || g.text || '';
+      if (tok && sText.includes(String(tok))) return true;
+    }
+  }
+  return false;
+}
 
 const ANTI_SLOP_PATTERNS = [
   // Chinese AI-slop clichés
   /不是[^。！？\n]{1,24}而是/,
-  /深度赋能/,
-  /生态闭环/,
+  /深度赋能|全面赋能|双向赋能/,
+  /生态闭环|闭环生态/,
   /核心抓手/,
   /打出组合拳/,
   /底层逻辑重构/,
-  /开启新篇章/,
+  /开启新篇章|重塑新格局/,
+  /——[^\n]{1,40}——/,
+  /\S+\s+•\s+\S+\s+•\s+\S+/,
   // English AI-slop clichés
-  /\bnot just\b[^.!?\n]{1,40}\bbut also\b/i,
+  /\bnot just\b[^.!?\n]{1,40}\bbut (?:also|rather)\b/i,
   /\bgame-?changer\b/i,
   /\bparadigm shift\b/i,
   /\bsynergistic ecosystem\b/i,
@@ -321,27 +356,14 @@ function resolveNodeSurfaceForGate(node, slideNodes, slideBgColor, slideBgFill =
  *   pagesPlan?: any,
  * }} input
  */
-export async function runAll11HardGates({
-  resolvedDeck,
-  pptxBytes,
-  lockedPhase1Fingerprints,
-  lockedMasterSnapshots,
-  pagesPlan,
-}) {
-  /** @type {Array<{ gate: string, status: 'pass'|'fail'|'warn', issues: string[], warnings?: string[] }>} */
-  const gates = [];
-  const pushGate = (gate, issues, warnings = []) => {
-    const status = issues.length > 0 ? 'fail' : warnings.length > 0 ? 'warn' : 'pass';
-    gates.push({ gate, status, issues, ...(warnings.length > 0 ? { warnings } : {}) });
-  };
-
-  // --- Gate 1: G01_OPC_INTEGRITY ---
-  // --- Gate 2: G02_XML_WELLFORMED ---
-  // --- Gate 3: G03_ECMA376_CHILD_ORDER ---
+/**
+ * Reusable browser-isomorphic package-level OPC + XML + ECMA-376 child-order verifier (`G01–G03`).
+ * Shared by `runAll11HardGates` and M3 `runPackCapsules`.
+ */
+export async function runOpcAndXmlIntegrityGates(pptxBytes) {
   const g01 = [];
   const g02 = [];
   const g03 = [];
-
   if (pptxBytes) {
     let files;
     try {
@@ -413,6 +435,31 @@ export async function runAll11HardGates({
       }
     }
   }
+  return {
+    ok: g01.length === 0 && g02.length === 0 && g03.length === 0,
+    g01,
+    g02,
+    g03,
+    issues: [...g01, ...g02, ...g03],
+  };
+}
+
+export async function runAll11HardGates({
+  resolvedDeck,
+  pptxBytes,
+  lockedPhase1Fingerprints,
+  lockedMasterSnapshots,
+  pagesPlan,
+}) {
+  /** @type {Array<{ gate: string, status: 'pass'|'fail'|'warn', issues: string[], warnings?: string[] }>} */
+  const gates = [];
+  const pushGate = (gate, issues, warnings = []) => {
+    const status = issues.length > 0 ? 'fail' : warnings.length > 0 ? 'warn' : 'pass';
+    gates.push({ gate, status, issues, ...(warnings.length > 0 ? { warnings } : {}) });
+  };
+
+  // --- Gate 1..3: OPC, XML well-formedness & ECMA-376 child order ---
+  const { g01, g02, g03 } = await runOpcAndXmlIntegrityGates(pptxBytes);
   pushGate('G01_OPC_INTEGRITY', g01);
   pushGate('G02_XML_WELLFORMED', g02);
   pushGate('G03_ECMA376_CHILD_ORDER', g03);
@@ -849,7 +896,7 @@ function parseNumericCellText(raw) {
  * v2.1.0 Concise 3-Check Runtime Health Engine (replaces 11 redundant post-hoc gates).
  * Only audits dirty slides (`dirtySlideIndices`) when provided.
  */
-export async function runV21HealthChecks({
+export function runV21HealthChecksSync({
   resolvedDeck,
   dirtySlideIndices = null,
   authorizedGaps = [],
@@ -870,31 +917,12 @@ export async function runV21HealthChecks({
   const H = resolvedDeck.heightPx;
   const canvasArea = W * H;
 
-  const isAuthorizedGapText = (text, slide, nodeSlot = null) => {
-    const slidePageId = slide?.pageId || slide?.id || null;
-    const slideIdxStr = slide?.slideIndex != null ? String(slide.slideIndex) : null;
-    const normSlot = nodeSlot ? (nodeSlot.startsWith('slot:') ? nodeSlot : `slot:${nodeSlot}`) : null;
-    for (const g of gapList) {
-      if (typeof g === 'string') {
-        const s = g.trim();
-        if (!s) continue;
-        if (text.includes(s)) return true;
-        if (normSlot && (s === normSlot || `slot:${s}` === normSlot)) return true;
-      } else if (g && typeof g === 'object') {
-        const targetSlide = g.pageId ?? g.slideId;
-        if (targetSlide != null && String(targetSlide) !== String(slidePageId) && String(targetSlide) !== slideIdxStr) {
-          continue;
-        }
-        if (g.slot && normSlot) {
-          const gs = String(g.slot).trim();
-          if (gs === normSlot || `slot:${gs}` === normSlot) return true;
-        }
-        const tok = g.token || g.marker || g.field || g.text || '';
-        if (tok && text.includes(String(tok))) return true;
-      }
-    }
-    return false;
-  };
+  const checkAuthorizedGapText = (text, slide, nodeSlot = null) =>
+    isAuthorizedGapText(text, gapList, {
+      pageId: slide?.pageId || slide?.id || null,
+      slideIndex: slide?.slideIndex ?? null,
+      slot: nodeSlot,
+    });
 
   for (const slide of resolvedDeck.slides || []) {
     if (dirtySet && !dirtySet.has(slide.slideIndex)) continue;
@@ -942,7 +970,9 @@ export async function runV21HealthChecks({
       const fullText = textLayout.lines.map((l) => l.runs.map((r) => r.text).join('')).join(' ');
       slideAllTextParts.push(fullText);
 
-      // ADR-039: Kinsoku-aware per-paragraph body-text 1-char CJK orphan warning (never H01 fail)
+      // ADR-039 + ADR-081: Kinsoku-aware CJK single-char orphan check:
+      //   - `>= 20pt` headlines (on non-extracted Phase-2 slides) hard-fail `H01` (`G06_HEADLINE_ORPHAN_WRAP` restored!)
+      //   - `< 20pt` body paragraphs emit `BODY_SINGLE_CHAR_ORPHAN` warning
       if (!skipMinFont && textLayout.lines.length >= 2 && textLayout.contentBoxPx?.w > 0) {
         const linesByPara = new Map();
         for (const l of textLayout.lines) {
@@ -960,13 +990,34 @@ export async function runV21HealthChecks({
           const rawLast = (lastL.runs || []).map((r) => r.text || '').join('').trim();
           const stripped = rawLast.replace(/[。，、；：！？）》】」』”’,.!?;:)\]]+$/g, '').trim();
           if (/^[\u4e00-\u9fff]$/.test(stripped)) {
-            warnings.push(`BODY_SINGLE_CHAR_ORPHAN: ${label} ends a wrapped paragraph with lone CJK char "${rawLast}"`);
+            if (pt >= 20 && slide.phase !== 'phase1' && !slide.isSourceExtracted) {
+              h01.push(`G06_HEADLINE_ORPHAN_WRAP: ${label} (${pt}pt >= 20pt headline) ends with single-char orphan line "${rawLast}"`);
+            } else {
+              warnings.push(`BODY_SINGLE_CHAR_ORPHAN: ${label} ends a wrapped paragraph with lone CJK char "${rawLast}"`);
+            }
             break;
           }
         }
       }
       if (slide.phase !== 'phase1') {
-        if (PLACEHOLDER_LEAK_RE.test(fullText) && !isAuthorizedGapText(fullText, slide, nodeSlot)) {
+        if (!slide.isSourceExtracted) {
+          // Restored `finalizer.mjs` fake typed bullet check (must use native `bullet: { kind: "char" }` hanging indent)
+          for (let li = 0; li < textLayout.lines.length; li++) {
+            const ln = textLayout.lines[li];
+            const isParaStart = li === 0 || ln.paraIndex !== textLayout.lines[li - 1]?.paraIndex;
+            if (!isParaStart || ln.bullet) continue;
+            const lnText = (ln.runs || []).map((r) => r.text || '').join('');
+            if (/^\s*[•●▪▸]\s+\S/.test(lnText)) {
+              h03.push(`FAKE_TYPED_BULLET: ${label} uses literal bullet prefix ("${lnText.trim().slice(0, 18)}") instead of native bullet: { kind: "char" } hanging indent`);
+              break;
+            }
+          }
+          // Restored `finalizer.mjs` & `pptx-compatibility.md` space-padding alignment check
+          if (/(?: {6,}|\u3000{3,})/.test(fullText)) {
+            h01.push(`SPACE_PADDING_ALIGNMENT: ${label} uses consecutive spaces for horizontal layout alignment (drifts across Office/WPS); use native align, table cells, or separate slots`);
+          }
+        }
+        if (PLACEHOLDER_LEAK_RE.test(fullText) && !/ {6,}/.test(fullText) && !checkAuthorizedGapText(fullText, slide, nodeSlot)) {
           h03.push(`${label}: unauthorized placeholder text detected`);
         }
         for (const slopRe of ANTI_SLOP_PATTERNS) {
@@ -1004,7 +1055,9 @@ export async function runV21HealthChecks({
         h01.push(`${sTag} node "${node.id}": AABB exceeds canvas ${W}x${H}`);
       }
 
-      // R2 (ADR-018): Enforce bottom safe-area & footer clearance on content slides
+      // R2 (ADR-018 / ADR-070): Enforce bottom safe-area & footer clearance on content slides.
+      // Source-extracted 1:1 slides keep real canvas-bounds & visible-footer overlap checks,
+      // but are exempt from artificial safeArea.bottom (40px) invasion so native 1:1 layouts aren't warped.
       if (!isExemptChrome && isContentSlide) {
         const isForegroundContent =
           node.kind === 'textbox' ||
@@ -1012,7 +1065,11 @@ export async function runV21HealthChecks({
           node.kind === 'chart' ||
           (node.kind === 'shape' && (Boolean(node.text) || hasVisibleFillForGate(node) || Boolean(node.stroke)));
         if (isForegroundContent) {
-          if (footerTopY !== null && aabb.maxY > footerTopY - 4) {
+          if (slide.isSourceExtracted) {
+            if (footerTopY !== null && aabb.maxY > footerTopY + 2) {
+              h01.push(`${sTag} node "${node.id}": bottom edge y=${Math.round(aabb.maxY)}px overlaps visible footer (footerTopY=${Math.round(footerTopY)}px)`);
+            }
+          } else if (footerTopY !== null && aabb.maxY > footerTopY - 4) {
             h01.push(`${sTag} node "${node.id}": bottom edge y=${Math.round(aabb.maxY)}px crowds/collides footer zone (footerTopY=${Math.round(footerTopY)}px, min 4px gap required)`);
           } else if (safeBottom >= 20 && aabb.maxY > H - safeBottom + 4) {
             h01.push(`${sTag} node "${node.id}": bottom edge y=${Math.round(aabb.maxY)}px invades bottom safeArea (limit y<=${Math.round(H - safeBottom)}px)`);
@@ -1150,6 +1207,47 @@ export async function runV21HealthChecks({
 
     checkContentNodeCollisions(contentNodes, sTag, slideBgColor, h01);
 
+    // ADR-081: Reconnect `G09_CAPSULE_SINGLE_SP` ("单图形承载底色与富文本") in `runV21HealthChecksSync`!
+    // On non-extracted slides, block floating a single `textbox` over a filled non-text badge/circle/pill/card `shape`
+    // (exempting multi-element container panels that enclose >=2 distinct foreground nodes).
+    if (!slide.isSourceExtracted) {
+      const nonTextFilledShapes = (slide.nodes || []).filter((n) => (
+        n.kind === 'shape'
+        && !n.text?.lines?.length
+        && hasVisibleFillForGate(n)
+        && !n.isBackdrop
+        && n.role !== 'decor'
+        && n.role !== 'chrome'
+        && !String(n.id || '').endsWith('__bg')
+        && (n.box?.wPx || 0) * (n.box?.hPx || 0) > 0
+        && (n.box?.wPx || 0) * (n.box?.hPx || 0) < canvasArea * 0.35
+      ));
+      const allForeground = (slide.nodes || []).filter((n) => (
+        !n.isBackdrop
+        && !String(n.id || '').endsWith('__bg')
+        && (n.kind === 'textbox' || n.kind === 'table' || n.kind === 'chart' || n.kind === 'image' || (n.kind === 'shape' && Boolean(n.text?.lines?.length)))
+      ));
+      for (const sh of nonTextFilledShapes) {
+        const shArea = sh.box.wPx * sh.box.hPx;
+        const enclosed = allForeground.filter((fg) => {
+          if (fg === sh || (fg.zIndex ?? 0) <= (sh.zIndex ?? 0)) return false;
+          const fgArea = (fg.box?.wPx || 0) * (fg.box?.hPx || 0);
+          if (fgArea <= 0) return false;
+          return boxIntersectionArea(sh.box.aabbPx, fg.box.aabbPx) / fgArea >= 0.65;
+        });
+        if (enclosed.length === 1 && enclosed[0].kind === 'textbox') {
+          const tb = enclosed[0];
+          const tbArea = tb.box.wPx * tb.box.hPx;
+          const inter = boxIntersectionArea(sh.box.aabbPx, tb.box.aabbPx);
+          if (inter / tbArea >= 0.72 && tbArea / shArea >= 0.32) {
+            h01.push(
+              `G09_CAPSULE_SINGLE_SP: ${sTag} floating textbox "${tb.id}" overlaid on filled shape "${sh.id}" (${Math.round((inter / tbArea) * 100)}% covered) — put slot & paragraphs directly on the single <p:sp> shape`,
+            );
+          }
+        }
+      }
+    }
+
     const pageSpec = pagesPlan?.pages?.find((p) => p.slideIndex === slide.slideIndex);
     if (pageSpec && Array.isArray(pageSpec.hardEntities) && pageSpec.hardEntities.length > 0 && slide.phase !== 'phase1') {
       const joined = slideAllTextParts.join(' ');
@@ -1176,4 +1274,8 @@ export async function runV21HealthChecks({
     checks,
     warnings,
   };
+}
+
+export async function runV21HealthChecks(opts = {}) {
+  return runV21HealthChecksSync(opts);
 }

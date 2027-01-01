@@ -10,6 +10,7 @@ import { loadSystemFontRegistry } from '../font/system-fonts.mjs';
 import { resolveDeckConfigPath } from '../shared/config-loader.mjs';
 import { resolveAssetsSummaryPath } from '../shared/assets-summary.mjs';
 import { loadIrFromLocalCache } from '../shared/ir-cache.mjs';
+import { isSourceExtractedProvenance } from '../shared/governance-rules.mjs';
 import { extractLayoutSlotMetadata } from './build-and-pack.mjs';
 
 function truncateText(val, maxLen) {
@@ -67,21 +68,25 @@ export function buildSkeletonOnlyBrief({
     const { surfaceGrammar: _droppedSg, ...restSpec } = globalSpec;
     cleanGlobalSpec = restSpec;
   }
-  // ADR-062 (P1-1): Pure zero-copy structural topology hint so Stage 3A never resorts to defensive
-  // bordered shadow boxes when a raster fallback slide has no extracted vector skeleton.
-  const topo = page.topology && typeof page.topology === 'object' ? page.topology : null;
-  const rawNodes = Array.isArray(page.onSlideNodes) ? page.onSlideNodes : [];
-  const expectedGroups = Number(topo?.nodeCount) || (rawNodes.length >= 2 && rawNodes.length <= 8 ? rawNodes.length : null);
-  const hasTwoLayerNodes = rawNodes.some((x) => typeof x === 'string' && /[：:]/.test(x));
-  const structuralHint = (expectedGroups || topo?.usesTable || Number(topo?.verticalLayers || 0) >= 2)
-    ? {
-        ...(expectedGroups ? { expectedGroups } : {}),
-        ...(hasTwoLayerNodes ? { itemSubLayers: ['heading', 'body'] } : {}),
-        ...(typeof topo?.verticalLayers === 'number' && topo.verticalLayers > 0 ? { verticalLayers: topo.verticalLayers } : {}),
-        usesTable: Boolean(topo?.usesTable),
-        borderlessFirstDefault: true,
-      }
-    : { borderlessFirstDefault: true };
+  const resolvedTemplateId = bp?.selectedTemplateId ?? page.selectedTemplateId ?? null;
+  const resolvedRefPngPath = bp?.refPngPath ?? bp?.previewPath ?? page.refPngPath ?? null;
+  const hasReferenceTemplate = Boolean(resolvedTemplateId || resolvedRefPngPath);
+  // ADR-081 Source 2: NEVER leak M1's blind `expectedGroups` / `usesTable` / `borderlessFirstDefault` into Stage 3A
+  // when a real reference template (`CP_*.png`) exists! Only scratch zero-template slides receive `structuralHint`.
+  let structuralHint = null;
+  if (!hasReferenceTemplate) {
+    const topo = page.topology && typeof page.topology === 'object' ? page.topology : null;
+    const rawNodes = Array.isArray(page.onSlideNodes) ? page.onSlideNodes : [];
+    const expectedGroups = Number(topo?.nodeCount) || (rawNodes.length >= 2 && rawNodes.length <= 8 ? rawNodes.length : null);
+    const hasTwoLayerNodes = rawNodes.some((x) => typeof x === 'string' && /[：:]/.test(x));
+    structuralHint = (expectedGroups || topo?.usesTable)
+      ? {
+          ...(expectedGroups ? { expectedGroups } : {}),
+          ...(hasTwoLayerNodes ? { itemSubLayers: ['heading', 'body'] } : {}),
+          usesTable: Boolean(topo?.usesTable),
+        }
+      : null;
+  }
 
   const brief = {
     schemaVersion: '2.3',
@@ -89,16 +94,20 @@ export function buildSkeletonOnlyBrief({
     pageId: page.pageId,
     slideIndex: page.slideIndex,
     pageType: page.pageType || bp?.pageType || 'content',
-    selectedTemplateId: bp?.selectedTemplateId ?? page.selectedTemplateId ?? null,
+    selectedTemplateId: resolvedTemplateId,
     sourceFormat: bp?.sourceFormat ?? page.sourceFormat ?? null,
-    refPngPath: bp?.refPngPath ?? bp?.previewPath ?? page.refPngPath ?? null,
+    refPngPath: resolvedRefPngPath,
     raw_layout: truncateText(bp?.raw_layout ?? null, 180),
     raw_visual: truncateText(bp?.raw_visual ?? null, 140),
+    ...(bp?.local_graphics ? { local_graphics: truncateText(bp.local_graphics, 120) } : {}),
+    ...(bp?.diagram_labels ? { diagram_labels: truncateText(bp.diagram_labels, 120) } : {}),
+    ...(bp?.photoDependency ? { photoDependency: bp.photoDependency } : {}),
+    ...(bp?.sourceTitle ? { origSlideTitle: truncateText(bp.sourceTitle, 64) } : {}),
     slot_v2: bp?.slot_v2 ?? null,
-    ...(typeof bp?.imageSlots === 'number' ? { refImageSlots: bp.imageSlots } : {}),
+    ...(typeof bp?.refImageSlots === 'number' ? { refImageSlots: bp.refImageSlots } : (typeof bp?.imageSlots === 'number' ? { refImageSlots: bp.imageSlots } : {})),
     tone_chrome: bp?.tone_chrome ?? null,
-    structuralHint,
-    templateFidelityNote: 'refPngPath is a visual layout blueprint ONLY — first run `extract-pptx-layout --from-worker-plan` (auto-fetches .pptx and vector .pdf sources by selectedTemplateId even when no local .pptx exists), preserve extracted borderless/frameless geometry (NEVER discard extracted skeletons to hand-draw bordered shadow cards; use --lift-repeats for ±1-2 parallel scaling), NEVER embed refs/*.png as slide images or baked backgrounds.',
+    ...(structuralHint ? { structuralHint } : {}),
+    templateFidelityNote: 'refs/<pageId>.png (CP_*.png) is the SINGLE 1:1 visual truth: (1) Single-shape rich-text ownership — colored/bordered cards, spheres, and pills MUST carry their own slot + slotMeta.origText + paragraphs on the SAME `shape` node (NEVER float a separate transparent `textbox` over a background shape!); (2) Neutral Black/White/Gray Preservation — NEVER dye neutral black/charcoal text, gray spheres/pyramids/tables/dividers, or white/light-gray cards into saturated theme colors (`NEUTRAL_GRAY_DYED_TO_THEME` hard gate); ONLY recolor chromatic (non-B/W/Gray) accent elements to the brand theme! (3) 1:1 Foreground Image-Slot & Vector Micro-Craft Conservation — preserve every foreground screenshot/note-card/product `image` slot 1:1 (`placeholder: true` + `slotMeta.mediaHint`, NEVER strip photo slots or hide 1 optional decoy) and draw header badges (`↗`), dotted arcs, Bezier connectors, and funnel arrows via native `svgPath`/`connector` (NEVER Unicode `◀ ▶` glyphs); (4) L2 standard pages verify `compare_skeleton_<pageId>.png` in 1 pass; use `inspect-ref --crops` + `lock-layout --xray` ONLY on L3 complex shapes or rework.',
     sharedLayoutGroup: page.sharedLayoutGroup || null,
     isSharedLayoutOwner: leadId === page.pageId,
     layoutPath,
@@ -155,6 +164,7 @@ export function buildContentOnlyBrief({
   lockPath,
   dataPath,
   metricsLedger = null,
+  creativeGuardrails = [],
   planAuthorizedGaps = [],
   deckAuthorizedGaps = [],
   assetsSummaryPath = null,
@@ -190,10 +200,13 @@ export function buildContentOnlyBrief({
     hardEntities: Array.isArray(page.hardEntities) ? page.hardEntities.slice(0, 14) : [],
     bulletPoints: Array.isArray(page.bulletPoints) ? page.bulletPoints.slice(0, 10) : [],
     onSlideNodes: Array.isArray(page.onSlideNodes) ? page.onSlideNodes.slice(0, 14) : (page.onSlideNodes ?? null),
+    briefFactsNote: 'onSlideNodes & hardEntities are Brief factual ammunition ONLY — adapt each textbox 1-to-1 strictly following referenceSlots[slot].origText and refs/<pageId>.png so every box keeps its original content role!',
+    ...(Array.isArray(creativeGuardrails) && creativeGuardrails.length > 0 ? { creativeGuardrails: creativeGuardrails.slice(0, 12) } : {}),
     narrativeScript: truncateText(page.narrativeScript ?? page.speakerNotes ?? null, 360),
     missingData: Array.isArray(page.missingData) ? page.missingData.slice(0, 8) : [],
     authorizedGaps: effectiveAuthorizedGaps,
     ...(metricsLedger && Object.keys(metricsLedger).length > 0 ? { metricsLedger } : {}),
+    ...(page.borrowedFrom?.borrowMode ? { borrowMode: page.borrowedFrom.borrowMode } : {}),
     refPngPath: bp?.refPngPath ?? bp?.previewPath ?? page.refPngPath ?? null,
     assets: cleanAssets,
     ...(assetsSummaryPath ? { assetsSummaryPath } : {}),
@@ -443,7 +456,18 @@ export function runPlanWorkers({
     const absLeadLockPath = path.join(planDir, 'slides', leadId, 'layout.lock.json');
     mkdirSync(absSlideDir, { recursive: true });
 
-    const precompiledIr = p._bp?.precompiledIr || loadIrFromLocalCache(p.selectedTemplateId);
+    const expectedSourceFormat = p._bp?.sourceFormat ?? p.sourceFormat ?? null;
+    let rawPrecompiled = p._bp?.precompiledIr || null;
+    if (rawPrecompiled) {
+      try {
+        const parsedPre = typeof rawPrecompiled === 'string' ? JSON.parse(rawPrecompiled) : rawPrecompiled;
+        if ((expectedSourceFormat === 'pptx' && parsedPre?._provenance === 'pdf_vector')
+            || (expectedSourceFormat === 'pdf' && parsedPre?._provenance === 'pptx_native')) {
+          rawPrecompiled = null;
+        }
+      } catch { rawPrecompiled = null; }
+    }
+    const precompiledIr = rawPrecompiled || loadIrFromLocalCache(p.selectedTemplateId, { expectedSourceFormat });
     const hasPrecompiledIr = Boolean(precompiledIr);
     let layoutPreseeded = preseededLayoutPaths.has(absLeadLayoutPath);
     if (hasPrecompiledIr && !existsSync(absLeadLayoutPath)) {
@@ -477,6 +501,8 @@ export function runPlanWorkers({
             schemaVersion: '2.3',
             pageId: leadId,
             selectedTemplateId: p.selectedTemplateId || null,
+            isSourceExtracted: isSourceExtractedProvenance(seededLayout),
+            ...(seededLayout._provenance ? { _provenance: seededLayout._provenance } : {}),
             ...(preRefPng ? { refPngPath: preRefPng } : {}),
             layoutPath: absLeadLayoutPath,
             layoutSha256: sha256Hex(seededText),
@@ -520,6 +546,7 @@ export function runPlanWorkers({
       lockPath,
       dataPath,
       metricsLedger: plan.metricsLedger || null,
+      creativeGuardrails: Array.isArray(plan.creativeGuardrails) ? plan.creativeGuardrails : [],
       planAuthorizedGaps: plan.authorizedGaps || [],
       deckAuthorizedGaps: deckContract?.authorizedGaps || [],
       assetsSummaryPath: assetsSummaryAbs ? `${relWorkDir}/${path.basename(assetsSummaryAbs)}` : null,
@@ -545,6 +572,7 @@ export function runPlanWorkers({
     const pageTask = {
       pageId: p.pageId,
       slideIndex: p.slideIndex,
+      pageType: p.pageType || p._bp?.pageType || 'content',
       workDir: `${relWorkDir}/slides/${p.pageId}`,
       briefPath,
       skeletonBriefPath,
@@ -555,6 +583,9 @@ export function runPlanWorkers({
       capsulePath: `${relWorkDir}/slides/${p.pageId}/capsule.json`,
       selectedTemplateId: p.selectedTemplateId || null,
       sourceFormat: p._bp?.sourceFormat ?? p.sourceFormat ?? null,
+      ...(p._bp?.photoDependency ? { photoDependency: p._bp.photoDependency } : {}),
+      ...(p._bp?.sourceDeckHash ? { sourceDeckHash: p._bp.sourceDeckHash } : {}),
+      ...(typeof p._bp?.sameAsAnchorDeck === 'boolean' ? { sameAsAnchorDeck: p._bp.sameAsAnchorDeck } : {}),
       refPngPath: p.refPngPath || null,
       hasPrecompiledIr,
       layoutPreseeded,
@@ -604,10 +635,13 @@ export function runPlanWorkers({
   const schedule = {
     schemaVersion: '2.3',
     maxConcurrency: capped,
+    recommendedSubagentBatchSize: 4,
     totalPages: enriched.length,
     workerUnitCount: workerUnits.length,
     waveCount: waves.length,
     blueprintPath: blueprint ? resolvedBpPath : null,
+    ...(blueprint?.anchorDeckHash ? { anchorDeckHash: blueprint.anchorDeckHash } : {}),
+    ...(blueprint?.contentMaster ? { contentMaster: blueprint.contentMaster } : {}),
     sharedLayoutGroups: Object.fromEntries(leadByGroup.entries()),
     preseededCount: preseededLayoutPaths.size,
     sourceExtractionSummary: {

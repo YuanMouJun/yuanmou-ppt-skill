@@ -109,6 +109,7 @@ export const STYLE_SYNONYMS = Object.freeze({
 });
 
 const SEVERE_DEFECT_RE = /乱码|文字重叠|字符重叠|严重重叠|内容仍受阻|无法辨认|残缺破损/;
+const PHYSICAL_CORRUPT_RE = /乱码|黑块|破图|内容仍受阻|无法辨认|残缺破损/;
 const MODERATE_DEFECT_RE = /偏旧|版面瑕疵|XXX|待填|待补充|占位符|略显杂乱|遮挡|未对齐|生硬遮挡|略刺眼|刺眼|排版粗糙|文字墙|压迫感强|字号极小|密密麻麻|误配|错配/;
 const STAR_CRAFT_CEILING = Object.freeze({ 1: 0.30, 2: 0.56, 3: 0.78, 4: 0.93, 5: 1.0 });
 const CN_NUM_MAP = Object.freeze({ '二': 2, '三': 3, '四': 4, '五': 5, '六': 6, '七': 7, '八': 8, '九': 9 });
@@ -117,6 +118,21 @@ export function hasSevereDefect(row) {
   if (!row || typeof row !== 'object') return false;
   const blob = `${row.visual_traits || row.visualTraits || ''} ${row.raw_visual || row.rawVisual || ''} ${row.page_status || ''}`;
   return SEVERE_DEFECT_RE.test(blob);
+}
+
+/**
+ * ADR-081 Source 1: True ONLY when a slide's image/preview is physically missing, blocked, or corrupt.
+ * Never rejects readable 1-star / 2-star M1-borrowed business slides (e.g. `Message House`, minimal Slogan slides,
+ * or lookbook spreads) on subjective aesthetic tier alone.
+ */
+export function isPhysicallyBrokenSlide(row) {
+  if (!row || typeof row !== 'object') return true;
+  const pageStatus = String(row.pageStatus ?? row.page_status ?? '').trim();
+  const previewStatus = String(row.previewStatus ?? row.preview_status ?? '').trim();
+  if (pageStatus.startsWith('受阻')) return true;
+  if (/缺失|待补|受阻|失败/.test(previewStatus)) return true;
+  const blob = `${row.visual_traits || row.visualTraits || ''} ${row.raw_visual || row.rawVisual || ''} ${pageStatus}`;
+  return PHYSICAL_CORRUPT_RE.test(blob);
 }
 
 /**
@@ -646,6 +662,11 @@ export function scoreCandidateRecSys(row, ctx) {
     const k = gaussianKernel(candImgs - query.targetImages, 1.35);
     const imgWeight = pageNature === 'logic' ? 0.18 : 0.28;
     sStruct = sStruct * (1 - imgWeight) + k * imgWeight;
+    // ADR-076: When caller explicitly signals 0 available images (e.g. deck image scarcity), penalize heavy
+    // multi-screenshot / phone-grid templates (>=3 slots) so clean vector/table layouts rank cleanly ahead.
+    if (query.targetImages === 0 && candImgs >= 3) {
+      sStruct *= (candImgs >= 4 ? 0.58 : 0.75);
+    }
   } else if (query.vectorOnly && candImgs !== null) {
     sStruct = candImgs === 0 ? Math.min(1, sStruct + 0.14) : sStruct * 0.55;
   } else if (profile.name === 'editorial' && candImgs !== null && candImgs >= 1) {

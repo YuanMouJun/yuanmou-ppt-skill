@@ -383,24 +383,208 @@ export function inspectRefImage(refPngPath, outDir, opts = {}) {
   const rulerPngPath = path.join(outDir, `${base}_ruler_1280x720.png`);
   writeFileSync(rulerPngPath, encodePng(W, H, rulerRgba));
 
-  // Optional crop color & gradient sampling
-  const cropReports = (opts.crops || []).map((c) => {
-    const avg = averagePatchHex(rgba, W, H, c.x, c.y, c.w, c.h);
-    const topEdge = averagePatchHex(rgba, W, H, c.x, c.y, c.w, Math.max(4, c.h * 0.15));
-    const botEdge = averagePatchHex(rgba, W, H, c.x, c.y + c.h * 0.85, c.w, Math.max(4, c.h * 0.15));
-    const deltaV = Math.hypot(topEdge.r - botEdge.r, topEdge.g - botEdge.g, topEdge.b - botEdge.b);
+  // ADR-081 Source 2: Restore 100% of original v1.0.0 (`bd7ef68` / `faithful-ppt-layout`) `inspect-ref`:
+  //   - Default 4-zone crops (`top_header`, `left_zone`, `center_zone`, `right_zone`) when `--crops` is omitted
+  //   - 2x zoomed local crop PNGs (`ref_<name>_2x.png`) + optional 1x clean crops (`crop_<name>.png` via `saveCrops`)
+  //   - Median `topHex`, `midHex`, `bottomHex`, 5th-percentile `darkestInkHex`, and quantized `dominantColors`
+  const DEFAULT_INSPECT_CROPS = [
+    { name: 'top_header', x: 0, y: 0, w: 1280, h: 200 },
+    { name: 'left_zone', x: 0, y: 180, w: 440, h: 540 },
+    { name: 'center_zone', x: 420, y: 180, w: 440, h: 540 },
+    { name: 'right_zone', x: 840, y: 180, w: 440, h: 540 },
+  ];
+  const effectiveCrops = (Array.isArray(opts.crops) && opts.crops.length > 0)
+    ? opts.crops
+    : (opts.noDefaultCrops ? [] : DEFAULT_INSPECT_CROPS);
+
+  const medianRgbInRect = (buf, bufW, bufH, rx, ry, rw, rh) => {
+    const x0 = Math.max(0, Math.min(bufW - 1, Math.round(rx)));
+    const y0 = Math.max(0, Math.min(bufH - 1, Math.round(ry)));
+    const x1 = Math.max(x0 + 1, Math.min(bufW, Math.round(rx + rw)));
+    const y1 = Math.max(y0 + 1, Math.min(bufH, Math.round(ry + rh)));
+    const rs = [], gs = [], bs = [];
+    const step = (x1 - x0) * (y1 - y0) > 20000 ? 2 : 1;
+    for (let py = y0; py < y1; py += step) {
+      for (let px = x0; px < x1; px += step) {
+        const idx = (py * bufW + px) * 4;
+        rs.push(buf[idx]); gs.push(buf[idx + 1]); bs.push(buf[idx + 2]);
+      }
+    }
+    if (rs.length === 0) return { r: 255, g: 255, b: 255, hex: '#FFFFFF' };
+    rs.sort((a, b) => a - b); gs.sort((a, b) => a - b); bs.sort((a, b) => a - b);
+    const mid = rs.length >> 1;
+    return { r: rs[mid], g: gs[mid], b: bs[mid], hex: rgbToHex(rs[mid], gs[mid], bs[mid]) };
+  };
+
+  const cropSubImageBilinear = (srcBuf, srcW, srcH, rx, ry, rw, rh, dstW, dstH) => {
+    const out = new Uint8Array(dstW * dstH * 4);
+    for (let dy = 0; dy < dstH; dy++) {
+      const sy = Math.max(0, Math.min(srcH - 1, ry + ((dy + 0.5) * rh) / Math.max(1, dstH) - 0.5));
+      const y0 = Math.floor(sy);
+      const y1 = Math.min(srcH - 1, y0 + 1);
+      const wy = sy - y0;
+      for (let dx = 0; dx < dstW; dx++) {
+        const sx = Math.max(0, Math.min(srcW - 1, rx + ((dx + 0.5) * rw) / Math.max(1, dstW) - 0.5));
+        const x0 = Math.floor(sx);
+        const x1 = Math.min(srcW - 1, x0 + 1);
+        const wx = sx - x0;
+        const i00 = (y0 * srcW + x0) * 4;
+        const i10 = (y0 * srcW + x1) * 4;
+        const i01 = (y1 * srcW + x0) * 4;
+        const i11 = (y1 * srcW + x1) * 4;
+        const di = (dy * dstW + dx) * 4;
+        for (let ch = 0; ch < 4; ch++) {
+          const topV = srcBuf[i00 + ch] * (1 - wx) + srcBuf[i10 + ch] * wx;
+          const botV = srcBuf[i01 + ch] * (1 - wx) + srcBuf[i11 + ch] * wx;
+          out[di + ch] = Math.round(topV * (1 - wy) + botV * wy);
+        }
+      }
+    }
+    return out;
+  };
+
+  const cropReports = effectiveCrops.map((c) => {
+    const x0 = Math.max(0, Math.min(W - 1, Math.round(c.x)));
+    const y0 = Math.max(0, Math.min(H - 1, Math.round(c.y)));
+    const x1 = Math.max(x0 + 1, Math.min(W, Math.round(c.x + c.w)));
+    const y1 = Math.max(y0 + 1, Math.min(H, Math.round(c.y + c.h)));
+    const sw = x1 - x0;
+    const sh = y1 - y0;
+    const safeName = String(c.name || 'zone').replace(/[^a-zA-Z0-9_-]/g, '_') || 'zone';
+
+    const origScaleX = img.width / W;
+    const origScaleY = img.height / H;
+    const ox = x0 * origScaleX;
+    const oy = y0 * origScaleY;
+    const ow = Math.max(1, sw * origScaleX);
+    const oh = Math.max(1, sh * origScaleY);
+
+    const zoomW = sw * 2;
+    const zoomH = sh * 2;
+    const zoomRgba = cropSubImageBilinear(img.rgba, img.width, img.height, ox, oy, ow, oh, zoomW, zoomH);
+    const cropPng2x = path.join(outDir, `ref_${safeName}_2x.png`);
+    writeFileSync(cropPng2x, encodePng(zoomW, zoomH, zoomRgba));
+
+    let savedCropPath = null;
+    if (opts.saveCrops) {
+      const natW = Math.max(1, Math.round(ow));
+      const natH = Math.max(1, Math.round(oh));
+      const natRgba = cropSubImageBilinear(img.rgba, img.width, img.height, ox, oy, ow, oh, natW, natH);
+      savedCropPath = path.join(outDir, `crop_${safeName}.png`);
+      writeFileSync(savedCropPath, encodePng(natW, natH, natRgba));
+    }
+
+    const avg = averagePatchHex(rgba, W, H, x0, y0, sw, sh);
+    const topMed = medianRgbInRect(rgba, W, H, x0, y0, sw, Math.max(2, sh * 0.18));
+    const midMed = medianRgbInRect(rgba, W, H, x0, y0 + sh * 0.40, sw, Math.max(2, sh * 0.20));
+    const botMed = medianRgbInRect(rgba, W, H, x0, y0 + sh * 0.82, sw, Math.max(2, sh * 0.18));
+    const deltaV = Math.hypot(topMed.r - botMed.r, topMed.g - botMed.g, topMed.b - botMed.b);
+
+    const nonWhite = [];
+    const quantBuckets = new Map();
+    let totalSampled = 0;
+    const qStep = sw * sh > 30000 ? 2 : 1;
+    for (let py = y0; py < y1; py += qStep) {
+      for (let px = x0; px < x1; px += qStep) {
+        const idx = (py * W + px) * 4;
+        const r = rgba[idx], g = rgba[idx + 1], b = rgba[idx + 2];
+        totalSampled++;
+        if (r + g + b < 700) {
+          nonWhite.push({ r, g, b, luma: 0.299 * r + 0.587 * g + 0.114 * b });
+        }
+        const qr = Math.min(255, Math.round(r / 16) * 16);
+        const qg = Math.min(255, Math.round(g / 16) * 16);
+        const qb = Math.min(255, Math.round(b / 16) * 16);
+        const qk = (qr << 16) | (qg << 8) | qb;
+        quantBuckets.set(qk, (quantBuckets.get(qk) || 0) + 1);
+      }
+    }
+    nonWhite.sort((a, b) => a.luma - b.luma);
+    const darkestPick = nonWhite.length > 0
+      ? nonWhite[Math.min(nonWhite.length - 1, Math.max(0, Math.floor(nonWhite.length * 0.05)))]
+      : { r: 30, g: 30, b: 30 };
+    const darkestInkHex = rgbToHex(darkestPick.r, darkestPick.g, darkestPick.b);
+    const dominantColors = [...quantBuckets.entries()]
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 5)
+      .map(([qk, cnt]) => ({
+        hex: rgbToHex((qk >> 16) & 255, (qk >> 8) & 255, qk & 255),
+        pct: Math.round((cnt * 1000) / Math.max(1, totalSampled)) / 10,
+      }));
+
     return {
       name: c.name,
-      rect: { x: c.x, y: c.y, w: c.w, h: c.h },
+      rect: { x: x0, y: y0, w: sw, h: sh },
+      box: [x0, y0, sw, sh],
+      cropPng2x,
+      ...(savedCropPath ? { savedCropPath } : {}),
+      topHex: topMed.hex,
+      midHex: midMed.hex,
+      bottomHex: botMed.hex,
+      darkestInkHex,
       dominantHex: avg.hex,
+      dominantColors,
       gradientHint: {
         isGradient: deltaV > 18,
-        startHex: topEdge.hex,
-        endHex: botEdge.hex,
+        startHex: topMed.hex,
+        endHex: botMed.hex,
         delta: Math.round(deltaV * 10) / 10,
       },
     };
   });
+
+  let cleanBackdropPath = null;
+  if (opts.cleanBackdrop) {
+    const cleanRgba = new Uint8Array(rgba);
+    const eraseRects = Array.isArray(opts.eraseBoxes) ? [...opts.eraseBoxes] : [];
+    const mask = new Uint8Array(W * H);
+    for (const eb of eraseRects) {
+      const ex0 = Math.max(0, Math.min(W - 1, Math.floor(eb.x - 6)));
+      const ey0 = Math.max(0, Math.min(H - 1, Math.floor(eb.y - 5)));
+      const ex1 = Math.max(ex0 + 1, Math.min(W, Math.ceil(eb.x + eb.w + 6)));
+      const ey1 = Math.max(ey0 + 1, Math.min(H, Math.ceil(eb.y + eb.h + 5)));
+      for (let py = ey0; py < ey1; py++) {
+        for (let px = ex0; px < ex1; px++) mask[py * W + px] = 1;
+      }
+      for (let py = ey0; py < ey1; py++) {
+        const lIdx = (py * W + Math.max(0, ex0 - 1)) * 4;
+        const rIdx = (py * W + Math.min(W - 1, ex1)) * 4;
+        for (let px = ex0; px < ex1; px++) {
+          const tIdx = (Math.max(0, ey0 - 1) * W + px) * 4;
+          const bIdx = (Math.min(H - 1, ey1) * W + px) * 4;
+          const wl = 1 / Math.max(1, px - ex0 + 1);
+          const wr = 1 / Math.max(1, ex1 - px);
+          const wt = 1 / Math.max(1, py - ey0 + 1);
+          const wb = 1 / Math.max(1, ey1 - py);
+          const wSum = wl + wr + wt + wb;
+          const di = (py * W + px) * 4;
+          for (let ch = 0; ch < 3; ch++) {
+            cleanRgba[di + ch] = Math.round((cleanRgba[lIdx + ch] * wl + cleanRgba[rIdx + ch] * wr + cleanRgba[tIdx + ch] * wt + cleanRgba[bIdx + ch] * wb) / wSum);
+          }
+          cleanRgba[di + 3] = 255;
+        }
+      }
+    }
+    for (let pass = 0; pass < 4 && eraseRects.length > 0; pass++) {
+      for (let py = 1; py < H - 1; py++) {
+        for (let px = 1; px < W - 1; px++) {
+          if (!mask[py * W + px]) continue;
+          const di = (py * W + px) * 4;
+          const u = ((py - 1) * W + px) * 4, d = ((py + 1) * W + px) * 4;
+          const l = (py * W + px - 1) * 4, r = (py * W + px + 1) * 4;
+          for (let ch = 0; ch < 3; ch++) {
+            cleanRgba[di + ch] = (cleanRgba[u + ch] + cleanRgba[d + ch] + cleanRgba[l + ch] + cleanRgba[r + ch]) >> 2;
+          }
+        }
+      }
+    }
+    const rawCleanPath = path.join(outDir, 'clean_backdrop.png');
+    writeFileSync(rawCleanPath, encodePng(W, H, cleanRgba));
+    if (opts.targetHex) {
+      hueShiftImageFilePreservingLightness(rawCleanPath, rawCleanPath, opts.targetHex);
+    }
+    cleanBackdropPath = rawCleanPath;
+  }
 
   return {
     sourcePath: path.resolve(refPngPath),
@@ -412,6 +596,7 @@ export function inspectRefImage(refPngPath, outDir, opts = {}) {
     slideBgHex,
     cornerHexes: corners.map((c) => c.hex),
     rulerPngPath,
+    ...(cleanBackdropPath ? { cleanBackdropPath } : {}),
     crops: cropReports,
   };
 }
@@ -891,6 +1076,70 @@ export function buildCompareSheetPng({ refPngPath, renderedPngPath, outPath }) {
   return { outPath: path.resolve(outPath), width: finalW, height: finalH, bytes: pngBytes };
 }
 
+/**
+ * ADR-081 Source 2: Restore the original v1.0.0 (`bd7ef68`) 3-Panel 50% X-Ray Calibration Overlay Sheet
+ * (`Left: Reference PNG | Middle: 50% Alpha X-Ray Blend | Right: Original-Text Rendered PNG`) + MAE similarity!
+ * Exposes 20px positional shifts, wrong circle diameters, missing backdrops, and font-size mismatches at a glance.
+ */
+export function buildOverlay3PanelPng({ refPngPath, renderedPngPath, outPath }) {
+  if (!refPngPath || !existsSync(refPngPath) || !renderedPngPath || !existsSync(renderedPngPath)) {
+    return null;
+  }
+  const tmpDir = path.join(os.tmpdir(), `ym_ov3_${process.pid}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`);
+  try {
+    const { img: refImg } = loadImageForInspect(refPngPath, tmpDir);
+    const { img: outImg } = loadImageForInspect(renderedPngPath, tmpDir);
+    const w3 = 800;
+    const h3 = 450;
+    const r3 = resizeRgba(refImg, w3, h3);
+    const g3 = resizeRgba(outImg, w3, h3);
+    const ov3 = new Uint8Array(w3 * h3 * 4);
+    let absErrSum = 0;
+    for (let i = 0; i < w3 * h3 * 4; i += 4) {
+      const dr = Math.abs(r3[i] - g3[i]);
+      const dg = Math.abs(r3[i + 1] - g3[i + 1]);
+      const db = Math.abs(r3[i + 2] - g3[i + 2]);
+      absErrSum += dr + dg + db;
+      ov3[i] = (r3[i] + g3[i]) >> 1;
+      ov3[i + 1] = (r3[i + 1] + g3[i + 1]) >> 1;
+      ov3[i + 2] = (r3[i + 2] + g3[i + 2]) >> 1;
+      ov3[i + 3] = 255;
+    }
+    const fullMae = Math.round((absErrSum / Math.max(1, w3 * h3 * 3)) * 100) / 100;
+    const fullSimilarityPct = Math.round(Math.max(0, 100 - fullMae / 2.55) * 100) / 100;
+
+    const pad = 12;
+    const finalW = w3 * 3 + pad * 4;
+    const finalH = h3 + pad * 2;
+    const canvas = new Uint8Array(finalW * finalH * 4);
+    for (let i = 0; i < finalW * finalH; i++) {
+      canvas[i * 4] = 241; canvas[i * 4 + 1] = 245; canvas[i * 4 + 2] = 249; canvas[i * 4 + 3] = 255;
+    }
+    const pastePanel = (panelBuf, ox, oy) => {
+      for (let y = 0; y < h3; y++) {
+        canvas.set(panelBuf.subarray(y * w3 * 4, (y + 1) * w3 * 4), ((oy + y) * finalW + ox) * 4);
+      }
+    };
+    pastePanel(r3, pad, pad);
+    pastePanel(ov3, w3 + pad * 2, pad);
+    pastePanel(g3, w3 * 2 + pad * 3, pad);
+
+    mkdirSync(path.dirname(path.resolve(outPath)), { recursive: true });
+    writeFileSync(outPath, encodePng(finalW, finalH, canvas));
+    return {
+      outPath: path.resolve(outPath),
+      width: finalW,
+      height: finalH,
+      fullMae,
+      fullSimilarityPct,
+    };
+  } finally {
+    if (existsSync(tmpDir)) {
+      try { rmSync(tmpDir, { recursive: true, force: true }); } catch { /* ignore */ }
+    }
+  }
+}
+
 function decodeAnyImageToRgba(filePath) {
   if (!filePath || !existsSync(filePath)) return null;
   const raw = readFileSync(filePath);
@@ -1307,6 +1556,7 @@ export function encodeCompressedBoardThumbnailsSync(items, { maxDim = 640, jpegQ
   return result;
 }
 
+
 function probeExecutable(bin) {
   try {
     const r = spawnSync(bin, ['-version'], { stdio: 'pipe', timeout: 3000 });
@@ -1378,4 +1628,361 @@ export async function encodeCompressedBoardThumbnails(items, { maxDim = 640, jpe
     if (uri) result.set(it.id, uri);
   }
   return result;
+}
+
+// ---------------------------------------------------------------------------
+// ADR-069: Pure-Node Zero-Dep Backdrop Hue-Shift, Shell Palette Sampler & Stage 3A Fidelity Gate
+// ---------------------------------------------------------------------------
+
+function rgbBytesToHsl(r, g, b) {
+  const rn = r / 255;
+  const gn = g / 255;
+  const bn = b / 255;
+  const max = Math.max(rn, gn, bn);
+  const min = Math.min(rn, gn, bn);
+  const l = (max + min) / 2;
+  const d = max - min;
+  if (d === 0) return { h: 0, s: 0, l };
+  const s = l > 0.5 ? d / (2 - max - min) : d / (max + min);
+  let h;
+  if (max === rn) h = ((gn - bn) / d + (gn < bn ? 6 : 0)) / 6;
+  else if (max === gn) h = ((bn - rn) / d + 2) / 6;
+  else h = ((rn - gn) / d + 4) / 6;
+  return { h: h * 360, s, l };
+}
+
+function hslToRgbBytes(h, s, l) {
+  const hn = (((h % 360) + 360) % 360) / 360;
+  if (s === 0) {
+    const v = Math.round(Math.max(0, Math.min(1, l)) * 255);
+    return [v, v, v];
+  }
+  const q = l < 0.5 ? l * (1 + s) : l + s - l * s;
+  const p = 2 * l - q;
+  const hue2rgb = (t) => {
+    let tt = t;
+    if (tt < 0) tt += 1;
+    if (tt > 1) tt -= 1;
+    if (tt < 1 / 6) return p + (q - p) * 6 * tt;
+    if (tt < 1 / 2) return q;
+    if (tt < 2 / 3) return p + (q - p) * (2 / 3 - tt) * 6;
+    return p;
+  };
+  return [
+    Math.round(Math.max(0, Math.min(1, hue2rgb(hn + 1 / 3))) * 255),
+    Math.round(Math.max(0, Math.min(1, hue2rgb(hn))) * 255),
+    Math.round(Math.max(0, Math.min(1, hue2rgb(hn - 1 / 3))) * 255),
+  ];
+}
+
+function rgbToHexUpper(r, g, b) {
+  const c = (v) => Math.max(0, Math.min(255, Math.round(v))).toString(16).padStart(2, '0');
+  return `#${c(r)}${c(g)}${c(b)}`.toUpperCase();
+}
+
+function parseHexToRgbBytes(hex) {
+  const s = String(hex || '').trim().replace(/^#/, '');
+  if (!/^[0-9a-fA-F]{6}$/.test(s)) return null;
+  return [parseInt(s.slice(0, 2), 16), parseInt(s.slice(2, 4), 16), parseInt(s.slice(4, 6), 16)];
+}
+
+/**
+ * Hue-shift chromatic pixels of a raster backdrop image toward `targetHex` while preserving
+ * each pixel's lightness (`sL`), gradients, shadows, and neutral gray/white/black pixels.
+ * Uses pure-Node `decodePng`/`encodePng` for PNGs and macOS `sips` / `ffmpeg` / `magick` transcoding for JPEGs.
+ */
+export function hueShiftImageFilePreservingLightness(inPath, outPath, targetHex) {
+  const tgtRgb = parseHexToRgbBytes(targetHex);
+  if (!tgtRgb) return { ok: false, reason: 'INVALID_TARGET_HEX' };
+  const tgtHsl = rgbBytesToHsl(tgtRgb[0], tgtRgb[1], tgtRgb[2]);
+  const tmpDir = path.join(os.tmpdir(), `ym_hueshift_${process.pid}_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`);
+  try {
+    const { img } = loadImageForInspect(inPath, tmpDir);
+    const { width, height, rgba } = img;
+    const outRgba = new Uint8Array(rgba.byteLength);
+    let shiftedPixels = 0;
+    let totalPixels = 0;
+
+    for (let i = 0; i < rgba.byteLength; i += 4) {
+      const r = rgba[i];
+      const g = rgba[i + 1];
+      const b = rgba[i + 2];
+      const a = rgba[i + 3];
+      totalPixels++;
+      const chroma = (Math.max(r, g, b) - Math.min(r, g, b)) / 255;
+      if (a < 8 || chroma < 0.06) {
+        outRgba[i] = r;
+        outRgba[i + 1] = g;
+        outRgba[i + 2] = b;
+        outRgba[i + 3] = a;
+        continue;
+      }
+      const srcHsl = rgbBytesToHsl(r, g, b);
+      // Soften saturation slightly when transferring very vivid target hues onto airy/pastel backdrops
+      const satCap = srcHsl.l >= 0.78 ? Math.min(0.62, Math.max(0.18, tgtHsl.s * 0.85)) : Math.min(0.85, Math.max(tgtHsl.s, srcHsl.s * 0.75));
+      const newS = Math.min(satCap, srcHsl.s * 1.05 + 0.02);
+      const [nr, ng, nb] = hslToRgbBytes(tgtHsl.h, newS, srcHsl.l);
+      outRgba[i] = nr;
+      outRgba[i + 1] = ng;
+      outRgba[i + 2] = nb;
+      outRgba[i + 3] = a;
+      shiftedPixels++;
+    }
+
+    mkdirSync(path.dirname(path.resolve(outPath)), { recursive: true });
+    writeFileSync(outPath, encodePng(width, height, outRgba));
+    return {
+      ok: true,
+      outPath: path.resolve(outPath),
+      width,
+      height,
+      shiftedRatio: totalPixels > 0 ? Math.round((shiftedPixels / totalPixels) * 10000) / 10000 : 0,
+    };
+  } catch (err) {
+    return { ok: false, reason: 'TRANSCODE_OR_DECODE_FAILED', error: err instanceof Error ? err.message : String(err) };
+  } finally {
+    if (existsSync(tmpDir)) {
+      try { rmSync(tmpDir, { recursive: true, force: true }); } catch { /* ignore */ }
+    }
+  }
+}
+
+/**
+ * Sample realistic palette tones (`bg`, `meanLuma`, `isDarkBg`, `accent1`, `accentSoft`, `surface`)
+ * directly from a visual shell cover/reference PNG so downstream VI colors preserve real lightness.
+ */
+export function sampleShellPaletteFromPng(pngPath) {
+  if (!pngPath || !existsSync(pngPath)) return null;
+  const tmpDir = path.join(os.tmpdir(), `ym_pal_${process.pid}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`);
+  try {
+    const { img } = loadImageForInspect(pngPath, tmpDir);
+    const W = Math.min(240, img.width);
+    const H = Math.max(1, Math.round((img.height * W) / Math.max(1, img.width)));
+    const rgba = resizeRgba(img, W, H);
+
+    // 1. Sample outer border / background field (edges 8%) + global luminance
+    let sumLuma = 0;
+    let borderR = 0, borderG = 0, borderB = 0, borderN = 0;
+    const chromaBuckets = new Map(); // 12-deg hue bucket -> { weight, sumR, sumG, sumB, sumS, sumL }
+
+    for (let y = 0; y < H; y++) {
+      const isEdgeY = y < Math.max(2, Math.floor(H * 0.08)) || y >= H - Math.max(2, Math.floor(H * 0.08));
+      for (let x = 0; x < W; x++) {
+        const isEdgeX = x < Math.max(2, Math.floor(W * 0.08)) || x >= W - Math.max(2, Math.floor(W * 0.08));
+        const idx = (y * W + x) * 4;
+        const r = rgba[idx], g = rgba[idx + 1], b = rgba[idx + 2], a = rgba[idx + 3];
+        if (a < 16) continue;
+        const luma = (0.299 * r + 0.587 * g + 0.114 * b) / 255;
+        sumLuma += luma;
+        if (isEdgeX || isEdgeY) {
+          borderR += r; borderG += g; borderB += b; borderN++;
+        }
+        const chroma = (Math.max(r, g, b) - Math.min(r, g, b)) / 255;
+        if (chroma >= 0.10) {
+          const hsl = rgbBytesToHsl(r, g, b);
+          const bucket = Math.floor(hsl.h / 12) % 30;
+          const prev = chromaBuckets.get(bucket) || { weight: 0, sumR: 0, sumG: 0, sumB: 0, sumS: 0, sumL: 0 };
+          const w = chroma * (1 - Math.abs(hsl.l - 0.52) * 0.8);
+          prev.weight += Math.max(0.05, w);
+          prev.sumR += r * Math.max(0.05, w);
+          prev.sumG += g * Math.max(0.05, w);
+          prev.sumB += b * Math.max(0.05, w);
+          prev.sumS += hsl.s * Math.max(0.05, w);
+          prev.sumL += hsl.l * Math.max(0.05, w);
+          chromaBuckets.set(bucket, prev);
+        }
+      }
+    }
+
+    const totalPx = W * H;
+    const meanLuma = Math.round((sumLuma / Math.max(1, totalPx)) * 1000) / 1000;
+    const bgR = borderN > 0 ? borderR / borderN : 255;
+    const bgG = borderN > 0 ? borderG / borderN : 255;
+    const bgB = borderN > 0 ? borderB / borderN : 255;
+    const bgLuma = (0.299 * bgR + 0.587 * bgG + 0.114 * bgB) / 255;
+    const isDarkBg = meanLuma < 0.38 || bgLuma < 0.32;
+    const bg = rgbToHexUpper(bgR, bgG, bgB);
+
+    let bestBucket = null;
+    for (const b of chromaBuckets.values()) {
+      if (!bestBucket || b.weight > bestBucket.weight) bestBucket = b;
+    }
+
+    let accent1 = isDarkBg ? '#60A5FA' : '#2563EB';
+    let accentSoft = isDarkBg ? '#1E3A5F' : '#EBF3FA';
+    if (bestBucket && bestBucket.weight > 0) {
+      const ar = bestBucket.sumR / bestBucket.weight;
+      const ag = bestBucket.sumG / bestBucket.weight;
+      const ab = bestBucket.sumB / bestBucket.weight;
+      const ahsl = rgbBytesToHsl(ar, ag, ab);
+      // Preserve real lightness tendency without crushing light-blue shells into black-navy
+      accent1 = rgbToHexUpper(ar, ag, ab);
+      const softL = isDarkBg ? Math.max(0.18, Math.min(0.28, ahsl.l * 0.45)) : Math.max(0.88, Math.min(0.95, ahsl.l + (1 - ahsl.l) * 0.55));
+      const [sr, sg, sb] = hslToRgbBytes(ahsl.h, Math.min(0.55, Math.max(0.18, ahsl.s * 0.75)), softL);
+      accentSoft = rgbToHexUpper(sr, sg, sb);
+    }
+
+    const surface = isDarkBg
+      ? rgbToHexUpper(Math.min(255, bgR + 18), Math.min(255, bgG + 20), Math.min(255, bgB + 26))
+      : rgbToHexUpper(Math.min(255, (bgR + 255) / 2), Math.min(255, (bgG + 255) / 2), Math.min(255, (bgB + 255) / 2));
+
+    return { bg, meanLuma, isDarkBg, accent1, accentSoft, surface };
+  } catch {
+    return null;
+  } finally {
+    if (existsSync(tmpDir)) {
+      try { rmSync(tmpDir, { recursive: true, force: true }); } catch { /* ignore */ }
+    }
+  }
+}
+
+/**
+ * Evaluate objective Stage 3A visual fidelity between reference PNG and rendered wireframe PNG:
+ * detects light/dark polarity inversion, structural correlation, and photo complexity.
+ */
+export function evaluateStage3aVisualFidelity(refPngPath, outPngPath) {
+  const refImg = decodePng(readFileSync(refPngPath));
+  const outImg = decodePng(readFileSync(outPngPath));
+  const W = Math.min(320, outImg.width);
+  const H = Math.max(1, Math.round((outImg.height * W) / Math.max(1, outImg.width)));
+  const refRgba = resizeRgba(refImg, W, H);
+  const outRgba = resizeRgba(outImg, W, H);
+
+  const N = W * H;
+  const refGray = new Float32Array(N);
+  const outGray = new Float32Array(N);
+  let refSum = 0;
+  let outSum = 0;
+  let highFreqDiff = 0;
+
+  for (let i = 0; i < N; i++) {
+    const o = i * 4;
+    const rg = (0.299 * refRgba[o] + 0.587 * refRgba[o + 1] + 0.114 * refRgba[o + 2]) / 255;
+    const og = (0.299 * outRgba[o] + 0.587 * outRgba[o + 1] + 0.114 * outRgba[o + 2]) / 255;
+    refGray[i] = rg;
+    outGray[i] = og;
+    refSum += rg;
+    outSum += og;
+    if (i > 0 && (i % W) !== 0) {
+      const dx = Math.abs(rg - refGray[i - 1]);
+      if (dx > 0.04) highFreqDiff += dx;
+    }
+  }
+
+  const refMeanLuma = refSum / Math.max(1, N);
+  const outMeanLuma = outSum / Math.max(1, N);
+  const lumaShift = Math.abs(refMeanLuma - outMeanLuma);
+  const polarityInverted = (refMeanLuma >= 0.62 && outMeanLuma <= 0.36)
+    || (refMeanLuma <= 0.34 && outMeanLuma >= 0.66)
+    || (lumaShift >= 0.42 && ((refMeanLuma >= 0.55) !== (outMeanLuma >= 0.55)));
+
+  // Edge cosine similarity on downsampled canvases
+  const eRef = sobelEdges(refRgba, W, H);
+  const eOut = sobelEdges(outRgba, W, H);
+  let edgeDot = 0, edgeA = 0, edgeB = 0;
+  for (let i = 0; i < N; i++) {
+    edgeDot += eRef[i] * eOut[i];
+    edgeA += eRef[i] * eRef[i];
+    edgeB += eOut[i] * eOut[i];
+  }
+  const edgeCorr = edgeA > 0 && edgeB > 0 ? edgeDot / Math.sqrt(edgeA * edgeB) : 0;
+
+  // Luminance Pearson correlation across 16x9 macro grid (insensitive to text content swap, catches major structural divergence)
+  const gCols = 16;
+  const gRows = 9;
+  const gN = gCols * gRows;
+  const gRef = new Float32Array(gN);
+  const gOut = new Float32Array(gN);
+  const gCnt = new Uint32Array(gN);
+  for (let y = 0; y < H; y++) {
+    const gr = Math.min(gRows - 1, Math.floor((y * gRows) / H));
+    for (let x = 0; x < W; x++) {
+      const gc = Math.min(gCols - 1, Math.floor((x * gCols) / W));
+      const gi = gr * gCols + gc;
+      const pi = y * W + x;
+      gRef[gi] += refGray[pi];
+      gOut[gi] += outGray[pi];
+      gCnt[gi]++;
+    }
+  }
+  let mR = 0, mO = 0;
+  for (let i = 0; i < gN; i++) {
+    if (gCnt[i] > 0) {
+      gRef[i] /= gCnt[i];
+      gOut[i] /= gCnt[i];
+    }
+    mR += gRef[i];
+    mO += gOut[i];
+  }
+  mR /= gN;
+  mO /= gN;
+  let cov = 0, vR = 0, vO = 0;
+  for (let i = 0; i < gN; i++) {
+    const dr = gRef[i] - mR;
+    const doVal = gOut[i] - mO;
+    cov += dr * doVal;
+    vR += dr * dr;
+    vO += doVal * doVal;
+  }
+  const lumaCorr = vR > 1e-6 && vO > 1e-6 ? Math.max(0, cov / Math.sqrt(vR * vO)) : 0;
+  const structuralCorr = Math.round(Math.max(edgeCorr, lumaCorr * 0.85) * 10000) / 10000;
+
+  // Estimate photo complexity from colorfulness / non-flat smooth gradients inside reference image
+  let gradientPixels = 0;
+  let chromaPixels = 0;
+  let outChromaPixels = 0;
+  let strongChromaPixels = 0;
+  let outStrongChromaPixels = 0;
+  for (let y = 1; y < H - 1; y++) {
+    for (let x = 1; x < W - 1; x++) {
+      const o = (y * W + x) * 4;
+      const chroma = (Math.max(refRgba[o], refRgba[o + 1], refRgba[o + 2]) - Math.min(refRgba[o], refRgba[o + 1], refRgba[o + 2])) / 255;
+      if (chroma >= 0.08) chromaPixels++;
+      if (chroma >= 0.20) strongChromaPixels++;
+      const outChroma = (Math.max(outRgba[o], outRgba[o + 1], outRgba[o + 2]) - Math.min(outRgba[o], outRgba[o + 1], outRgba[o + 2])) / 255;
+      if (outChroma >= 0.08) outChromaPixels++;
+      if (outChroma >= 0.20) outStrongChromaPixels++;
+      const g = refGray[y * W + x];
+      const gx = Math.abs(g - refGray[y * W + x - 1]);
+      const gy = Math.abs(g - refGray[(y - 1) * W + x]);
+      if (Math.max(gx, gy) >= 0.015 && Math.max(gx, gy) <= 0.14) gradientPixels++;
+    }
+  }
+  const refChromaRatio = Math.round((chromaPixels / Math.max(1, N)) * 1000) / 1000;
+  const outChromaRatio = Math.round((outChromaPixels / Math.max(1, N)) * 1000) / 1000;
+  const refStrongChromaRatio = Math.round((strongChromaPixels / Math.max(1, N)) * 1000) / 1000;
+  const outStrongChromaRatio = Math.round((outStrongChromaPixels / Math.max(1, N)) * 1000) / 1000;
+  const refPhotoComplexity = Math.round(
+    Math.min(1, ((gradientPixels / Math.max(1, N)) * 2.2) + (refChromaRatio * 0.45) + (highFreqDiff / Math.max(1, N)) * 0.6) * 1000,
+  ) / 1000;
+  // ADR-081 Source 2: Detect whitewashing when a colored/tinted/textured reference slide collapses into a plain stark-white canvas
+  const backdropWhitewashed = Boolean(
+    !polarityInverted
+    && (refMeanLuma <= 0.90 || refChromaRatio >= 0.16 || refPhotoComplexity >= 0.36)
+    && outMeanLuma >= 0.968
+    && outChromaRatio < 0.018
+    && lumaShift >= 0.055,
+  );
+  // ADR-082: Detect monochrome theme flood when neutral black/white/gray shapes on a light reading slide are dyed into saturated theme colors
+  const monochromeChromaFlood = Boolean(
+    outMeanLuma >= 0.45
+    && refStrongChromaRatio <= 0.10
+    && outStrongChromaRatio >= 0.28
+    && (outStrongChromaRatio - refStrongChromaRatio) >= 0.20,
+  );
+
+  return {
+    refMeanLuma: Math.round(refMeanLuma * 1000) / 1000,
+    outMeanLuma: Math.round(outMeanLuma * 1000) / 1000,
+    lumaShift: Math.round(lumaShift * 1000) / 1000,
+    refChromaRatio,
+    outChromaRatio,
+    refStrongChromaRatio,
+    outStrongChromaRatio,
+    polarityInverted,
+    backdropWhitewashed,
+    monochromeChromaFlood,
+    refPhotoComplexity,
+    structuralCorr,
+  };
 }

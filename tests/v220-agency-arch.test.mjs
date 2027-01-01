@@ -117,6 +117,7 @@ test('v2.2.0 Module 1: plan-workers <4KB brief.json, local IR cache auto-harvest
       pageId: 'p01_cover',
       pageType: 'cover',
       selectedTemplateId: 'CP_TPL_888',
+      _provenance: 'pptx_native',
       nodes: [
         { id: 't1', slot: 'slot:title', type: 'textbox', rect: { x: 64, y: 120, w: 960, h: 64 }, paragraphs: [{ runs: [{ text: '标题占位', fontSize: 32, bold: true, color: '#0F172A' }] }] },
       ],

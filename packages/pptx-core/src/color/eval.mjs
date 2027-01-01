@@ -201,13 +201,13 @@ export function resolveFillSpec(fill, themeMap = DEFAULT_THEME_COLORS) {
   }
   if (fill.type === 'none') return { kind: 'none' };
   if (fill.type === 'solid') {
-    const color = resolveColorToRGBA(fill.color, themeMap, fill.alpha);
+    const color = resolveColorToRGBA(fill.color, themeMap, fill.alpha ?? fill.opacity);
     return { kind: 'solid', color };
   }
   if (fill.type === 'linear' || fill.type === 'radial') {
     const stops = (fill.stops || []).map((s) => ({
       pos: Math.max(0, Math.min(1, Number(s.pos) || 0)),
-      color: resolveColorToRGBA(s.color, themeMap, s.alpha),
+      color: resolveColorToRGBA(s.color, themeMap, s.alpha ?? s.opacity),
     }));
     return {
       kind: fill.type,

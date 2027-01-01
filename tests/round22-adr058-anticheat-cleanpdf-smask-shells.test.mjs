@@ -68,12 +68,8 @@ function makeCookieCutterLayout(pageId, cardCount = 4, { withTable = false, shar
       rect: { x, y, w: cw, h: ch },
       fill: '#FFFFFF',
       stroke: '#E5E7EB',
-    });
-    cards.push({
-      id: `txt_${i + 1}`,
-      type: 'textbox',
       slot: `slot:body_${i + 1}`,
-      rect: { x: x + 16, y: y + 16, w: cw - 32, h: ch - 32 },
+      padding: { left: 16, right: 16, top: 16, bottom: 16 },
       fontSize: 13,
       color: '#1F1716',
     });
